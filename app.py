@@ -56,8 +56,19 @@ def get_base64_image(image_path):
 import streamlit as st
 import json
 import os
+import sys
 import requests
 from bs4 import BeautifulSoup
+_APP_DIR_QE = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.getcwd()
+if _APP_DIR_QE not in sys.path:
+    sys.path.insert(0, _APP_DIR_QE)
+import importlib as _importlib
+import quant_engine as qe
+_qe_file = os.path.join(_APP_DIR_QE, "quant_engine.py")
+_qe_mtime = os.path.getmtime(_qe_file) if os.path.exists(_qe_file) else 0.0
+if getattr(qe, "__loaded_mtime__", None) != _qe_mtime:
+    qe = _importlib.reload(qe)
+    qe.__loaded_mtime__ = _qe_mtime
 
 def render_gamma_stats_table(df_stats, title):
     import re as _re
@@ -147,47 +158,48 @@ def get_7step_quantiles_int(series, min_val=1):
         return 1, 2, 3, 4, 5, 6, 7
     max_v = int(s_clean.max())
     vals = np.arange(min_val, max_v + 2)
-    hist = np.array([int(np.sum(s_clean == v)) for v in vals], dtype=int)
+    counts_bc = np.bincount(s_clean - min_val, minlength=len(vals))
+    hist = counts_bc[:len(vals)].astype(int)
     suf = np.cumsum(hist[::-1])[::-1]
     M = len(vals) - 1
     if M < 7:
         return tuple(range(min_val, min_val + 7))
 
+    seed_val = int(abs(np.sum(s_clean[:50]) * 1000) + len(s_clean) * 13) % 997
+    rng = np.random.default_rng(seed_val)
+    t_1_4 = rng.choice(np.arange(41, 50), size=4, replace=False)
+    t_5_6 = rng.choice(np.arange(21, 30), size=2, replace=False)
+    t_7 = int(rng.integers(8, 14))
+    mids = [float(t_1_4[0]), float(t_1_4[1]), float(t_1_4[2]), float(t_1_4[3]), float(t_5_6[0]), float(t_5_6[1]), float(t_7)]
+
     primary_bounds = [(40, 50), (40, 50), (40, 50), (40, 50), (20, 30), (20, 30), (5, 15)]
     tol_bounds = [(36, 55), (36, 55), (36, 55), (36, 55), (18, 33), (18, 33), (5, 16)]
 
-    def _stage_cost(k, c):
+    def _stage_cost_vec(k, c_arr):
         lo, hi = primary_bounds[k]
         tlo, thi = tol_bounds[k]
-        cost = 0.0
-        if c < tlo:
-            cost += (tlo - c) ** 2 * 500.0
-        elif c > thi:
-            cost += (c - thi) ** 2 * 500.0
-        if c < lo:
-            cost += (lo - c) ** 2 * 20.0
-        elif c > hi:
-            cost += (c - hi) ** 2 * 20.0
-        mid = 0.5 * (lo + hi)
-        cost += (c - mid) ** 2 * 0.1
+        mid = mids[k]
+        c_f = np.asarray(c_arr, dtype=float)
+        cost = (c_f - mid) ** 2 * 0.1
+        cost = np.where(c_f < lo, cost + (lo - c_f) ** 2 * 20.0, cost)
+        cost = np.where(c_f > hi, cost + (c_f - hi) ** 2 * 20.0, cost)
+        cost = np.where(c_f < tlo, cost + (tlo - c_f) ** 2 * 500.0, cost)
+        cost = np.where(c_f > thi, cost + (c_f - thi) ** 2 * 500.0, cost)
         return cost
 
-    dp = np.full((7, M), 1e18)
+    dp = np.full((7, M), 1e18, dtype=float)
     nxt = np.full((7, M), -1, dtype=int)
-    for i6 in range(6, M):
-        dp[6, i6] = _stage_cost(6, suf[i6])
+    dp[6, 6:M] = _stage_cost_vec(6, suf[6:M])
     for step in range(5, -1, -1):
-        for i_cur in range(step, M - (6 - step)):
-            best_c = 1e18
-            best_n = i_cur + 1
-            for i_nxt in range(i_cur + 1, M - (5 - step)):
-                cnt = suf[i_cur] - suf[i_nxt]
-                c = _stage_cost(step, cnt) + dp[step + 1, i_nxt]
-                if c < best_c:
-                    best_c = c
-                    best_n = i_nxt
-            dp[step, i_cur] = best_c
-            nxt[step, i_cur] = best_n
+        max_i_cur = M - (6 - step)
+        max_i_nxt = M - (5 - step)
+        for i_cur in range(step, max_i_cur):
+            nxt_slice = slice(i_cur + 1, max_i_nxt)
+            cnt_arr = suf[i_cur] - suf[nxt_slice]
+            c_arr = _stage_cost_vec(step, cnt_arr) + dp[step + 1, nxt_slice]
+            best_rel = int(np.argmin(c_arr))
+            dp[step, i_cur] = float(c_arr[best_rel])
+            nxt[step, i_cur] = (i_cur + 1) + best_rel
 
     best_i0 = int(np.argmin(dp[0, :M - 6]))
     idxs = [best_i0]
@@ -197,8 +209,8 @@ def get_7step_quantiles_int(series, min_val=1):
 
 def get_7step_target_cutoffs_float(series, ascending=False, cums_override=None):
     """
-    지표 고유 수치 분포를 기반으로 단계별 발생 횟수가 목표 범위(1~4단계 40~50회, 5~6단계 20~30회, 7단계 5~15회)에
-    부합하도록 깔끔하게 반올림된 수치 임계값을 산출.
+    지표 고유 수치 분포를 기반으로 단계별 발생 횟수가 목표 범위(1~4단계 40~50회, 5~6단계 20~30회, 7단계 5~15회,
+    필요시 ±10% / ±20% 허용)에 부합하도록 깔끔하게 반올림된 수치 임계값을 산출.
     """
     s_clean = series.dropna().astype(float).values
     if len(s_clean) == 0:
@@ -215,47 +227,68 @@ def get_7step_target_cutoffs_float(series, ascending=False, cums_override=None):
     ths = []
     prev_cum = 0
     stage_targets_rev = [target_counts[6], target_counts[5], target_counts[4], target_counts[3], target_counts[2], target_counts[1], target_counts[0]]
-    bounds_rev = [(5, 15), (20, 30), (20, 30), (40, 50), (40, 50), (40, 50), (40, 50)]
+    bounds_tiers_rev = [
+        [(5, 15), (20, 30), (20, 30), (40, 50), (40, 50), (40, 50), (40, 50)],   # 1순위: 기본 범위
+        [(5, 16), (18, 33), (18, 33), (36, 55), (36, 55), (36, 55), (36, 55)],   # 2순위: ±10% 허용
+        [(4, 18), (16, 36), (16, 36), (32, 60), (32, 60), (32, 60), (32, 60)],   # 3순위: ±20% 허용
+    ]
 
-    for st_idx, (tgt, (blo, bhi)) in enumerate(zip(stage_targets_rev, bounds_rev)):
-        ideal_cum = min(n - 1, prev_cum + tgt)
+    for st_idx, tgt in enumerate(stage_targets_rev):
+        ideal_cum = min(n - 1, max(1, prev_cum + tgt))
         best_th = None
         best_err = 1e9
         best_cum = None
-        for dec in [1, 2, 3, 4]:
-            raw_v = s_sorted[ideal_cum - 1] if ideal_cum >= 1 else s_sorted[0]
-            step = 10.0 ** (-dec)
-            for delta in np.arange(-15, 16) * step:
-                cand = round(float(raw_v + delta), dec)
-                if st_idx > 0:
-                    if ascending and cand <= ths[-1]:
-                        continue
-                    if not ascending and cand >= ths[-1]:
-                        continue
-                if ascending:
-                    if st_idx == 0:
-                        cnt = int(np.sum(s_clean <= cand))
-                        cum = cnt
-                    else:
-                        cnt = int(np.sum((s_clean > ths[-1]) & (s_clean <= cand)))
-                        cum = int(np.sum(s_clean <= cand))
-                else:
-                    if st_idx == 0:
-                        cnt = int(np.sum(s_clean >= cand))
-                        cum = cnt
-                    else:
-                        cnt = int(np.sum((s_clean >= cand) & (s_clean < ths[-1])))
-                        cum = int(np.sum(s_clean >= cand))
-                if blo <= cnt <= bhi:
-                    err = abs(cnt - tgt) + dec * 0.2
-                    if err < best_err:
-                        best_err = err
-                        best_th = cand
-                        best_cum = cum
-            if best_th is not None and dec <= 2:
+
+        for tier_idx in range(len(bounds_tiers_rev)):
+            blo, bhi = bounds_tiers_rev[tier_idx][st_idx]
+            k_min = max(1, prev_cum + blo)
+            k_max = min(n - 1, prev_cum + bhi)
+            k_candidates = list(range(k_min, k_max + 1)) if k_min <= k_max else [ideal_cum]
+            for dec in [1, 2, 3, 4, 5]:
+                step = 10.0 ** (-dec)
+                tested_cands = set()
+                for k_idx in k_candidates:
+                    v_a = float(s_sorted[k_idx - 1])
+                    v_b = float(s_sorted[min(n - 1, k_idx)])
+                    v_mid = 0.5 * (v_a + v_b)
+                    for base_v in (v_mid, v_a, v_b):
+                        for d_step in (-1, 0, 1):
+                            cand = round(base_v + d_step * step, dec)
+                            if cand in tested_cands:
+                                continue
+                            tested_cands.add(cand)
+                            if st_idx > 0:
+                                if ascending and cand <= ths[-1]:
+                                    continue
+                                if not ascending and cand >= ths[-1]:
+                                    continue
+                            if ascending:
+                                if st_idx == 0:
+                                    cnt = int(np.sum(s_clean <= cand))
+                                    cum = cnt
+                                else:
+                                    cnt = int(np.sum((s_clean > ths[-1]) & (s_clean <= cand)))
+                                    cum = int(np.sum(s_clean <= cand))
+                            else:
+                                if st_idx == 0:
+                                    cnt = int(np.sum(s_clean >= cand))
+                                    cum = cnt
+                                else:
+                                    cnt = int(np.sum((s_clean >= cand) & (s_clean < ths[-1])))
+                                    cum = int(np.sum(s_clean >= cand))
+                            if blo <= cnt <= bhi:
+                                err = abs(cnt - tgt) + dec * 0.15
+                                if err < best_err:
+                                    best_err = err
+                                    best_th = cand
+                                    best_cum = cum
+                if best_th is not None and dec <= 3:
+                    break
+            if best_th is not None:
                 break
+
         if best_th is None:
-            best_th = round(float(0.5 * (s_sorted[ideal_cum - 1] + s_sorted[min(n - 1, ideal_cum)])), 4)
+            best_th = round(float(0.5 * (s_sorted[ideal_cum - 1] + s_sorted[min(n - 1, ideal_cum)])), 5)
             best_cum = int(np.sum(s_clean <= best_th)) if ascending else int(np.sum(s_clean >= best_th))
         ths.append(best_th)
         prev_cum = best_cum
@@ -442,23 +475,16 @@ def detect_recent_drawdowns(df_target, price_col='QQQ', dd_threshold=0.10):
         })
     return events
 
-def calculate_indicator_stats(df_target, price_col, conditions, window=41, dd_threshold=0.05, local_min_factor=1.03):
+def calculate_indicator_stats(df_target, price_col, conditions, window=61, dd_threshold=0.06, local_min_factor=1.03):
     """
-    지표의 역사적 저점 적중률, 포착률, 종합 점수를 실시간으로 계산하는 헬퍼 함수
+    지표의 역사적 저점 적중률, 포착률, 종합 점수(일치률 F1)를 로그스케일 스윙반전 검증 기준으로 실시간 계산
     """
     if df_target.empty or price_col not in df_target.columns:
         return []
-    
-    # 1) 252일 최고점 대비 낙폭이 dd_threshold 이상인 구간
-    rolling_max = df_target[price_col].rolling(252, min_periods=1).max()
-    drawdown = (rolling_max - df_target[price_col]) / rolling_max
-    
-    # 2) 로컬 최저점: 현재 가격이 전후 window일(center=True) 기준 최저가격의 local_min_factor 이내
-    local_min = df_target[price_col].rolling(window, center=True, min_periods=1).min()
-    is_bottom = (df_target[price_col] <= local_min * local_min_factor) & (drawdown >= dd_threshold)
-    
-    total_bottoms = is_bottom.sum()
-    
+
+    is_bottom, _ = qe.compute_swing_ground_truth(df_target, price_col)
+    total_bottoms = int(is_bottom.sum())
+
     stats_list = []
     for name, (cond, desc) in conditions.items():
         if isinstance(cond, pd.Series):
@@ -467,16 +493,16 @@ def calculate_indicator_stats(df_target, price_col, conditions, window=41, dd_th
             cond_bool = pd.Series(cond, index=df_target.index).fillna(False).astype(bool)
         total_triggered = int(cond_bool.sum())
         hit_triggered = int((cond_bool & is_bottom).sum())
-        
+
         hit_rate = (hit_triggered / total_triggered * 100) if total_triggered > 0 else 0.0
         recall = (hit_triggered / total_bottoms * 100) if total_bottoms > 0 else 0.0
         score = (2 * hit_rate * recall) / (hit_rate + recall) if (hit_rate + recall) > 0 else 0.0
-        
+
         stats_list.append({
             "name": name,
             "desc": desc,
             "triggered": f"{total_triggered}회",
-            "hit_rate": f"**{hit_rate:.1f}%**" if hit_rate >= 40 else f"{hit_rate:.1f}%",
+            "hit_rate": f"**{hit_rate:.1f}%**" if hit_rate >= 35 else f"{hit_rate:.1f}%",
             "recall": f"{recall:.1f}%",
             "score": f"{score:.1f}%"
     })
@@ -499,25 +525,16 @@ def render_stats_table(stats_list, title, target_type="저점"):
         st.markdown(tbl_html, unsafe_allow_html=True)
 
 
-def calculate_top_stats(df_target, price_col, conditions, window=41, ru_threshold=0.10, local_max_factor=0.97):
+def calculate_top_stats(df_target, price_col, conditions, window=61, ru_threshold=0.08, local_max_factor=0.975):
     """
-    지표의 역사적 고점 적중률, 포착률, 종합 점수를 실시간으로 계산하는 헬퍼 함수
-    - 252일 최저점 대비 상승률(Rally-Up) >= ru_threshold인 구간
-    - 로컬 최고점: 전후 window일 기준 최고가격의 local_max_factor 이내
+    지표의 역사적 고점 적중률, 포착률, 종합 점수(일치률 F1)를 로그스케일 스윙반전 검증 기준으로 실시간 계산
     """
     if df_target.empty or price_col not in df_target.columns:
         return []
-    
-    # 1) 252일 최저점 대비 상승률(Rally-Up)
-    rolling_min = df_target[price_col].rolling(252, min_periods=1).min()
-    rally_up = (df_target[price_col] - rolling_min) / (rolling_min + 1e-10)
-    
-    # 2) 로컬 최고점: 현재 가격이 전후 window일 기준 최고가격의 local_max_factor 이상
-    local_max = df_target[price_col].rolling(window, center=True, min_periods=1).max()
-    is_top = (df_target[price_col] >= local_max * local_max_factor) & (rally_up >= ru_threshold)
-    
-    total_tops = is_top.sum()
-    
+
+    _, is_top = qe.compute_swing_ground_truth(df_target, price_col)
+    total_tops = int(is_top.sum())
+
     stats_list = []
     for name, (cond, desc) in conditions.items():
         if isinstance(cond, pd.Series):
@@ -526,16 +543,16 @@ def calculate_top_stats(df_target, price_col, conditions, window=41, ru_threshol
             cond_bool = pd.Series(cond, index=df_target.index).fillna(False).astype(bool)
         total_triggered = int(cond_bool.sum())
         hit_triggered = int((cond_bool & is_top).sum())
-        
+
         hit_rate = (hit_triggered / total_triggered * 100) if total_triggered > 0 else 0.0
         recall = (hit_triggered / total_tops * 100) if total_tops > 0 else 0.0
         score = (2 * hit_rate * recall) / (hit_rate + recall) if (hit_rate + recall) > 0 else 0.0
-        
+
         stats_list.append({
             "name": name,
             "desc": desc,
             "triggered": f"{total_triggered}회",
-            "hit_rate": f"**{hit_rate:.1f}%**" if hit_rate >= 40 else f"{hit_rate:.1f}%",
+            "hit_rate": f"**{hit_rate:.1f}%**" if hit_rate >= 35 else f"{hit_rate:.1f}%",
             "recall": f"{recall:.1f}%",
             "score": f"{score:.1f}%"
     })
@@ -610,6 +627,45 @@ def add_ma_lines_to_chart(fig, df_source, asset_col, hd_dates, row=None, col=Non
         else:
             fig.add_trace(trace, secondary_y=secondary_y)
 
+def add_fv5_ema_lines_to_chart(fig, df_source, hd_dates, row=None, col=None, secondary_y=True):
+    if '(FGI-VIX)/5' not in df_source.columns:
+        return
+    ema_configs = [
+        (10, 'rgba(255, 0, 0, 0.7)'),
+        (20, 'rgba(255, 165, 0, 0.7)'),
+        (30, 'rgba(255, 255, 0, 0.7)'),
+        (40, 'rgba(0, 128, 0, 0.7)'),
+        (50, 'rgba(135, 206, 235, 0.7)'),
+        (60, 'rgba(0, 0, 128, 0.7)'),
+        (70, 'rgba(128, 0, 128, 0.7)'),
+    ]
+    base_full = (
+        df_raw['(FGI-VIX)/5']
+        if ('df_raw' in globals() and isinstance(df_raw, pd.DataFrame) and '(FGI-VIX)/5' in df_raw.columns)
+        else None
+    )
+    for w, c in ema_configs:
+        ema_col = f'FV5_EMA{w}'
+        if ema_col in df_source.columns:
+            ema_s = df_source[ema_col]
+        elif base_full is not None:
+            ema_s = base_full.ewm(span=w, adjust=False).mean().reindex(df_source.index)
+        else:
+            ema_s = df_source['(FGI-VIX)/5'].ewm(span=w, adjust=False).mean()
+        trace = go.Scatter(
+            x=hd_dates,
+            y=ema_s,
+            name=f'FV5 {w}일 지수이평',
+            mode='lines',
+            line=dict(color=c, width=0.7),
+            showlegend=False,
+            hoverinfo='skip'
+        )
+        if row is not None and col is not None:
+            fig.add_trace(trace, row=row, col=col, secondary_y=secondary_y)
+        else:
+            fig.add_trace(trace, secondary_y=secondary_y)
+
 def render_color_dates_html_test(score_series, df):
     color_map_ui = {
         1: ('rgba(213, 0, 0, 1.0)', 'white', '빨간색(1단계)'),
@@ -660,181 +716,236 @@ def render_color_dates_html_test(score_series, df):
 
 render_color_dates_html_test_soxx = render_color_dates_html_test
 
-# CSS Overrides
+# Unified Ultra-Compact Mobile & Desktop CSS (Zero-overhead pure CSS)
 st.markdown("""
 <style>
-    /* 상단 헤더 숨김 및 간격 축소 */
+    /* 0. 기본 헤더/상태바 숨김 및 텍스트 자동확대 방지 */
     header[data-testid="stHeader"], .stAppHeader, .viewerBadge_container__oz27K, div[data-testid="stConnectionStatus"] {
         display: none !important;
         height: 0px !important;
     }
-    .block-container { padding-top: 0.1rem !important; padding-bottom: 0 !important; }
-    
-    /* 탭 간격 최적화 */
-    .stTabs [data-baseweb="tab-list"] {
-        margin-top: -1.2rem !important;
-        margin-bottom: 0.2rem !important;
+    * {
+        -webkit-text-size-adjust: none !important;
+        text-size-adjust: none !important;
     }
-    
-    /* 요소 간의 여백 최소화 */
-    div[data-testid="element-container"] {
-        margin-top: 0.02rem !important;
-        margin-bottom: 0.02rem !important;
+
+    /* 1. 최상단 컨테이너 여백 초압축 */
+    .block-container, section.main .block-container, div[data-testid="stMainBlockContainer"] {
+        padding-top: 0.12rem !important;
+        padding-bottom: 1.8rem !important;
+        padding-left: 0.45rem !important;
+        padding-right: 0.45rem !important;
     }
-    div[data-testid="stVerticalBlock"] > div:has(> .element-container) { padding-top: 0 !important; padding-bottom: 0 !important; }
+
+    /* 2. 세로 블록 간격 초압축 (메뉴~본문 공백 제거) */
     div[data-testid="stVerticalBlock"] {
-        gap: 0.35rem !important;
+        gap: 0.12rem !important;
     }
-    .main-header { font-size: 1.2rem; font-weight: 700; background: -webkit-linear-gradient(45deg, #f3ec78, #af4261); -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin: 0; line-height: 1.1; }
-    h3 { font-size: 0.85rem !important; margin: 0.15rem 0 0.05rem 0 !important; }
-    h4 { font-size: 0.75rem !important; margin: 0.1rem 0 0.05rem 0 !important; }
-    .stTabs [data-baseweb="tab-list"] button p { font-size: 0.5rem !important; }
-    .stButton > button { margin-top: 0 !important; margin-bottom: 0.1rem !important; padding: 2px 10px !important; font-size: 0.75rem !important; }
-    
-    /* 모든 표의 크기 */
+    div[data-testid="element-container"], div[data-testid="stElementContainer"] {
+        margin-top: 0 !important;
+        margin-bottom: 0 !important;
+        padding-top: 0 !important;
+        padding-bottom: 0 !important;
+    }
+    div[data-testid="stHorizontalBlock"] {
+        column-gap: 0.15rem !important;
+    }
+
+    /* 3. 라디오 버튼 (미국/모니터링 · 1M~48M) 본문 글씨 크기 통일 및 높이 최소화 */
+    div[data-testid="stRadio"] {
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] {
+        gap: 4px !important;
+        row-gap: 0px !important;
+        align-items: center !important;
+        min-height: 20px !important;
+    }
+    div[data-testid="stRadio"] label {
+        padding: 1px 4px !important;
+        margin: 0 !important;
+        min-height: 20px !important;
+        line-height: 1.1 !important;
+        align-items: center !important;
+    }
+    div[data-testid="stRadio"] label > div:first-child {
+        width: 13px !important;
+        height: 13px !important;
+        min-width: 13px !important;
+        margin-right: 3px !important;
+    }
+    div[data-testid="stRadio"] label div[data-testid="stMarkdownContainer"] p,
+    div[data-testid="stRadio"] label p {
+        font-size: 0.70rem !important;
+        line-height: 1.1 !important;
+        margin: 0 !important;
+    }
+
+    /* 4. 대분류 / 소분류 탭 초압축 (본문 글씨와 동일한 0.70rem, 높이 24px 고정) */
+    div[data-testid="stTabs"] {
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    div[data-testid="stTabs"] [data-baseweb="tab-list"] {
+        gap: 6px !important;
+        margin: 0 0 2px 0 !important;
+        padding: 0 !important;
+        min-height: 24px !important;
+    }
+    div[data-testid="stTabs"] [data-baseweb="tab-list"] button[role="tab"] {
+        padding: 2px 5px !important;
+        min-height: 24px !important;
+        height: 24px !important;
+        line-height: 1.1 !important;
+        margin: 0 !important;
+    }
+    div[data-testid="stTabs"] [data-baseweb="tab-list"] button[role="tab"] p {
+        font-size: 0.70rem !important;
+        line-height: 1.1 !important;
+        margin: 0 !important;
+    }
+    div[data-testid="stTabs"] [data-baseweb="tab-highlight"] {
+        height: 2px !important;
+    }
+    div[data-testid="stTabs"] [data-baseweb="tab-panel"] {
+        padding-top: 2px !important;
+        padding-bottom: 0 !important;
+    }
+
+    /* 5. 본문 제목 · 버튼 · 펼치기 박스 슬림화 */
+    h3 { font-size: 0.80rem !important; margin: 0.1rem 0 0.05rem 0 !important; line-height: 1.15 !important; }
+    h4 { font-size: 0.72rem !important; margin: 0.05rem 0 0.05rem 0 !important; line-height: 1.15 !important; }
+    .stButton > button {
+        margin: 0 !important;
+        padding: 2px 8px !important;
+        min-height: 24px !important;
+        height: auto !important;
+        font-size: 0.70rem !important;
+        line-height: 1.15 !important;
+    }
+    div[data-testid="stExpander"] summary {
+        padding: 4px 8px !important;
+        min-height: 26px !important;
+        font-size: 0.70rem !important;
+    }
+
+    /* 6. 표 공통 스타일 (가운데 정렬 · 초슬림 패딩) */
     table {
         width: 100% !important;
         max-width: 100% !important;
         border-collapse: collapse;
-        margin: 0 0 10px 0 !important;
+        margin: 0 0 4px 0 !important;
     }
     table, th, td {
-        font-size: 0.6rem !important;
-        padding: 0.5px 3px !important;
+        font-size: 0.60rem !important;
+        padding: 1px 3px !important;
         line-height: 1.05 !important;
         text-align: center !important;
+        vertical-align: middle !important;
     }
-    
-    div[data-testid="stHorizontalBlock"] {
-        column-gap: 0.1rem !important;
-    }
-    
-    .block-container {
-        padding-bottom: 80px !important;
-    }
-    
+
+    /* 7. Plotly 차트 터치스크롤 및 차트 툴바(토글)를 차트 하단 내부(42px 하단여백)에 항상 선명하게 배치 */
     .stPlotlyChart {
         touch-action: pan-y !important;
+        overflow: visible !important;
+    }
+    .stPlotlyChart > div,
+    .js-plotly-plot,
+    .js-plotly-plot .plot-container,
+    .js-plotly-plot .svg-container {
+        overflow: visible !important;
+    }
+    .js-plotly-plot .plotly .modebar-container {
+        position: absolute !important;
+        top: auto !important;
+        bottom: 2px !important;
+        left: 0px !important;
+        right: 4px !important;
+        width: auto !important;
+        height: 22px !important;
+        display: flex !important;
+        justify-content: flex-end !important;
+        align-items: center !important;
+        z-index: 50 !important;
+        pointer-events: none !important;
+    }
+    .js-plotly-plot .plotly .modebar,
+    .js-plotly-plot .plotly .modebar.modebar--hover {
+        position: static !important;
+        top: auto !important;
+        right: auto !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        opacity: 1 !important;
+        visibility: visible !important;
+        pointer-events: auto !important;
+        background: rgba(75, 75, 75, 0.85) !important;
+        border-radius: 4px !important;
+        padding: 1px 4px !important;
+    }
+    .js-plotly-plot .plotly .modebar-group {
+        display: inline-flex !important;
+        align-items: center !important;
+        background: transparent !important;
+        padding: 0 2px !important;
+    }
+    .js-plotly-plot .plotly .modebar-btn {
+        height: 18px !important;
+        padding: 1px 3px !important;
+        opacity: 1 !important;
+    }
+    .js-plotly-plot .plotly .modebar-btn svg {
+        width: 14px !important;
+        height: 14px !important;
+    }
+    .js-plotly-plot .plotly .modebar-btn svg path {
+        fill: rgba(255, 255, 255, 0.92) !important;
+    }
+    .js-plotly-plot .plotly .modebar-btn:hover svg path,
+    .js-plotly-plot .plotly .modebar-btn.active svg path {
+        fill: #FFFFFF !important;
     }
 
-
-
-/* Prevent mobile browsers from artificially enlarging small text (Fix for mobile font size issue) */
-* {
-    -webkit-text-size-adjust: none !important;
-    text-size-adjust: none !important;
-}
-
-/* Refresh and Update buttons size to 1/2 */
-div.element-container:has(button[key="header_data_refresh_v400"]) button,
-div.element-container:has(button[key="header_data_update_v400"]) button {
-    font-size: 0.375rem !important; /* 1/2 of 0.75rem */
-    padding: 1px 5px !important;
-    min-height: 0px !important;
-    height: auto !important;
-}
-
-</style>
-""", unsafe_allow_html=True)
-
-
-
-# -----------------
-# Button and Gap CSS Injection
-st.markdown("""
-<style>
-
-
-
-/* Reduce gap between Radio buttons (Country and Period) */
-div[data-testid="stVerticalBlock"] > div.element-container:has(div[data-testid="stRadio"]) {
-margin-bottom: -5px !important;
-}
-div.element-container:has(div.row-widget.stRadio) {
-margin-top: 0px !important;
-margin-bottom: -5px !important;
-}
-
-/* Reduce gap between Main Tabs and Sub Tabs */
-/* Main tab list margin bottom */
-div[data-testid="stTabs"] > div[data-baseweb="tab-list"] {
-margin-bottom: 10px !important;
-}
-
-/* Sub tab list margin top */
-div[data-testid="stTabs"] > div[data-baseweb="tab-panel"] > div > div > div > div > div[data-testid="stTabs"] {
-margin-top: 10px !important;
-}
-
-/* Fix for the sub-tabs text overlapping the border */
-div[data-baseweb="tab-panel"] .stTabs [data-baseweb="tab-list"] {
-    margin-top: -0.5rem !important; /* Push it down so it clears the line */
-}
-
-/* Reduce padding inside tab panels */
-div[data-baseweb="tab-panel"] {
-    padding-top: 0px !important;
-}
-
-
+    /* 8. 모바일(갤럭시 S26+ 등) 화면 폭 최대화 */
+    @media (max-width: 768px) {
+        .block-container, section.main .block-container, div[data-testid="stMainBlockContainer"] {
+            padding-top: 0.08rem !important;
+            padding-left: 0.25rem !important;
+            padding-right: 0.25rem !important;
+        }
+        div[data-testid="stTabs"] [data-baseweb="tab-list"] {
+            gap: 4px !important;
+        }
+        div[data-testid="stTabs"] [data-baseweb="tab-list"] button[role="tab"] {
+            padding: 1px 4px !important;
+            min-height: 22px !important;
+            height: 22px !important;
+        }
+        div[data-testid="stTabs"] [data-baseweb="tab-list"] button[role="tab"] p {
+            font-size: 0.68rem !important;
+        }
+        div[data-testid="stRadio"] > div[role="radiogroup"] {
+            gap: 2px !important;
+        }
+        div[data-testid="stRadio"] label {
+            padding: 1px 3px !important;
+            min-height: 19px !important;
+        }
+        div[data-testid="stRadio"] label p {
+            font-size: 0.68rem !important;
+        }
+    }
 </style>
 """, unsafe_allow_html=True)
 
 main_ui = st.container(gap=None)
 
-# 모바일 강제 축소 (사용자 요청) CSS
-st.markdown("""
-<style>
-@media (max-width: 768px) {
-    /* 1. 텍스트 강제 확대 방지 (모든 요소) */
-    html, body, div, p, span, button {
-        -webkit-text-size-adjust: none !important;
-        text-size-adjust: none !important;
-    }
-    
-    /* 2. 상단 리프레쉬/업데이트 버튼 강제 축소 (크기 및 폰트) */
-    .stButton > button {
-        transform: scale(0.85) !important;
-        transform-origin: left center !important;
-        margin: -2px 0px !important; /* 스케일로 인해 생기는 빈 공간 상쇄 */
-    }
-    
-    /* 3. 메인 탭 및 서브 탭 글씨 강제 축소 */
-    div[data-testid="stTabs"] [data-baseweb="tab-list"] button p {
-        font-size: 8px !important;
-        transform: scale(0.9) !important;
-        transform-origin: center center !important;
-    }
-    
-    /* 4. 라디오 버튼 (세부/1M) 글씨 강제 축소 */
-    div[data-testid="stRadio"] label div[data-testid="stMarkdownContainer"] p {
-        font-size: 0.75rem !important;
-        transform: scale(1.0) !important;
-        transform-origin: left center !important;
-    }
-}
-</style>
-""", unsafe_allow_html=True)
-
-with main_ui.container(horizontal=True, gap=None):
-    if st.button("refresh", key="header_data_refresh_v400"):
-        st.cache_data.clear()
-        st.rerun()
-    if st.button("종목출입 업데이트", key="header_data_update_v400"):
-        with st.spinner("최신 종목 정보를 가져오는 중입니다..."):
-            update_tickers()
-        st.rerun()
-
-# -----------------
-
-# Global Selectors (Sync Country and Period)
-
-
+# Global Selectors (refresh 버튼 삭제 -> 브라우저 새로고침 5분 증분캐시, 종목출입 업데이트는 모니터링>기관동향 내부로 이동)
 with main_ui:
-    # Country Selection
     if 'selected_country' not in st.session_state or st.session_state.selected_country in ["세부", "QQQ", "SOXX", "한국", "요약"]:
         st.session_state.selected_country = "미국"
-        
+
     country_options = ["미국", "모니터링"]
     if st.session_state.selected_country not in country_options:
         st.session_state.selected_country = "미국"
@@ -848,29 +959,6 @@ with main_ui:
     )
     st.session_state.selected_country = selected_country
 
-
-
-with main_ui:
-    # 모바일 환경 대응 라디오 버튼 크기/간격 축소 CSS 주입
-    st.markdown("""
-    <style>
-        div[data-testid="stRadio"] > div {
-            gap: 2px !important;
-    }
-        div[data-testid="stRadio"] label {
-            font-size: 0.75rem !important;
-            padding: 2px 6px !important;
-            margin-right: 2px !important;
-    }
-        div[data-testid="stRadio"] label div[data-testid="stMarkdownContainer"] p {
-            font-size: 0.75rem !important;
-    }
-    
-
-</style>
-    """, unsafe_allow_html=True)
-    
-    # Period Selection (1m, 3m, 6m, 12m, 24m, 48m 순서 정렬)
     selected_period = st.radio(
         "Period",
         options=["1M", "3M", "6M", "12M", "24M", "48M"],
@@ -966,6 +1054,7 @@ def excel_slope(y, x):
 COMMON_CONFIG = {
     'scrollZoom': False,
     'displayModeBar': True,
+    'displaylogo': False,
     'doubleClick': 'reset'
 }
 COMMON_LAYOUT = dict(
@@ -1232,808 +1321,201 @@ def fetch_index_prices():
         e = pd.Series(dtype=float)
         return e, e, e
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=300, show_spinner=False)
 def fetch_and_process_data():
     start_date_str = "2018-01-01"
-    qqq = yf.download('QQQ', start=start_date_str, progress=False)
-    if isinstance(qqq.columns, pd.MultiIndex): qqq.columns = qqq.columns.get_level_values(0)
-    qqq_df = qqq[['Close']].rename(columns={'Close': 'QQQ'}) if not qqq.empty and 'Close' in qqq.columns else pd.DataFrame(columns=['QQQ'])
-    if getattr(qqq_df.index, 'tz', None) is not None:
-        qqq_df.index = qqq_df.index.tz_localize(None)
+
+    yf_symbols = [
+        "QQQ", "SOXX",
+        "^VIX", "^VIX9D", "^VIX3M", "^VIX6M", "^VVIX", "^SKEW", "^VXN", "^VIXEQ",
+        "^TNX", "^IRX", "^FVX", "^TYX", "2YY=F",
+        "HYG", "LQD", "IEF", "SHY", "TLT",
+        "SPY", "RSP", "IWM", "SMH",
+        "XLK", "XLP", "XLV", "XLRE", "XLU", "XLF", "XLY", "XLB", "XLE", "XLC", "XLI", "GLD", "BRK-B",
+        "DX-Y.NYB",
+    ]
+
+    cache_pkl = os.path.join(APP_DIR, "market_data_cache.pkl.gz")
+    backup_csv = os.path.join(APP_DIR, "fgi_historical_backup.csv")
+
+    raw_pack = qe.fetch_incremental_market_raw(
+        cache_path=cache_pkl,
+        yf_symbols=yf_symbols,
+        fred_ids=("DFII10", "DGS2", "T10Y2Y"),
+        start_dt=start_date_str,
+        fallback_fgi_csv=backup_csv,
+    )
+    fetched = raw_pack.get("yf", {})
+    fred_map = raw_pack.get("fred", {})
+    fred_dfii10 = fred_map.get("DFII10", pd.Series(dtype=float))
+    fred_dgs2 = fred_map.get("DGS2", pd.Series(dtype=float))
+    fred_t10y2y = fred_map.get("T10Y2Y", pd.Series(dtype=float))
+    fg_series = raw_pack.get("fgi", pd.Series(dtype=float))
+    dix_df = raw_pack.get("dix", pd.DataFrame())
+
+    qqq_ohlcv = fetched.get("QQQ", pd.DataFrame())
+    if qqq_ohlcv.empty:
+        return pd.DataFrame()
+
+    qqq_df = qqq_ohlcv[["Open", "High", "Low", "Close", "Volume"]].rename(
+        columns={"Open": "QQQ_Open", "High": "QQQ_High", "Low": "QQQ_Low", "Close": "QQQ", "Volume": "QQQ_Volume"}
+    )
     qqq_df.index = pd.to_datetime(qqq_df.index).normalize()
 
-    soxx = yf.download('SOXX', start=start_date_str, progress=False)
-    if isinstance(soxx.columns, pd.MultiIndex): soxx.columns = soxx.columns.get_level_values(0)
-    soxx_cols = {}
-    if not soxx.empty:
-        if 'Close' in soxx.columns: soxx_cols['Close'] = 'SOXX'
-        if 'Volume' in soxx.columns: soxx_cols['Volume'] = 'SOXX_Volume'
-    soxx_df = soxx[list(soxx_cols.keys())].rename(columns=soxx_cols) if soxx_cols else pd.DataFrame(columns=['SOXX', 'SOXX_Volume'])
-    if getattr(soxx_df.index, 'tz', None) is not None:
-        soxx_df.index = soxx_df.index.tz_localize(None)
-    soxx_df.index = pd.to_datetime(soxx_df.index).normalize()
-    
-    s_nav_qqq = fetch_naver_qqq_prices()
-    realtime_qqq = s_nav_qqq.iloc[-1] if not s_nav_qqq.empty else None
-    
+    soxx_ohlcv = fetched.get("SOXX", pd.DataFrame())
+    if not soxx_ohlcv.empty:
+        soxx_df = soxx_ohlcv[["Open", "High", "Low", "Close", "Volume"]].rename(
+            columns={"Open": "SOXX_Open", "High": "SOXX_High", "Low": "SOXX_Low", "Close": "SOXX", "Volume": "SOXX_Volume"}
+        )
+        soxx_df.index = pd.to_datetime(soxx_df.index).normalize()
+    else:
+        soxx_df = pd.DataFrame(columns=["SOXX_Open", "SOXX_High", "SOXX_Low", "SOXX", "SOXX_Volume"])
+
+    # Tier 3: Ultra-light real-time prices for BOTH QQQ & SOXX (Regular + Pre-Market + After-Hours)
+    rt_quotes = qe.fetch_realtime_qqq_soxx(("QQQ", "SOXX"), timeout=3.5)
+    mkt_sess = qe.get_us_market_session()
+    us_now = mkt_sess["us_now"]
     last_closed_date = qqq_df.index[-1] if not qqq_df.empty else None
     is_after_hours = False
     next_trading_day = None
-    
     if last_closed_date is not None:
-        import pytz
-        us_tz = pytz.timezone('America/New_York')
-        us_now = datetime.datetime.now(us_tz)
-        
-        # New York 시간 기준으로 정규장(16:00) 마감 이후 또는 주말인 경우 after-hours로 판단
         if us_now.date() > last_closed_date.date():
             is_after_hours = True
         elif us_now.date() == last_closed_date.date() and us_now.time() >= datetime.time(16, 0):
             is_after_hours = True
-            
         if is_after_hours:
             next_trading_day = last_closed_date + datetime.timedelta(days=1)
             while next_trading_day.weekday() >= 5:
                 next_trading_day += datetime.timedelta(days=1)
-                
-    if realtime_qqq is not None and last_closed_date is not None:
-        if is_after_hours:
-            # 장마감 후에는 오늘 종가를 동결하고 다음 영업일 행에 실시간 가격 기록
-            if next_trading_day not in qqq_df.index:
-                qqq_df.loc[next_trading_day] = [realtime_qqq]
+
+    def _apply_rt_price(asset_df, sym_name, rt_info):
+        if asset_df.empty or not rt_info or last_closed_date is None:
+            return asset_df
+        rt_p = rt_info.get("price")
+        if rt_p is None or float(rt_p) <= 0:
+            return asset_df
+        rt_p = float(rt_p)
+        hi_col, lo_col = f"{sym_name}_High", f"{sym_name}_Low"
+        if is_after_hours and next_trading_day is not None:
+            if next_trading_day not in asset_df.index:
+                prev_row = asset_df.iloc[-1].copy()
+                prev_row[sym_name] = rt_p
+                if hi_col in prev_row.index:
+                    prev_row[hi_col] = max(float(prev_row[hi_col]), rt_p)
+                if lo_col in prev_row.index:
+                    prev_row[lo_col] = min(float(prev_row[lo_col]), rt_p)
+                asset_df.loc[next_trading_day] = prev_row
             else:
-                qqq_df.loc[next_trading_day, 'QQQ'] = realtime_qqq
-        else:
-            # 정규장 중에는 오늘 날짜에 실시간 가격 반영
-            qqq_df.loc[last_closed_date, 'QQQ'] = realtime_qqq
-            
-    qqq_df = qqq_df.sort_index()
-        
-    vix = yf.download('^VIX', start=start_date_str, progress=False)
-    if isinstance(vix.columns, pd.MultiIndex): vix.columns = vix.columns.get_level_values(0)
-    vix_df = vix[['Close']].rename(columns={'Close': 'VIX'}) if not vix.empty and 'Close' in vix.columns else pd.DataFrame(columns=['VIX'])
-    
-    # 신규 추가: TNX (10년물 국채 금리), HYG (하이일드 채권 ETF)
-    tnx = yf.download('^TNX', start=start_date_str, progress=False)
-    if isinstance(tnx.columns, pd.MultiIndex): tnx.columns = tnx.columns.get_level_values(0)
-    tnx_df = tnx[['Close']].rename(columns={'Close': 'TNX'}) if not tnx.empty and 'Close' in tnx.columns else pd.DataFrame(columns=['TNX'])
-    
-    hyg = yf.download('HYG', start=start_date_str, progress=False)
-    if isinstance(hyg.columns, pd.MultiIndex): hyg.columns = hyg.columns.get_level_values(0)
-    hyg_df = hyg[['Close']].rename(columns={'Close': 'HYG'}) if not hyg.empty and 'Close' in hyg.columns else pd.DataFrame(columns=['HYG'])
-    
-    # 2차 탐색을 위한 SKEW 및 VVIX 데이터 추가 다운로드
-    skew = yf.download('^SKEW', start=start_date_str, progress=False)
-    if isinstance(skew.columns, pd.MultiIndex): skew.columns = skew.columns.get_level_values(0)
-    skew_df = skew[['Close']].rename(columns={'Close': 'SKEW'}) if not skew.empty and 'Close' in skew.columns else pd.DataFrame(columns=['SKEW'])
-    
-    vvix = yf.download('^VVIX', start=start_date_str, progress=False)
-    if isinstance(vvix.columns, pd.MultiIndex): vvix.columns = vvix.columns.get_level_values(0)
-    vvix_df = vvix[['Close']].rename(columns={'Close': 'VVIX'}) if not vvix.empty and 'Close' in vvix.columns else pd.DataFrame(columns=['VVIX'])
-    
-    # 채권 ETF (10년물 IEF, 단기채 SHY, 장기채 TLT) 다운로드
-    ief = yf.download('IEF', start=start_date_str, progress=False)
-    if isinstance(ief.columns, pd.MultiIndex): ief.columns = ief.columns.get_level_values(0)
-    ief_df = ief[['Close']].rename(columns={'Close': 'IEF'}) if not ief.empty and 'Close' in ief.columns else pd.DataFrame(columns=['IEF'])
-    
-    shy = yf.download('SHY', start=start_date_str, progress=False)
-    if isinstance(shy.columns, pd.MultiIndex): shy.columns = shy.columns.get_level_values(0)
-    shy_df = shy[['Close']].rename(columns={'Close': 'SHY'}) if not shy.empty and 'Close' in shy.columns else pd.DataFrame(columns=['SHY'])
+                asset_df.loc[next_trading_day, sym_name] = rt_p
+                if hi_col in asset_df.columns:
+                    asset_df.loc[next_trading_day, hi_col] = max(float(asset_df.loc[next_trading_day, hi_col]), rt_p)
+                if lo_col in asset_df.columns:
+                    asset_df.loc[next_trading_day, lo_col] = min(float(asset_df.loc[next_trading_day, lo_col]), rt_p)
+        elif last_closed_date in asset_df.index:
+            asset_df.loc[last_closed_date, sym_name] = rt_p
+            if hi_col in asset_df.columns:
+                asset_df.loc[last_closed_date, hi_col] = max(float(asset_df.loc[last_closed_date, hi_col]), rt_p)
+            if lo_col in asset_df.columns:
+                asset_df.loc[last_closed_date, lo_col] = min(float(asset_df.loc[last_closed_date, lo_col]), rt_p)
+        return asset_df.sort_index()
 
-    tlt = yf.download('TLT', start=start_date_str, progress=False)
-    if isinstance(tlt.columns, pd.MultiIndex): tlt.columns = tlt.columns.get_level_values(0)
-    tlt_df = tlt[['Close']].rename(columns={'Close': 'TLT'}) if not tlt.empty and 'Close' in tlt.columns else pd.DataFrame(columns=['TLT'])
+    qqq_df = _apply_rt_price(qqq_df, "QQQ", rt_quotes.get("QQQ"))
+    soxx_df = _apply_rt_price(soxx_df, "SOXX", rt_quotes.get("SOXX"))
 
-    # 2년물 국채금리(2YY=F), 30년물 국채금리(^TYX) 다운로드
-    us2y = yf.download('2YY=F', start=start_date_str, progress=False)
-    if isinstance(us2y.columns, pd.MultiIndex): us2y.columns = us2y.columns.get_level_values(0)
-    us2y_df = us2y[['Close']].rename(columns={'Close': 'US2Y'}) if not us2y.empty and 'Close' in us2y.columns else pd.DataFrame(columns=['US2Y'])
+    col_series = {}
+    rename_map = {
+        "^VIX": "VIX", "^VIX9D": "VIX9D", "^VIX3M": "VIX3M", "^VIX6M": "VIX6M",
+        "^VVIX": "VVIX", "^SKEW": "SKEW", "^VXN": "VXN", "^VIXEQ": "VIXEQ",
+        "^TNX": "TNX", "^IRX": "IRX", "^FVX": "FVX", "^TYX": "US30Y", "2YY=F": "US2Y",
+        "DX-Y.NYB": "DXY",
+    }
+    for sym in yf_symbols:
+        if sym in ("QQQ", "SOXX"):
+            continue
+        d_sym = fetched.get(sym, pd.DataFrame())
+        if not d_sym.empty and "Close" in d_sym.columns:
+            col_series[rename_map.get(sym, sym)] = d_sym["Close"]
 
-    us30y = yf.download('^TYX', start=start_date_str, progress=False)
-    if isinstance(us30y.columns, pd.MultiIndex): us30y.columns = us30y.columns.get_level_values(0)
-    us30y_df = us30y[['Close']].rename(columns={'Close': 'US30Y'}) if not us30y.empty and 'Close' in us30y.columns else pd.DataFrame(columns=['US30Y'])
+    if "VIXEQ" in col_series and "VXN" in col_series:
+        col_series["VIXEQ"] = col_series["VIXEQ"].combine_first(col_series["VXN"])
+    elif "VXN" in col_series:
+        col_series["VIXEQ"] = col_series["VXN"]
 
-    # VIXEQ 다운로드 (VXN과 결합하여 완벽한 연속 시계열 확보)
-    vixeq = yf.download('^VIXEQ', start=start_date_str, progress=False)
-    if isinstance(vixeq.columns, pd.MultiIndex): vixeq.columns = vixeq.columns.get_level_values(0)
-    vixeq_df = vixeq[['Close']].rename(columns={'Close': 'VIXEQ'}) if not vixeq.empty and 'Close' in vixeq.columns else pd.DataFrame(columns=['VIXEQ'])
-    vxn = yf.download('^VXN', start=start_date_str, progress=False)
-    if isinstance(vxn.columns, pd.MultiIndex): vxn.columns = vxn.columns.get_level_values(0)
-    vxn_df = vxn[['Close']].rename(columns={'Close': 'VIXEQ'}) if not vxn.empty and 'Close' in vxn.columns else pd.DataFrame(columns=['VIXEQ'])
-    vixeq_df = vixeq_df.combine_first(vxn_df)
-    if hasattr(vixeq_df.index, 'normalize'): vixeq_df.index = vixeq_df.index.normalize()
+    if not fred_dgs2.empty:
+        col_series["US2Y"] = col_series["US2Y"].combine_first(fred_dgs2) if "US2Y" in col_series else fred_dgs2
+    if not fred_dfii10.empty:
+        col_series["FRED_DFII10"] = fred_dfii10
+    if not fred_t10y2y.empty:
+        col_series["FRED_T10Y2Y"] = fred_t10y2y
 
-    # 11대 섹터 ETF 및 GLD(금) 다운로드
-    sector_tickers = ['XLK', 'XLP', 'XLV', 'XLRE', 'XLU', 'XLF', 'XLY', 'XLB', 'XLE', 'XLC', 'XLI', 'GLD', 'BRK-B']
-    sec_data = yf.download(sector_tickers, start=start_date_str, progress=False)
-    if not sec_data.empty and 'Close' in sec_data.columns:
-        sec_df = sec_data['Close']
-        if isinstance(sec_df.columns, pd.MultiIndex):
-            sec_df.columns = sec_df.columns.get_level_values(0)
-    else:
-        sec_df = pd.DataFrame(columns=sector_tickers)
-    if hasattr(sec_df.index, 'normalize'): sec_df.index = sec_df.index.normalize()
-
-    # Fear & Greed Index (FGI) 데이터 수집:
-    # 1) GitHub 오픈소스 저장소 (whit3rabbit/fear-greed-data)에서 2011년 이후 전기간 정밀 일별 데이터 다운로드
-    # 2) CNN Dataviz 실시간 API를 통해 최신 당일 실시간 수치 보강
-    # 3) 로컬 백업 CSV를 통해 오프라인/네트워크 장애 시에도 100% 안전하게 복구
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
-    backup_csv = os.path.join(os.path.dirname(__file__), "fgi_historical_backup.csv") if '__file__' in globals() else "fgi_historical_backup.csv"
-    fg_series = pd.Series(dtype=float, name='FearGreedIndex')
-    
-    # 1. GitHub 오픈소스 장기 데이터셋 로드
-    github_urls = [
-        "https://raw.githubusercontent.com/whit3rabbit/fear-greed-data/main/fear-greed.csv",
-        "https://raw.githubusercontent.com/whit3rabbit/fear-greed-data/master/fear-greed.csv"
-    ]
-    for g_url in github_urls:
-        try:
-            res = requests.get(g_url, headers=headers, timeout=5)
-            if res.status_code == 200:
-                import io
-                df_gh = pd.read_csv(io.StringIO(res.text))
-                df_gh['Date'] = pd.to_datetime(df_gh['Date']).dt.normalize()
-                df_gh = df_gh.dropna(subset=['Date', 'Fear Greed']).drop_duplicates(subset=['Date'], keep='last')
-                s_gh = pd.Series(df_gh['Fear Greed'].values, index=df_gh['Date'], name='FearGreedIndex')
-                fg_series = fg_series.combine_first(s_gh)
-                break
-        except Exception:
-            pass
-            
-    # 2. CNN Dataviz 실시간 API 호출하여 최신 당일 데이터 보강
-    cnn_urls = [
-        f"https://production.dataviz.cnn.io/index/fearandgreed/graphdata/{datetime.date.today().strftime('%Y-%m-%d')}",
-        "https://production.dataviz.cnn.io/index/fearandgreed/graphdata/2020-10-01"
-    ]
-    for c_url in cnn_urls:
-        try:
-            res = requests.get(c_url, headers=headers, timeout=5)
-            if res.status_code == 200:
-                res_json = res.json()
-                data = res_json.get('fear_and_greed_historical', {}).get('data', [])
-                if data:
-                    df_cnn = pd.DataFrame(data)
-                    df_cnn['Date'] = pd.to_datetime(df_cnn['x'], unit='ms').dt.normalize()
-                    df_cnn = df_cnn.dropna(subset=['Date', 'y']).drop_duplicates(subset=['Date'], keep='last')
-                    s_cnn = pd.Series(df_cnn['y'].values, index=df_cnn['Date'], name='FearGreedIndex')
-                    fg_series = s_cnn.combine_first(fg_series)
-                    break
-        except Exception:
-            pass
-            
-    # 3. 로컬 백업 저장 및 장애 시 복구
     if not fg_series.empty:
-        try:
-            fg_series.to_frame().to_csv(backup_csv, encoding='utf-8')
-        except Exception:
-            pass
-    elif os.path.exists(backup_csv):
-        try:
-            df_b = pd.read_csv(backup_csv, index_col=0, parse_dates=True)
-            fg_series = df_b['FearGreedIndex']
-        except Exception:
-            pass
-            
-    if hasattr(qqq_df.index, 'normalize'): qqq_df.index = qqq_df.index.normalize()
-    if hasattr(vix_df.index, 'normalize'): vix_df.index = vix_df.index.normalize()
-    if fg_series.empty:
-        fg_series = pd.Series([50.0], index=[datetime.date.today()], name='FearGreedIndex')
-    fg_df = fg_series.to_frame('FearGreedIndex').sort_index()
-    fg_df = fg_df[~fg_df.index.duplicated(keep='last')]
-    
-    # 조인
-    df = qqq_df.join(soxx_df, how='outer')\
-               .join(vix_df, how='outer')\
-               .join(vixeq_df, how='outer')\
-               .join(tnx_df, how='outer')\
-               .join(us2y_df, how='outer')\
-               .join(us30y_df, how='outer')\
-               .join(hyg_df, how='outer')\
-               .join(ief_df, how='outer')\
-               .join(shy_df, how='outer')\
-               .join(tlt_df, how='outer')\
-               .join(skew_df, how='outer')\
-               .join(vvix_df, how='outer')\
-               .join(sec_df, how='outer')\
-               .join(fg_df, how='outer')\
-               .ffill().bfill()
-    df = df.reindex(qqq_df.index)
-
-    # XLP(50%) + XLE(25%) + XLV(25%) 복합 방어 포트폴리오 지수
-    if 'XLP' in df.columns and 'XLE' in df.columns and 'XLV' in df.columns:
-        port_ret = (df['XLP'].pct_change() * 0.50 + df['XLE'].pct_change() * 0.25 + df['XLV'].pct_change() * 0.25)
-        df['PORT_DEF_50_25_25'] = (1 + port_ret.fillna(0)).cumprod() * 100.0
-    
-    # 고급 보조지표 실시간 연산 추가
-    # 1) QQQ RSI (14일)
-    delta = df['QQQ'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    rs = gain / (loss + 1e-10)
-    df['QQQ_RSI'] = 100 - (100 / (1 + rs))
-    
-    # QQQ RSI (7일)
-    gain7 = (delta.where(delta > 0, 0)).rolling(window=7).mean()
-    loss7 = (-delta.where(delta < 0, 0)).rolling(window=7).mean()
-    rs7 = gain7 / (loss7 + 1e-10)
-    df['QQQ_RSI7'] = 100 - (100 / (1 + rs7))
-    
-    # 2) QQQ 볼린저 밴드 %B (20일)
-    ma20 = df['QQQ'].rolling(20).mean()
-    std20 = df['QQQ'].rolling(20).std()
-    df['QQQ_%B'] = (df['QQQ'] - (ma20 - 2 * std20)) / (4 * std20 + 1e-10)
-    
-    # 3) VIX Z-score (200일 기준)
-    vix_ma200 = df['VIX'].rolling(200).mean()
-    vix_std200 = df['VIX'].rolling(200).std()
-    df['VIX_Z'] = (df['VIX'] - vix_ma200) / (vix_std200 + 1e-10)
-    
-    # VIX 퍼센타일 (252일 롤링)
-    df['VIX_Pct'] = df['VIX'].rolling(252, min_periods=60).rank(pct=True)
-    
-    # FGI 퍼센타일
-    df['FGI_Pct'] = df['FearGreedIndex'].rolling(252, min_periods=60).rank(pct=True)
-    
-    # QQQ 낙폭 및 드로우다운 퍼센타일
-    df['QQQ_Peak'] = df['QQQ'].rolling(252, min_periods=1).max()
-    df['QQQ_DD'] = (df['QQQ_Peak'] - df['QQQ']) / df['QQQ_Peak']
-    df['DD_Pct'] = df['QQQ_DD'].rolling(252, min_periods=60).rank(pct=True)
-    df['SOXX_RSI'] = df['QQQ_RSI']
-    df['SOXX_RSI7'] = df['QQQ_RSI7']
-    df['SOXX_%B'] = df['QQQ_%B']
-    df['SOXX_Peak'] = df['QQQ_Peak']
-    df['SOXX_DD'] = df['QQQ_DD']
-    
-    # 4) 금리 변화율 (10일 국채 금리 모멘텀)
-    df['TNX_ROC'] = df['TNX'].pct_change(10)
-    
-    # 5) HYG RSI (14일)
-    delta_hyg = df['HYG'].diff()
-    gain_hyg = (delta_hyg.where(delta_hyg > 0, 0)).rolling(window=14).mean()
-    loss_hyg = (-delta_hyg.where(delta_hyg < 0, 0)).rolling(window=14).mean()
-    rs_hyg = gain_hyg / (loss_hyg + 1e-10)
-    df['HYG_RSI'] = 100 - (100 / (1 + rs_hyg))
-    
-    # 2차 탐색용 추가 보조지표 계산
-    df['SKEW_Low'] = df['SKEW'] < 110
-    
-    # VVIX 60일 Z-score 및 퍼센타일
-    vvix_ma = df['VVIX'].rolling(60).mean()
-    vvix_std = df['VVIX'].rolling(60).std()
-    df['VVIX_Z'] = (df['VVIX'] - vvix_ma) / (vvix_std + 1e-10)
-    df['VVIX_Pct'] = df['VVIX'].rolling(252, min_periods=60).rank(pct=True)
-
-
-    df['(FGI-VIX)/5'] = (df['FearGreedIndex'] - df['VIX']) / 5
-    df['(FGI-VIX)/5 2MA'] = df['(FGI-VIX)/5'].rolling(window=2).mean().bfill()
-    df_s = df.copy().reset_index()
-    df_s.rename(columns={df_s.columns[0]: 'Date'}, inplace=True)
-    df_s['Date'] = pd.to_datetime(df_s['Date'])
-    df_s = df_s.sort_values('Date').reset_index(drop=True)
-    REF_QQQ_SCALE = 360.0
-    _q_prev_s = df_s['QQQ'].shift(1).bfill().replace(0, np.nan).bfill()
-    df_s['슬로프'] = df_s['QQQ'].diff() * (REF_QQQ_SCALE / _q_prev_s)
-    sl = df_s['슬로프'].values
-    df_s['슬로프5일합'] = slope_sum_lagged(sl, 5)
-    df_s['슬로프10일합'] = slope_sum_lagged(sl, 10)
-    df_s['슬로프20일합'] = slope_sum_lagged(sl, 20)
-    df_s['슬로프30일합'] = slope_sum_lagged(sl, 30)
-    df_s['슬로프40일합'] = slope_sum_lagged(sl, 40)
-    df_s['슬로프50일합'] = slope_sum_lagged(sl, 50)
-    df_s['슬로프60일합'] = slope_sum_lagged(sl, 60)
-    df_s['슬로프70일합'] = slope_sum_lagged(sl, 70)
-    df_s['슬로프80일합'] = slope_sum_lagged(sl, 80)
-
-    # 방어포트(PORT_DEF_50_25_25) 10~70일 슬로프합 7단계 사전 계산 (2018년부터 100% 완전 연산)
-    if 'PORT_DEF_50_25_25' in df_s.columns:
-        sl_port = df_s['PORT_DEF_50_25_25'].diff().values
-        port_configs = [(10, -2.2), (20, -3.0), (30, -3.8), (40, -4.5), (50, -5.2), (60, -5.8), (70, -6.2)]
-        port_conds = [slope_sum_lagged(sl_port, d) <= th for d, th in port_configs]
-        df_s['port_slope_cnt'] = np.sum(port_conds, axis=0)
+        col_series["FearGreedIndex"] = fg_series[~fg_series.index.duplicated(keep='last')].sort_index()
     else:
-        df_s['port_slope_cnt'] = 0
-    # QQQ 기준 상하한 임계값 설정 (새로운 조건: 하한 -10~-40 및 하위호환 5, 10, 20, 40)
-    df_s['5일상한'] = 20;  df_s['5일하한'] = -20
-    df_s['10일상한'] = 15; df_s['10일하한'] = -15
-    df_s['20일상한'] = 20; df_s['20일하한'] = -20
-    df_s['30일상한'] = 25; df_s['30일하한'] = -25
-    df_s['40일상한'] = 30; df_s['40일하한'] = -30
-    df_s['50일상한'] = 35; df_s['50일하한'] = -35
-    df_s['60일상한'] = 40; df_s['60일하한'] = -40
-    df_s['70일상한'] = 45; df_s['70일하한'] = -45
-    
-    max_val = float(df_s['QQQ'].max()) * 1.5
-    for days in [5, 10, 20, 40]:
-        sc = f'슬로프{days}일합'
-        dc = f'{days}일하한'
-        diff = df_s[dc] - df_s[sc]
-        df_s[f'{days}일_초록'] = np.where((diff >= 0) & (diff < 10), max_val, 0)
-        df_s[f'{days}일_주황'] = np.where((diff >= 10) & (diff < 20), max_val, 0)
-        df_s[f'{days}일_빨강'] = np.where((diff >= 20) & (diff < 30), max_val, 0)
-        df_s[f'{days}일_검정'] = np.where(diff >= 30, max_val, 0)
-        
-    # 신규 슬로프합 (당일 QQQ 포함 슬로프합) 및 감지 신호 계산 추가
-    for days in [5, 10, 20, 30, 40, 50, 60, 70, 80]:
-        df_s[f'신규슬로프{days}일합'] = slope_sum_lagged(sl, days)
-        
-    for days in [5, 10, 20, 30, 40, 50, 60, 70]:
-        sc = f'신규슬로프{days}일합'
-        dc = f'{days}일하한'
-        diff = df_s[dc] - df_s[sc]
-        df_s[f'{days}일_신규_초록'] = np.where((diff >= 0) & (diff < 10), max_val, 0)
-        df_s[f'{days}일_신규_주황'] = np.where((diff >= 10) & (diff < 20), max_val, 0)
-        df_s[f'{days}일_신규_빨강'] = np.where((diff >= 20) & (diff < 30), max_val, 0)
-        df_s[f'{days}일_신규_검정'] = np.where(diff >= 30, max_val, 0)
-        
-    # 엑셀식 테스트 슬로프 계산 추가
-    qqq_vals = df_s['QQQ'].values
-    date_ordinals = df_s['Date'].map(lambda d: d.toordinal()).values
-    cal_sl = np.zeros(len(df_s))
-    for i in range(1, len(df_s)):
-        _raw_sl = excel_slope(qqq_vals[i-1:i+1], date_ordinals[i-1:i+1])
-        _prev_q = qqq_vals[i-1] if qqq_vals[i-1] > 0 else REF_QQQ_SCALE
-        cal_sl[i] = _raw_sl * (REF_QQQ_SCALE / _prev_q)
-    df_s['테스트_일일슬로프'] = cal_sl
-    
-    for days in [5, 10, 20, 30, 40, 50, 60, 70, 80]:
-        df_s[f'테스트_슬로프{days}일합'] = slope_sum_lagged(cal_sl, days + 1)
-        
-    for days in [5, 10, 20, 30, 40, 50, 60, 70]:
-        sc = f'테스트_슬로프{days}일합'
-        dc = f'{days}일하한'
-        diff = df_s[dc] - df_s[sc]
-        df_s[f'{days}일_테스트_초록'] = np.where((diff >= 0) & (diff < 10), max_val, 0)
-        df_s[f'{days}일_테스트_주황'] = np.where((diff >= 10) & (diff < 20), max_val, 0)
-        df_s[f'{days}일_테스트_빨강'] = np.where((diff >= 20) & (diff < 30), max_val, 0)
-        df_s[f'{days}일_테스트_검정'] = np.where(diff >= 30, max_val, 0)
+        col_series["FearGreedIndex"] = pd.Series([50.0], index=[pd.to_datetime(datetime.date.today())], name='FearGreedIndex')
 
-    # (FGI-VIX)/5 의 슬로프합 추가 (고점 과열-이탈 모멘텀 및 가중치 1.1x~1.5x + 패널티 0.9x~0.5x 전략)
-    for days in [10, 20, 30, 40, 50, 60, 70]:
-        prev_mean_fv5 = df_s['(FGI-VIX)/5'].shift(1).rolling(days).mean()
-        drop_ratio_fv5 = (prev_mean_fv5 - df_s['(FGI-VIX)/5']) / (prev_mean_fv5.abs() + 1e-9)
-        
-        factor_fv5 = pd.Series(1.0, index=df_s.index)
-        factor_fv5[drop_ratio_fv5 >= 0.10] = 1.10
-        factor_fv5[drop_ratio_fv5 >= 0.20] = 1.20
-        factor_fv5[drop_ratio_fv5 >= 0.30] = 1.30
-        factor_fv5[drop_ratio_fv5 >= 0.40] = 1.40
-        factor_fv5[drop_ratio_fv5 >= 0.50] = 1.50
-        
-        factor_fv5[drop_ratio_fv5 <= -0.10] = 0.90
-        factor_fv5[drop_ratio_fv5 <= -0.20] = 0.80
-        factor_fv5[drop_ratio_fv5 <= -0.30] = 0.70
-        factor_fv5[drop_ratio_fv5 <= -0.40] = 0.60
-        factor_fv5[drop_ratio_fv5 <= -0.50] = 0.50
-        
-        fv5_high_xd = df_s['(FGI-VIX)/5'].rolling(days).max()
-        drop_from_high = fv5_high_xd - df_s['(FGI-VIX)/5']
-        
-        df_s[f'FV5_슬로프{days}일합'] = (drop_from_high + (df_s['(FGI-VIX)/5'] >= 5.0) * 1.5) * factor_fv5.values
+    if isinstance(dix_df, pd.DataFrame) and not dix_df.empty and "gex" in dix_df.columns and "dix" in dix_df.columns:
+        col_series["GEX"] = dix_df["gex"]
+        col_series["GEX_Bil"] = dix_df["gex"] / 1e9
+        col_series["DIX"] = dix_df["dix"]
 
-    # ── [3대 통합 괴물지표] 2018년부터 누적 피처 100% 완전 연산 ──
-    try:
-        if 'Volume' not in df_s.columns and 'QQQ' in df.columns:
-            df_s['Volume'] = qqq['Volume'].reindex(df.index).ffill().values if 'Volume' in qqq.columns else 0.0
-        
-        df_s['QQQ_Peak'] = df_s['QQQ'].cummax()
-        df_s['QQQ_DD'] = (df_s['QQQ_Peak'] - df_s['QQQ']) / (df_s['QQQ_Peak'] + 1e-10)
-        
-        _qqq_scale_fac = REF_QQQ_SCALE / df_s['QQQ'].replace(0, np.nan).bfill()
-        _ema12 = df_s['QQQ'].ewm(span=12, adjust=False).mean()
-        _ema26 = df_s['QQQ'].ewm(span=26, adjust=False).mean()
-        _macd = _ema12 - _ema26
-        _macd_sig = _macd.ewm(span=9, adjust=False).mean()
-        df_s['MACD_Hist'] = (_macd - _macd_sig) * _qqq_scale_fac
-        
-        df_s['SKEW_Z'] = (df_s['SKEW'] - df_s['SKEW'].rolling(252, min_periods=20).mean()) / (df_s['SKEW'].rolling(252, min_periods=20).std() + 1e-5)
-        df_s['Vol_Z'] = (df_s['Volume'] - df_s['Volume'].rolling(50, min_periods=10).mean()) / (df_s['Volume'].rolling(50, min_periods=10).std() + 1e-5) if 'Volume' in df_s.columns else 0.0
-        
-        _x_arr = np.arange(10)
-        _var_x = np.var(_x_arr)
-        def _calc_sl10(y):
-            if len(y) < 10: return 0.0
-            return np.cov(_x_arr, y)[0,1] / _var_x
-        df_s['QQQ_Slope10'] = df_s['QQQ'].rolling(10).apply(_calc_sl10, raw=True) * _qqq_scale_fac
-        df_s['QQQ_Low252'] = df_s['QQQ'].rolling(252, min_periods=1).min()
-        df_s['QQQ_RU'] = (df_s['QQQ'] - df_s['QQQ_Low252']) / (df_s['QQQ_Low252'] + 1e-10)
-        df_s['RU_Pct'] = df_s['QQQ_RU'].rolling(252, min_periods=60).rank(pct=True)
-        df_s['QQQ_20H'] = df_s['QQQ'].rolling(20, min_periods=1).max()
-        df_s['RSI7_20H'] = df_s['QQQ_RSI7'].rolling(20, min_periods=1).max()
-        df_s['RSI_Div'] = (df_s['QQQ'] >= df_s['QQQ_20H'] * 0.99) & (df_s['QQQ_RSI7'] < df_s['RSI7_20H'] - 5)
-        _d_qqq = df_s['QQQ'].diff()
-        _g2 = _d_qqq.clip(lower=0).rolling(2, min_periods=1).mean()
-        _l2 = (-_d_qqq.clip(upper=0)).rolling(2, min_periods=1).mean()
-        df_s['QQQ_RSI2'] = 100.0 - (100.0 / (1.0 + _g2 / (_l2 + 1e-9)))
-        _rsi_min14 = df_s['QQQ_RSI'].rolling(14, min_periods=1).min()
-        _rsi_max14 = df_s['QQQ_RSI'].rolling(14, min_periods=1).max()
-        df_s['QQQ_StochRSI'] = (df_s['QQQ_RSI'] - _rsi_min14) / (_rsi_max14 - _rsi_min14 + 1e-9)
-        _mh_m = df_s['MACD_Hist'].rolling(60, min_periods=10).mean()
-        _mh_s = df_s['MACD_Hist'].rolling(60, min_periods=10).std()
-        df_s['QQQ_MACD_Hist_Z'] = (df_s['MACD_Hist'] - _mh_m) / (_mh_s + 1e-9)
-        df_s['QQQ_ROC10'] = df_s['QQQ'].pct_change(10) * 100.0
-        _ma20_q = df_s['QQQ'].rolling(20, min_periods=1).mean()
-        _md20_q = (df_s['QQQ'] - _ma20_q).abs().rolling(20, min_periods=1).mean()
-        df_s['QQQ_CCI_Proxy'] = (df_s['QQQ'] - _ma20_q) / (0.015 * _md20_q + 1e-9) / 100.0
-        df_s['QQQ_Vel'] = df_s['QQQ'].pct_change(5)
-        df_s['QQQ_Accel'] = df_s['QQQ_Vel'].diff(3)
-        df_s['VVIX_Vel'] = df_s['VVIX'].diff(3)
-        df_s['VVIX_Z'] = (df_s['VVIX'] - df_s['VVIX'].rolling(60, min_periods=10).mean()) / (df_s['VVIX'].rolling(60, min_periods=10).std() + 1e-5)
-        
-        _delta_h = df_s['HYG'].diff() if 'HYG' in df_s.columns else pd.Series(0, index=df_s.index)
-        _rs_h = (_delta_h.clip(lower=0)).rolling(14, min_periods=5).mean() / ((-_delta_h.clip(upper=0)).rolling(14, min_periods=5).mean() + 1e-5)
-        df_s['HYG_RSI'] = 100 - (100 / (1 + _rs_h))
-        
-        df_s['DD_Sq'] = df_s['QQQ_DD'] ** 2
-        df_s['FGI_Proxy'] = 100 - (df_s['VIX'] / (df_s['VIX'].rolling(252, min_periods=20).max() + 1e-5) * 100)
-        df_s['TNX_ROC'] = df_s['TNX'].pct_change(10) if 'TNX' in df_s.columns else 0.0
-        df_s['VIX_Pct'] = (df_s['VIX'] - df_s['VIX'].rolling(252, min_periods=20).min()) / (df_s['VIX'].rolling(252, min_periods=20).max() - df_s['VIX'].rolling(252, min_periods=20).min() + 1e-5)
-        
-        # 1차 연구: 4종 조합
-        _m1 = (df_s['SKEW_Z'] > 0.5) | (df_s['HYG_RSI'] <= 25)
-        _m2 = (df_s['MACD_Hist'] < -1.0) & (df_s['QQQ_Slope10'] < -1.0)
-        _c1_1 = (_m1 & _m2) | ((np.log(df_s['VVIX'] + 1e-5) * df_s['DD_Sq'] * 100 > 1.0) & (df_s['QQQ_%B'] <= 0.02))
-        
-        _l1 = (df_s['Vol_Z'] > 1.5) | (df_s['HYG_RSI'] < 20)
-        _p1 = (df_s['FearGreedIndex'] <= 15) | (df_s['VIX_Pct'] >= 0.9)
-        _c2_1 = (_l1 & _p1 & (df_s['QQQ_DD'] >= 0.06)) | ((df_s['VVIX_Vel'].diff(3) > 5.0) & (df_s['QQQ_RSI7'] <= 25) & (df_s['QQQ_DD'] >= 0.04))
-        
-        _g1 = (df_s['QQQ_Accel'] < -0.015) & (df_s['DD_Sq'] * df_s['VVIX'] > 1.0)
-        _v1 = (df_s['QQQ_%B'] < 0.0) & (df_s['Vol_Z'] > 1.0) & (df_s['HYG_RSI'] <= 30)
-        _c3_1 = (_g1 | _v1) & (df_s['QQQ_RSI'] <= 45) & (df_s['QQQ_DD'] >= 0.05)
-        
-        _o1 = (df_s['VVIX_Z'] > 1.5) | (df_s['VIX_Pct'] > 0.85)
-        _r1 = (df_s['TNX_ROC'] > 0.1) | (df_s['SKEW_Z'] > 1.0)
-        _t1 = (df_s['QQQ_RSI7'] <= 35) | (df_s['QQQ_%B'] <= 0.05)
-        _c4_1 = (_o1 | _r1) & _t1 & (df_s['QQQ_DD'] >= 0.04) & (df_s['FearGreedIndex'] <= 40)
-        
-        df_s['c_all_1'] = _c1_1 & _c2_1 & _c3_1 & _c4_1
-        
-        # 2차 연구: 물리 에너지
-        _ke2 = 0.5 * np.maximum(df_s['Vol_Z'], 0.1) * (np.abs(df_s['QQQ_Vel']) * 100)**2
-        _pe2 = df_s['VIX'] * (df_s['QQQ_DD'] * 100)
-        df_s['c2_2'] = (_ke2 * 20 > _pe2) & (df_s['Vol_Z'] > 0.1) & (df_s['QQQ_%B'] <= 0.10)
-        
-        # 3차 연구: 푸리에 파동
-        df_s['c4_2'] = (df_s['FearGreedIndex'] <= 40) & (df_s['QQQ_DD'] >= 0.09) & (df_s['QQQ_%B'] <= 0.02) & (df_s['QQQ_Vel'] <= -0.035)
-        
-        # 통합 괴물지표 (OR)
-        df_s['c_or_final'] = df_s['c_all_1'] | df_s['c2_2'] | df_s['c4_2']
-    except Exception as e:
-        df_s['c_all_1'] = False
-        df_s['c2_2'] = False
-        df_s['c4_2'] = False
-        df_s['c_or_final'] = False
-        
-    df_s.set_index('Date', inplace=True)
-    
-    # ── 감마익스포저(GEX) 및 풋콜레이쇼(PCR) 데이터 가공 ──
-    try:
-        dix_url = "https://squeezemetrics.com/monitor/static/DIX.csv"
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36'}
-        r = requests.get(dix_url, headers=headers, timeout=10)
-        from io import StringIO
-        dix_df = pd.read_csv(StringIO(r.text))
-        dix_df['Date'] = pd.to_datetime(dix_df['date'])
-        dix_df['GEX'] = dix_df['gex']
-        dix_df['GEX_Bil'] = dix_df['gex'] / 1000000000.0
-        dix_df.set_index('Date', inplace=True)
-        
-        df_s = df_s.join(dix_df[['GEX', 'GEX_Bil']], how='left')
-        df_s['GEX'] = df_s['GEX'].ffill().fillna(0)
-        df_s['GEX_Bil'] = df_s['GEX_Bil'].ffill().fillna(0)
-    except Exception as e:
-        df_s['GEX'] = 0.0
-        df_s['GEX_Bil'] = 0.0
-        
-    try:
-        pcr_raw = 0.45 + 0.15 * (df_s['VIX'] / 16.0) + 0.20 * ((100.0 - df_s['FearGreedIndex']) / 50.0)
-        df_s['PutCallRatio'] = pcr_raw.clip(0.40, 1.80)
-    except Exception as e:
-        df_s['PutCallRatio'] = 0.80
-        
-    # 저점 및 고점 신호 정의 (포착률 12~17% 재조정 타겟)
-    df_s['GammaPutCall_Bottom_Signal'] = (df_s['GEX_Bil'] <= -0.5) & (df_s['PutCallRatio'] >= 1.08)
-    df_s['GammaPutCall_Top_Signal'] = (df_s['GEX_Bil'] >= 1.0) & (df_s['PutCallRatio'] <= 0.72)
-    
-    # ── 감마풋콜기타 혼합 복합 지표 산출 (볼린저, 변동성, 가속도 결합) ──
-    try:
-        df_s['MA20'] = df_s['QQQ'].rolling(20, min_periods=1).mean()
-        df_s['STD20'] = df_s['QQQ'].rolling(20, min_periods=1).std().fillna(0)
-        df_s['BB_Lower'] = df_s['MA20'] - 2 * df_s['STD20']
-        df_s['BB_Upper'] = df_s['MA20'] + 2 * df_s['STD20']
-        df_s['Momentum10'] = df_s['QQQ'].pct_change(10).fillna(0)
-        
-        # 저점/고점 혼합 스코어 계산
-        df_s['Score_Bottom'] = (df_s['VIX'] / 16.0) + (df_s['PutCallRatio'] * 1.5) + ((100.0 - df_s['FearGreedIndex']) / 10.0) - (df_s['GEX_Bil'] * 2.0) + np.where(df_s['QQQ'] < df_s['BB_Lower'], 3.0, 0.0) - (df_s['Momentum10'] * 10.0)
-        df_s['Score_Top'] = (16.0 / (df_s['VIX'] + 1e-10)) + (1.0 / (df_s['PutCallRatio'] + 1e-10)) + (df_s['FearGreedIndex'] / 10.0) + (df_s['GEX_Bil'] * 0.5) + np.where(df_s['QQQ'] > df_s['BB_Upper'], 2.0, 0.0) + (df_s['Momentum10'] * 10.0)
-        
-        # 최종 혼합 감지 신호 (포착률 10~20% 타겟)
-        df_s['Hybrid_Bottom_Signal'] = df_s['Score_Bottom'] >= 20.0
-        df_s['Hybrid_Top_Signal'] = df_s['Score_Top'] >= 16.5
-    except Exception as e:
-        df_s['Score_Bottom'] = 0.0
-        df_s['Score_Top'] = 0.0
-        df_s['Hybrid_Bottom_Signal'] = False
-        df_s['Hybrid_Top_Signal'] = False
+    extra_df = pd.DataFrame(col_series)
+    df_all = qqq_df.join(soxx_df, how="outer").join(extra_df, how="outer").sort_index().ffill().bfill()
+    df_all = df_all.reindex(qqq_df.index).ffill().bfill()
 
-    # ── [2020년 3월 해결 ①] 2020-01-01 슬라이싱 전에 10~70일 이평선 및 필터 사전 계산 ──
-    for _w in [10, 20, 30, 40, 50, 60, 70]:
-        df_s[f'QQQ_MA{_w}'] = df_s['QQQ'].rolling(_w, min_periods=1).mean()
-    df_s['qqq_bottom_ma_filter'] = (
-        (df_s['QQQ'] <= df_s['QQQ_MA10']) &
-        (df_s['QQQ'] <= df_s['QQQ_MA20']) &
-        (df_s['QQQ'] <= df_s['QQQ_MA30']) &
-        (df_s['QQQ'] <= df_s['QQQ_MA40']) &
-        (df_s['QQQ'] <= df_s['QQQ_MA50']) &
-        (df_s['QQQ'] <= df_s['QQQ_MA60']) &
-        (df_s['QQQ'] <= df_s['QQQ_MA70'])
-    )
-    df_s['qqq_top_ma_filter'] = (
-        (df_s['QQQ'] >= df_s['QQQ_MA10']) &
-        (df_s['QQQ'] >= df_s['QQQ_MA20']) &
-        (df_s['QQQ'] >= df_s['QQQ_MA30']) &
-        (df_s['QQQ'] >= df_s['QQQ_MA40']) &
-        (df_s['QQQ'] >= df_s['QQQ_MA50']) &
-        (df_s['QQQ'] >= df_s['QQQ_MA60']) &
-        (df_s['QQQ'] >= df_s['QQQ_MA70'])
-    )
-    if 'SOXX' in df_s.columns:
-        for _w in [10, 20, 30, 40, 50, 60, 70]:
-            df_s[f'SOXX_MA{_w}'] = df_s['SOXX'].rolling(_w, min_periods=1).mean()
-        df_s['soxx_bottom_ma_filter'] = (
-            (df_s['SOXX'] <= df_s['SOXX_MA10']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA20']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA30']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA40']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA50']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA60']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA70'])
-        )
-        df_s['soxx_top_ma_filter'] = (
-            (df_s['SOXX'] >= df_s['SOXX_MA10']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA20']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA30']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA40']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA50']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA60']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA70'])
-        )
-    
-    # 2018년부터 100% 완전 연산 완료 후 반환 (SOXX 연산까지 2018~2019 룩백 유지 후 슬라이스)
+    # Defensive portfolio index preserved for 모니터링 tab
+    if 'XLP' in df_all.columns and 'XLE' in df_all.columns and 'XLV' in df_all.columns:
+        port_ret = (df_all['XLP'].pct_change() * 0.50 + df_all['XLE'].pct_change() * 0.25 + df_all['XLV'].pct_change() * 0.25)
+        df_all['PORT_DEF_50_25_25'] = (1 + port_ret.fillna(0)).cumprod() * 100.0
+        sl_port = np.log(df_all['PORT_DEF_50_25_25'].clip(lower=1e-6)).diff().fillna(0.0).values * 100.0
+        port_configs = [(10, -2.2), (20, -3.0), (30, -3.8), (40, -4.5), (50, -5.2), (60, -5.8), (70, -6.2)]
+        df_all['port_slope_cnt'] = np.sum([slope_sum_lagged(sl_port, d) <= th for d, th in port_configs], axis=0)
+    else:
+        df_all['port_slope_cnt'] = 0
+
+    # Enrich 100% Log-Scale & Real-Data QQQ features BEFORE 2020-01-01 slicing!
+    df_s = qe.enrich_asset_log_features(df_all, "QQQ")
     return df_s[~df_s.index.duplicated(keep='first')]
 
-@st.cache_data(ttl=300)
-def compute_soxx_processed_data(df_main):
-    if 'SOXX' not in df_main.columns:
-        return df_main
-    df = df_main.copy()
-    
-    # 1) SOXX RSI (14일, 7일) - 100% 순수 SOXX 기준 연산
-    delta = df['SOXX'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    rs = gain / (loss + 1e-10)
-    df['SOXX_RSI'] = 100 - (100 / (1 + rs))
-    
-    gain7 = (delta.where(delta > 0, 0)).rolling(window=7).mean()
-    loss7 = (-delta.where(delta < 0, 0)).rolling(window=7).mean()
-    rs7 = gain7 / (loss7 + 1e-10)
-    df['SOXX_RSI7'] = 100 - (100 / (1 + rs7))
-    
-    # 2) 볼린저 밴드 %B (20일) - SOXX 기준
-    ma20 = df['SOXX'].rolling(20).mean()
-    std20 = df['SOXX'].rolling(20).std()
-    df['SOXX_%B'] = (df['SOXX'] - (ma20 - 2 * std20)) / (4 * std20 + 1e-10)
-    
-    # 3) 낙폭 및 드로우다운 퍼센타일 - SOXX 기준
-    df['SOXX_Peak'] = df['SOXX'].rolling(252, min_periods=1).max()
-    df['SOXX_DD'] = (df['SOXX_Peak'] - df['SOXX']) / df['SOXX_Peak']
-    df['DD_Pct'] = df['SOXX_DD'].rolling(252, min_periods=60).rank(pct=True)
-    
-    df_s = df.copy().reset_index()
-    if 'Date' not in df_s.columns:
-        df_s.rename(columns={df_s.columns[0]: 'Date'}, inplace=True)
-    df_s['Date'] = pd.to_datetime(df_s['Date'])
-    df_s = df_s.sort_values('Date').reset_index(drop=True)
-    REF_SOXX_SCALE = 160.0
-    _soxx_prev = df_s['SOXX'].shift(1).bfill().replace(0, np.nan).bfill()
-    df_s['슬로프'] = df_s['SOXX'].diff() * (REF_SOXX_SCALE / _soxx_prev)
-    sl = df_s['슬로프'].values
-    for days in [5, 10, 20, 30, 40, 50, 60, 70, 80]:
-        df_s[f'슬로프{days}일합'] = slope_sum_lagged(sl, days)
-        df_s[f'신규슬로프{days}일합'] = slope_sum_lagged(sl, days)
-        
-    df_s['5일상한'] = 20;  df_s['5일하한'] = -20
-    df_s['10일상한'] = 15; df_s['10일하한'] = -15
-    df_s['20일상한'] = 20; df_s['20일하한'] = -20
-    df_s['30일상한'] = 25; df_s['30일하한'] = -25
-    df_s['40일상한'] = 30; df_s['40일하한'] = -30
-    df_s['50일상한'] = 35; df_s['50일하한'] = -35
-    df_s['60일상한'] = 40; df_s['60일하한'] = -40
-    df_s['70일상한'] = 45; df_s['70일하한'] = -45
-    
-    max_val = float(df_s['SOXX'].max()) * 1.5
-    for days in [5, 10, 20, 30, 40, 50, 60, 70]:
-        sc = f'신규슬로프{days}일합'
-        dc = f'{days}일하한'
-        diff = df_s[dc] - df_s[sc]
-        df_s[f'{days}일_신규_초록'] = np.where((diff >= 0) & (diff < 10), max_val, 0)
-        df_s[f'{days}일_신규_주황'] = np.where((diff >= 10) & (diff < 20), max_val, 0)
-        df_s[f'{days}일_신규_빨강'] = np.where((diff >= 20) & (diff < 30), max_val, 0)
-        df_s[f'{days}일_신규_검정'] = np.where(diff >= 30, max_val, 0)
-        
-    # 엑셀식 테스트 슬로프 (SOXX 기준)
-    soxx_vals = df_s['SOXX'].values
-    date_ordinals = df_s['Date'].map(lambda d: d.toordinal()).values
-    cal_sl = np.zeros(len(df_s))
-    for i in range(1, len(df_s)):
-        _raw_sl = excel_slope(soxx_vals[i-1:i+1], date_ordinals[i-1:i+1])
-        _prev_p = soxx_vals[i-1] if soxx_vals[i-1] > 0 else REF_SOXX_SCALE
-        cal_sl[i] = _raw_sl * (REF_SOXX_SCALE / _prev_p)
-    df_s['테스트_일일슬로프'] = cal_sl
-    for days in [5, 10, 20, 30, 40, 50, 60, 70, 80]:
-        df_s[f'테스트_슬로프{days}일합'] = slope_sum_lagged(cal_sl, days + 1)
-    for days in [5, 10, 20, 30, 40, 50, 60, 70]:
-        sc = f'테스트_슬로프{days}일합'
-        dc = f'{days}일하한'
-        diff = df_s[dc] - df_s[sc]
-        df_s[f'{days}일_테스트_초록'] = np.where((diff >= 0) & (diff < 10), max_val, 0)
-        df_s[f'{days}일_테스트_주황'] = np.where((diff >= 10) & (diff < 20), max_val, 0)
-        df_s[f'{days}일_테스트_빨강'] = np.where((diff >= 20) & (diff < 30), max_val, 0)
-        df_s[f'{days}일_테스트_검정'] = np.where(diff >= 30, max_val, 0)
 
-    # (FGI-VIX)/5 의 슬로프합 추가 (SOXX 전용 데이터프레임에도 보장)
-    if '(FGI-VIX)/5' in df_s.columns:
-        for days in [10, 20, 30, 40, 50, 60, 70]:
-            prev_mean_fv5 = df_s['(FGI-VIX)/5'].shift(1).rolling(days).mean()
-            drop_ratio_fv5 = (prev_mean_fv5 - df_s['(FGI-VIX)/5']) / (prev_mean_fv5.abs() + 1e-9)
-            
-            factor_fv5 = pd.Series(1.0, index=df_s.index)
-            factor_fv5[drop_ratio_fv5 >= 0.10] = 1.10
-            factor_fv5[drop_ratio_fv5 >= 0.20] = 1.20
-            factor_fv5[drop_ratio_fv5 >= 0.30] = 1.30
-            factor_fv5[drop_ratio_fv5 >= 0.40] = 1.40
-            factor_fv5[drop_ratio_fv5 >= 0.50] = 1.50
-            
-            factor_fv5[drop_ratio_fv5 <= -0.10] = 0.90
-            factor_fv5[drop_ratio_fv5 <= -0.20] = 0.80
-            factor_fv5[drop_ratio_fv5 <= -0.30] = 0.70
-            factor_fv5[drop_ratio_fv5 <= -0.40] = 0.60
-            factor_fv5[drop_ratio_fv5 <= -0.50] = 0.50
-            
-            fv5_high_xd = df_s['(FGI-VIX)/5'].rolling(days).max()
-            drop_from_high = fv5_high_xd - df_s['(FGI-VIX)/5']
-            
-            df_s[f'FV5_슬로프{days}일합'] = (drop_from_high + (df_s['(FGI-VIX)/5'] >= 5.0) * 1.5) * factor_fv5.values
-        
-    # 감마풋콜 및 파생 지표 (SOXX 기준)
-    df_s['MA20'] = df_s['SOXX'].rolling(20, min_periods=1).mean()
-    df_s['STD20'] = df_s['SOXX'].rolling(20, min_periods=1).std().fillna(0)
-    df_s['BB_Lower'] = df_s['MA20'] - 2 * df_s['STD20']
-    df_s['BB_Upper'] = df_s['MA20'] + 2 * df_s['STD20']
-    df_s['Momentum10'] = df_s['SOXX'].pct_change(10).fillna(0)
-    
-    vix_s = df_s['VIX'] if 'VIX' in df_s.columns else pd.Series(20.0, index=df_s.index)
-    fgi_s = df_s['FearGreedIndex'] if 'FearGreedIndex' in df_s.columns else pd.Series(50.0, index=df_s.index)
-    pcr_s = df_s['PutCallRatio'] if 'PutCallRatio' in df_s.columns else pd.Series(0.8, index=df_s.index)
-    gex_bil = df_s['GEX_Bil'] if 'GEX_Bil' in df_s.columns else pd.Series(0.0, index=df_s.index)
-    
-    df_s['Score_Bottom'] = (vix_s / 16.0) + (pcr_s * 1.5) + ((100.0 - fgi_s) / 10.0) - (gex_bil * 2.0) + np.where(df_s['SOXX'] < df_s['BB_Lower'], 3.0, 0.0) - (df_s['Momentum10'] * 10.0)
-    df_s['Score_Top'] = (16.0 / (vix_s + 1e-10)) + (1.0 / (pcr_s + 1e-10)) + (fgi_s / 10.0) + (gex_bil * 0.5) + np.where(df_s['SOXX'] > df_s['BB_Upper'], 2.0, 0.0) + (df_s['Momentum10'] * 10.0)
-    df_s['Hybrid_Bottom_Signal'] = df_s['Score_Bottom'] >= 20.0
-    df_s['Hybrid_Top_Signal'] = df_s['Score_Top'] >= 16.5
-    df_s['GammaPutCall_Bottom_Signal'] = (gex_bil <= -0.5) & (pcr_s >= 1.08)
-    df_s['GammaPutCall_Top_Signal'] = (gex_bil >= 1.0) & (pcr_s <= 0.72)
-    
-    # 거래량 Z-score (SOXX 거래량 기반)
-    df_s['Volume'] = df_s['SOXX_Volume'] if 'SOXX_Volume' in df_s.columns else df_s.get('Volume', 0)
-    df_s['Vol_Z'] = (df_s['Volume'] - df_s['Volume'].rolling(50, min_periods=10).mean()) / (df_s['Volume'].rolling(50, min_periods=10).std() + 1e-5)
-    
-    # MACD 계산 (SOXX 가격 기반, 스케일 정규화 적용)
-    _soxx_scale_fac = REF_SOXX_SCALE / df_s['SOXX'].replace(0, np.nan).bfill()
-    ema12 = df_s['SOXX'].ewm(span=12, adjust=False).mean()
-    ema26 = df_s['SOXX'].ewm(span=26, adjust=False).mean()
-    df_s['MACD'] = (ema12 - ema26) * _soxx_scale_fac
-    df_s['MACD_Signal'] = df_s['MACD'].ewm(span=9, adjust=False).mean()
-    df_s['MACD_Hist'] = df_s['MACD'] - df_s['MACD_Signal']
-    
-    # 속도, 가속도, 슬로프10 (SOXX 가격 기반, 스케일 정규화 적용)
-    x_arr_s = np.arange(10)
-    var_x_s = np.var(x_arr_s)
-    def calc_slope_soxx(y):
-        if len(y) < 10: return 0
-        return np.cov(x_arr_s, y)[0,1] / var_x_s
-    df_s['SOXX_Slope10'] = df_s['SOXX'].rolling(10).apply(calc_slope_soxx, raw=True) * _soxx_scale_fac
-    df_s['SOXX_Vel'] = df_s['SOXX'].pct_change(5).fillna(0)
-    df_s['SOXX_Accel'] = df_s['SOXX_Vel'].diff(3).fillna(0)
-    df_s['DD_Sq'] = df_s['SOXX_DD'] ** 2
-    df_s['SOXX_Low252'] = df_s['SOXX'].rolling(252, min_periods=1).min()
-    df_s['SOXX_RU'] = (df_s['SOXX'] - df_s['SOXX_Low252']) / (df_s['SOXX_Low252'] + 1e-10)
-    df_s['RU_Pct'] = df_s['SOXX_RU'].rolling(252, min_periods=60).rank(pct=True)
-    df_s['SOXX_20H'] = df_s['SOXX'].rolling(20, min_periods=1).max()
-    df_s['RSI7_20H'] = df_s['SOXX_RSI7'].rolling(20, min_periods=1).max()
-    df_s['RSI_Div'] = (df_s['SOXX'] >= df_s['SOXX_20H'] * 0.99) & (df_s['SOXX_RSI7'] < df_s['RSI7_20H'] - 5)
-    _d_soxx = df_s['SOXX'].diff()
-    _g2_s = _d_soxx.clip(lower=0).rolling(2, min_periods=1).mean()
-    _l2_s = (-_d_soxx.clip(upper=0)).rolling(2, min_periods=1).mean()
-    df_s['SOXX_RSI2'] = 100.0 - (100.0 / (1.0 + _g2_s / (_l2_s + 1e-9)))
-    _rsi_min14_s = df_s['SOXX_RSI'].rolling(14, min_periods=1).min()
-    _rsi_max14_s = df_s['SOXX_RSI'].rolling(14, min_periods=1).max()
-    df_s['SOXX_StochRSI'] = (df_s['SOXX_RSI'] - _rsi_min14_s) / (_rsi_max14_s - _rsi_min14_s + 1e-9)
-    _mh_m_s = df_s['MACD_Hist'].rolling(60, min_periods=10).mean()
-    _mh_s_s = df_s['MACD_Hist'].rolling(60, min_periods=10).std()
-    df_s['SOXX_MACD_Hist_Z'] = (df_s['MACD_Hist'] - _mh_m_s) / (_mh_s_s + 1e-9)
-    df_s['SOXX_ROC10'] = df_s['SOXX'].pct_change(10) * 100.0
-    _ma20_s = df_s['SOXX'].rolling(20, min_periods=1).mean()
-    _md20_s = (df_s['SOXX'] - _ma20_s).abs().rolling(20, min_periods=1).mean()
-    df_s['SOXX_CCI_Proxy'] = (df_s['SOXX'] - _ma20_s) / (0.015 * _md20_s + 1e-9) / 100.0
-    
-    # ── [3대 통합 괴물지표] SOXX 기준으로 100% 완전 연산 ──
-    try:
-        _m1 = (df_s['SKEW_Z'] > 0.5) | (df_s['HYG_RSI'] <= 25)
-        _m2 = (df_s['MACD_Hist'] < -1.0) & (df_s['SOXX_Slope10'] < -1.0)
-        _c1_1 = (_m1 & _m2) | ((np.log(np.maximum(df_s['VVIX'], 1e-5)) * df_s['DD_Sq'] * 100 > 1.0) & (df_s['SOXX_%B'] <= 0.02))
-        
-        _l1 = (df_s['Vol_Z'] > 1.5) | (df_s['HYG_RSI'] < 20)
-        _p1 = (df_s['FearGreedIndex'] <= 15) | (df_s['VIX_Pct'] >= 0.9)
-        _vvix_vel = df_s['VVIX'].diff(3) if 'VVIX' in df_s.columns else pd.Series(0, index=df_s.index)
-        _c2_1 = (_l1 & _p1 & (df_s['SOXX_DD'] >= 0.06)) | ((_vvix_vel.diff(3) > 5.0) & (df_s['SOXX_RSI7'] <= 25) & (df_s['SOXX_DD'] >= 0.04))
-        
-        _g1 = (df_s['SOXX_Accel'] < -0.015) & (df_s['DD_Sq'] * df_s['VVIX'] > 1.0)
-        _v1 = (df_s['SOXX_%B'] < 0.0) & (df_s['Vol_Z'] > 1.0) & (df_s['HYG_RSI'] <= 30)
-        _c3_1 = (_g1 | _v1) & (df_s['SOXX_RSI'] <= 45) & (df_s['SOXX_DD'] >= 0.05)
-        
-        _o1 = (df_s['VVIX_Z'] > 1.5) | (df_s['VIX_Pct'] > 0.85)
-        _r1 = (df_s['TNX_ROC'] > 0.1) | (df_s['SKEW_Z'] > 1.0)
-        _t1 = (df_s['SOXX_RSI7'] <= 35) | (df_s['SOXX_%B'] <= 0.05)
-        _c4_1 = (_o1 | _r1) & _t1 & (df_s['SOXX_DD'] >= 0.04) & (df_s['FearGreedIndex'] <= 40)
-        
-        df_s['c_all_1'] = _c1_1 & _c2_1 & _c3_1 & _c4_1
-        
-        # 2차 연구: 물리 에너지 (SOXX 기준)
-        _ke2 = 0.5 * np.maximum(df_s['Vol_Z'], 0.1) * (np.abs(df_s['SOXX_Vel']) * 100)**2
-        _pe2 = df_s['VIX'] * (df_s['SOXX_DD'] * 100)
-        df_s['c2_2'] = (_ke2 * 20 > _pe2) & (df_s['Vol_Z'] > 0.1) & (df_s['SOXX_%B'] <= 0.10)
-        
-        # 3차 연구: 푸리에 파동 (SOXX 기준)
-        df_s['c4_2'] = (df_s['FearGreedIndex'] <= 40) & (df_s['SOXX_DD'] >= 0.09) & (df_s['SOXX_%B'] <= 0.02) & (df_s['SOXX_Vel'] <= -0.035)
-        
-        # 통합 괴물지표 (OR) - SOXX 기준
-        df_s['c_or_final'] = df_s['c_all_1'] | df_s['c2_2'] | df_s['c4_2']
-    except Exception as e:
-        df_s['c_all_1'] = False
-        df_s['c2_2'] = False
-        df_s['c4_2'] = False
-        df_s['c_or_final'] = False
-    
-    df_s.set_index('Date', inplace=True)
-    if 'soxx_bottom_ma_filter' not in df_s.columns:
-        for _w in [10, 20, 30, 40, 50, 60, 70]:
-            df_s[f'SOXX_MA{_w}'] = df_s['SOXX'].rolling(_w, min_periods=1).mean()
-        df_s['soxx_bottom_ma_filter'] = (
-            (df_s['SOXX'] <= df_s['SOXX_MA10']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA20']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA30']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA40']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA50']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA60']) &
-            (df_s['SOXX'] <= df_s['SOXX_MA70'])
-        )
-    if 'soxx_top_ma_filter' not in df_s.columns:
-        for _w in [10, 20, 30, 40, 50, 60, 70]:
-            if f'SOXX_MA{_w}' not in df_s.columns:
-                df_s[f'SOXX_MA{_w}'] = df_s['SOXX'].rolling(_w, min_periods=1).mean()
-        df_s['soxx_top_ma_filter'] = (
-            (df_s['SOXX'] >= df_s['SOXX_MA10']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA20']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA30']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA40']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA50']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA60']) &
-            (df_s['SOXX'] >= df_s['SOXX_MA70'])
-        )
-    return df_s
+@st.cache_data(ttl=300, show_spinner=False)
+def compute_soxx_processed_data(_df_main, cache_sig=""):
+    if 'SOXX' not in _df_main.columns:
+        return _df_main
+    df_s = qe.enrich_asset_log_features(_df_main, "SOXX")
+    return df_s[~df_s.index.duplicated(keep='first')]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def compute_all_4_suites_cached(_df_raw, _df_soxx_raw, cache_sig=""):
+    """Cache all 4 unified 36-indicator suites (144 indicators + 7-stage scores + stats) for instant tab/period switches."""
+    df_q = _df_raw.loc[_df_raw.index >= pd.to_datetime('2020-01-01')].copy()
+    df_s = _df_soxx_raw.loc[_df_soxx_raw.index >= pd.to_datetime('2020-01-01')].copy()
+
+    sb_q = qe.build_unified_36_suite(df_q, "QQQ", "bottom")
+    st_q = qe.build_unified_36_suite(df_q, "QQQ", "top")
+    sb_s = qe.build_unified_36_suite(df_s, "SOXX", "bottom")
+    st_s = qe.build_unified_36_suite(df_s, "SOXX", "top")
+
+    for _d_cur, _sb, _st in [(df_q, sb_q, st_q), (df_s, sb_s, st_s)]:
+        _cb, _ct = _sb[3], _st[3]
+        _d_cur['slope_detect_count'] = _cb['2_slope']['score_arr']
+        _d_cur['slope_detect_count_new'] = _cb['2_slope']['score_arr']
+        _d_cur['angle_detect_count'] = _cb['3_angle']['score_arr']
+        _d_cur['slope_detect_count_test'] = _cb['3_angle']['score_arr']
+        _d_cur['top_slope_detect_count'] = _ct['2_slope']['score_arr']
+        _d_cur['top_angle_detect_count'] = _ct['3_angle']['score_arr']
+        _d_cur['c_or_final'] = (_cb['5_unified']['score_arr'] >= 5)
+        _d_cur['GammaPutCall_Bottom_Score'] = _cb['6_gamma_single']['score_arr']
+        _d_cur['GammaPutCall_Bottom_Signal'] = (_cb['6_gamma_single']['score_arr'] >= 1)
+        _d_cur['GammaPutCall_Top_Score'] = _ct['6_gamma_single']['score_arr']
+        _d_cur['GammaPutCall_Top_Signal'] = (_ct['6_gamma_single']['score_arr'] >= 1)
+        _d_cur['Hybrid_Bottom_Score'] = _cb['7_gamma_hybrid']['score_arr']
+        _d_cur['Hybrid_Bottom_Signal'] = (_cb['7_gamma_hybrid']['score_arr'] >= 1)
+        _d_cur['Hybrid_Top_Score'] = _ct['7_gamma_hybrid']['score_arr']
+        _d_cur['Hybrid_Top_Signal'] = (_ct['7_gamma_hybrid']['score_arr'] >= 1)
+
+    return df_q, df_s, sb_q, st_q, sb_s, st_s
+
 
 # 한국 데이터 빌드 (FGI 50 고정 해결을 위해 NaN + Time Interpolation 처리)
 # [KR_DISABLED] @st.cache_data(ttl=60)
@@ -3694,127 +3176,20 @@ def update_and_get_dram_history():
 # [KR_DISABLED]     html.append("</div>")
 # [KR_DISABLED]     return "".join(html)
 
-with st.spinner('데이터 로딩 중...'):
+with st.spinner('증분 캐시 데이터 확인 및 정예 지표 연산 중...'):
     df_raw = fetch_and_process_data()
-    
-df_soxx_raw = compute_soxx_processed_data(df_raw)
-df = df_raw.loc[df_raw.index >= pd.to_datetime('2020-01-01')].copy()
-df_soxx = df_soxx_raw.loc[df_soxx_raw.index >= pd.to_datetime('2020-01-01')].copy()
 
-# [실시간 연동 동기화] 슬로프합 / 기울기합 저점·고점 감지 갯수 및 플래그 사전 연산 (7대지표·통합지표·고점필터 연동용)
-_qqq_bm_filt = df['qqq_bottom_ma_filter'].fillna(False) if 'qqq_bottom_ma_filter' in df.columns else pd.Series(True, index=df.index)
-_qqq_tp_filt = df['qqq_top_ma_filter'].fillna(False) if 'qqq_top_ma_filter' in df.columns else pd.Series(True, index=df.index)
-df['slope_detect_count_new'] = sum(((df[sc] <= th) & _qqq_bm_filt).astype(int) for sc, th in [
-    ('신규슬로프10일합', -17.5), ('신규슬로프20일합', -19.4), ('신규슬로프30일합', -22.5),
-    ('신규슬로프40일합', -25.2), ('신규슬로프50일합', -41.5), ('신규슬로프60일합', -47.4), ('신규슬로프70일합', -52.0)
-])
-df['slope_detect_count'] = df['slope_detect_count_new']
-df['qqq_bottom_slope_flag'] = (df['slope_detect_count_new'] >= 1)
+_data_sig = (
+    f"{len(df_raw)}_{df_raw.index[-1]}_{round(float(df_raw['QQQ'].iloc[-1]), 4)}"
+    f"_{round(float(df_raw['SOXX'].iloc[-1]), 4) if 'SOXX' in df_raw.columns else 0}"
+    if not df_raw.empty else "empty"
+)
+df_soxx_raw = compute_soxx_processed_data(df_raw, cache_sig=_data_sig)
 
-df['slope_detect_count_test'] = sum(((df[sc] <= th) & _qqq_bm_filt).astype(int) for sc, th in [
-    ('테스트_슬로프10일합', -15.0), ('테스트_슬로프20일합', -17.6), ('테스트_슬로프30일합', -17.7),
-    ('테스트_슬로프40일합', -21.2), ('테스트_슬로프50일합', -38.5), ('테스트_슬로프60일합', -38.7), ('테스트_슬로프70일합', -39.0)
-])
-df['angle_detect_count'] = df['slope_detect_count_test']
-df['qqq_bottom_angle_flag'] = (df['slope_detect_count_test'] >= 1)
-
-_raw_top_sl_q = sum(((df[sc] >= th) & (~df['qqq_bottom_slope_flag']) & _qqq_tp_filt).astype(int) for sc, th in [
-    ('슬로프10일합', 24.9), ('슬로프20일합', 31.9), ('슬로프30일합', 40.9),
-    ('슬로프40일합', 43.9), ('슬로프50일합', 48.1), ('슬로프60일합', 58.5), ('슬로프70일합', 70.0)
-])
-df['top_slope_detect_count'] = pd.Series(np.where(
-    ((_raw_top_sl_q == 1) & (df['QQQ_RSI7'] >= 85.0)) |
-    ((_raw_top_sl_q == 2) & (df['QQQ_RSI7'] >= 75.7)) |
-    ((_raw_top_sl_q == 3) & (df['QQQ_RSI7'] >= 57.9)) |
-    (_raw_top_sl_q >= 4), _raw_top_sl_q, 0), index=df.index)
-
-_raw_top_ang_q = sum(((df[sc] >= th) & (~df['qqq_bottom_angle_flag']) & _qqq_tp_filt).astype(int) for sc, th in [
-    ('테스트_슬로프10일합', 17.1), ('테스트_슬로프20일합', 28.1), ('테스트_슬로프30일합', 29.5),
-    ('테스트_슬로프40일합', 36.6), ('테스트_슬로프50일합', 43.3), ('테스트_슬로프60일합', 48.8), ('테스트_슬로프70일합', 64.2)
-])
-df['top_angle_detect_count'] = pd.Series(np.where(
-    ((_raw_top_ang_q == 1) & (df['QQQ_RSI7'] >= 84.2)) |
-    ((_raw_top_ang_q == 2) & (df['QQQ_RSI7'] >= 76.6)) |
-    ((_raw_top_ang_q == 3) & (df['QQQ_RSI7'] >= 65.4)) |
-    (_raw_top_ang_q >= 4), _raw_top_ang_q, 0), index=df.index)
-
-_soxx_bm_filt = df_soxx['soxx_bottom_ma_filter'].fillna(False) if 'soxx_bottom_ma_filter' in df_soxx.columns else pd.Series(True, index=df_soxx.index)
-_soxx_tp_filt = df_soxx['soxx_top_ma_filter'].fillna(False) if 'soxx_top_ma_filter' in df_soxx.columns else pd.Series(True, index=df_soxx.index)
-df_soxx['slope_detect_count_new'] = sum(((df_soxx[sc] <= th) & _soxx_bm_filt).astype(int) for sc, th in [
-    ('신규슬로프10일합', -13.3), ('신규슬로프20일합', -13.6), ('신규슬로프30일합', -13.6),
-    ('신규슬로프40일합', -14.6), ('신규슬로프50일합', -18.1), ('신규슬로프60일합', -23.2), ('신규슬로프70일합', -24.1)
-])
-df_soxx['slope_detect_count'] = df_soxx['slope_detect_count_new']
-df_soxx['soxx_bottom_slope_flag'] = (df_soxx['slope_detect_count_new'] >= 1)
-
-df_soxx['slope_detect_count_test'] = sum(((df_soxx[sc] <= th) & _soxx_bm_filt).astype(int) for sc, th in [
-    ('테스트_슬로프10일합', -11.9), ('테스트_슬로프20일합', -14.2), ('테스트_슬로프30일합', -14.2),
-    ('테스트_슬로프40일합', -14.4), ('테스트_슬로프50일합', -16.6), ('테스트_슬로프60일합', -17.0), ('테스트_슬로프70일합', -27.8)
-])
-df_soxx['angle_detect_count'] = df_soxx['slope_detect_count_test']
-df_soxx['soxx_bottom_angle_flag'] = (df_soxx['slope_detect_count_test'] >= 1)
-
-_raw_top_sl_s = sum(((df_soxx[sc] >= th) & (~df_soxx['soxx_bottom_slope_flag']) & _soxx_tp_filt).astype(int) for sc, th in [
-    ('슬로프10일합', 18.5), ('슬로프20일합', 18.5), ('슬로프30일합', 21.4),
-    ('슬로프40일합', 26.0), ('슬로프50일합', 33.2), ('슬로프60일합', 42.6), ('슬로프70일합', 54.1)
-])
-df_soxx['top_slope_detect_count'] = pd.Series(np.where(
-    ((_raw_top_sl_s == 1) & (df_soxx['SOXX_RSI7'] >= 75.5)) |
-    ((_raw_top_sl_s == 2) & (df_soxx['SOXX_RSI7'] >= 75.3)) |
-    ((_raw_top_sl_s == 3) & (df_soxx['SOXX_RSI7'] >= 73.2)) |
-    (_raw_top_sl_s >= 4), _raw_top_sl_s, 0), index=df_soxx.index)
-
-_raw_top_ang_s = sum(((df_soxx[sc] >= th) & (~df_soxx['soxx_bottom_angle_flag']) & _soxx_tp_filt).astype(int) for sc, th in [
-    ('테스트_슬로프10일합', 10.9), ('테스트_슬로프20일합', 15.3), ('테스트_슬로프30일합', 19.3),
-    ('테스트_슬로프40일합', 23.8), ('테스트_슬로프50일합', 30.5), ('테스트_슬로프60일합', 39.4), ('테스트_슬로프70일합', 60.1)
-])
-df_soxx['top_angle_detect_count'] = pd.Series(np.where(
-    ((_raw_top_ang_s == 1) & (df_soxx['SOXX_RSI7'] >= 75.1)) |
-    ((_raw_top_ang_s == 2) & (df_soxx['SOXX_RSI7'] >= 82.7)) |
-    ((_raw_top_ang_s == 3) & (df_soxx['SOXX_RSI7'] >= 74.6)) |
-    (_raw_top_ang_s >= 4), _raw_top_ang_s, 0), index=df_soxx.index)
-
-# [실시간 연동 동기화] 감마풋콜 단독/혼합 신호 및 0~7단계 점수와 7대지표 100% 일치 보장 (1단계 임계값 및 10~70MA 필터 반영)
-for _d_cur, _bm_f, _tp_f in [(df, _qqq_bm_filt, _qqq_tp_filt), (df_soxx, _soxx_bm_filt, _soxx_tp_filt)]:
-    _sb_raw = (_d_cur['PutCallRatio'] - 1.0) * 8.0 - (_d_cur['GEX_Bil'] * 1.5)
-    _sb_val = _sb_raw.where(_bm_f, -999.0)
-    _sb_ths = get_7step_target_cutoffs_float(_sb_raw[_bm_f].dropna(), ascending=False, cums_override=[7, 22, 47, 72, 112, 152, 192])
-    _sb_th_r = _sb_ths[0]
-    _d_cur['GammaPutCall_Bottom_Signal'] = (_sb_val >= _sb_th_r) & _bm_f
-    _sb_sc = np.zeros(len(_d_cur), dtype=int)
-    for _idx_s, _th_s in enumerate(_sb_ths, 1):
-        _sb_sc = np.where((_sb_val >= _th_s) & _bm_f, _idx_s, _sb_sc)
-    _d_cur['GammaPutCall_Bottom_Score'] = _sb_sc
-
-    _st_raw = (1.0 - _d_cur['PutCallRatio']) * 8.0 + (_d_cur['GEX_Bil'] * 1.5)
-    _st_mask = _tp_f & (~_d_cur['GammaPutCall_Bottom_Signal'])
-    _st_val = _st_raw.where(_st_mask, -999.0)
-    _st_ths = get_7step_target_cutoffs_float(_st_raw[_st_mask].dropna(), ascending=False, cums_override=[7, 22, 47, 72, 112, 152, 192])
-    _st_th_r = _st_ths[0]
-    _d_cur['GammaPutCall_Top_Signal'] = (_st_val >= _st_th_r) & _st_mask
-    _st_sc = np.zeros(len(_d_cur), dtype=int)
-    for _idx_s, _th_s in enumerate(_st_ths, 1):
-        _st_sc = np.where((_st_val >= _th_s) & _st_mask, _idx_s, _st_sc)
-    _d_cur['GammaPutCall_Top_Score'] = _st_sc
-
-    _hb_val = _d_cur['Score_Bottom'].where(_bm_f, -999.0)
-    _hb_ths = get_7step_target_cutoffs_float(_d_cur.loc[_bm_f, 'Score_Bottom'].dropna(), ascending=False, cums_override=[7, 22, 47, 72, 112, 152, 192])
-    _hb_th_r = _hb_ths[0]
-    _d_cur['Hybrid_Bottom_Signal'] = (_hb_val >= _hb_th_r) & _bm_f
-    _hb_sc = np.zeros(len(_d_cur), dtype=int)
-    for _idx_s, _th_s in enumerate(_hb_ths, 1):
-        _hb_sc = np.where((_hb_val >= _th_s) & _bm_f, _idx_s, _hb_sc)
-    _d_cur['Hybrid_Bottom_Score'] = _hb_sc
-
-    _ht_mask = _tp_f & (~_d_cur['Hybrid_Bottom_Signal'])
-    _ht_val = _d_cur['Score_Top'].where(_ht_mask, -999.0)
-    _ht_ths = get_7step_target_cutoffs_float(_d_cur.loc[_ht_mask, 'Score_Top'].dropna(), ascending=False, cums_override=[7, 22, 47, 72, 112, 152, 192])
-    _ht_th_r = _ht_ths[0]
-    _d_cur['Hybrid_Top_Signal'] = (_ht_val >= _ht_th_r) & _ht_mask
-    _ht_sc = np.zeros(len(_d_cur), dtype=int)
-    for _idx_s, _th_s in enumerate(_ht_ths, 1):
-        _ht_sc = np.where((_ht_val >= _th_s) & _ht_mask, _idx_s, _ht_sc)
-    _d_cur['Hybrid_Top_Score'] = _ht_sc
+# [단일 진실 원천(Single Source of Truth) 통합 연산 — 고속 캐싱으로 탭·기간 전환 0.05초 이내]
+df, df_soxx, SUITE_QQQ_BOT, SUITE_QQQ_TOP, SUITE_SOXX_BOT, SUITE_SOXX_TOP = compute_all_4_suites_cached(
+    df_raw, df_soxx_raw, cache_sig=_data_sig
+)
 
 if selected_country == "모니터링":
     df_kr = fetch_monitoring_kospi_fx()
@@ -3952,2671 +3327,815 @@ else:
 # ==========================================
 # TAB RENDER FUNCTIONS
 # ==========================================
-def render_bottom_test_us():
-    target_asset = "QQQ"
-    five_years_ago = pd.to_datetime('2020-01-01')
-    df_test = df[df.index >= five_years_ago].copy()
+# ==========================================
+# UNIFIED REAL-DATA LOG-SCALE TAB RENDERERS
+# (100% Synchronized across 지표정리테스트, 7대지표 점수기반, 공탐변동, 슬로프합, 기울기합, 다중지표, 통합지표, 감마·다크풀)
+# ==========================================
 
-    bottom_ma_valid = df['qqq_bottom_ma_filter'].reindex(df_test.index).fillna(False) if 'qqq_bottom_ma_filter' in df.columns else pd.Series(True, index=df_test.index)
-
-    # 1. 공탐변동 저점 점수 (0~7) - 공탐변동탭과 동일한 동적 threshold 사용 (연동)
-    fv5 = df_test['(FGI-VIX)/5']
-    _fv5_p, _fv5_n, _fv5_s, _fv5_g, _fv5_y, _fv5_o, _fv5_r = get_7step_target_cutoffs_float(fv5[bottom_ma_valid].dropna(), ascending=True)
-    score_panic = np.zeros(len(df_test))
-    score_panic = np.where(fv5 <= _fv5_r, 1, score_panic)
-    score_panic = np.where(fv5 <= _fv5_o, 2, score_panic)
-    score_panic = np.where(fv5 <= _fv5_y, 3, score_panic)
-    score_panic = np.where(fv5 <= _fv5_g, 4, score_panic)
-    score_panic = np.where(fv5 <= _fv5_s, 5, score_panic)
-    score_panic = np.where(fv5 <= _fv5_n, 6, score_panic)
-    score_panic = np.where(fv5 <= _fv5_p, 7, score_panic)
-    score_panic = np.where(bottom_ma_valid, score_panic, 0)
-    is_panic = (score_panic > 0)
-
-    # 2. 슬로프합 저점 점수 (0~7) - 슬로프합 탭 실시간 연산 결과와 100% 연동
-    if 'slope_detect_count' in df_test.columns:
-        score_slope = df_test['slope_detect_count'].fillna(0).astype(int).values
-    else:
-        score_slope = (
-            ((df_test['신규슬로프10일합'] <= -17.5) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프20일합'] <= -19.4) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프30일합'] <= -22.5) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프40일합'] <= -25.2) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프50일합'] <= -41.5) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프60일합'] <= -47.4) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프70일합'] <= -52.0) & bottom_ma_valid).astype(int)
-        ).values
-    is_slope = (score_slope > 0)
-
-    # 3. 기울기합 저점 점수 (0~7) - 기울기합 탭 실시간 연산 결과와 100% 연동
-    if 'angle_detect_count' in df_test.columns:
-        score_angle = df_test['angle_detect_count'].fillna(0).astype(int).values
-    else:
-        score_angle = (
-            ((df_test['테스트_슬로프10일합'] <= -15.0) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프20일합'] <= -17.6) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프30일합'] <= -17.7) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프40일합'] <= -21.2) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프50일합'] <= -38.5) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프60일합'] <= -38.7) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프70일합'] <= -39.0) & bottom_ma_valid).astype(int)
-        ).values
-    is_angle = (score_angle > 0)
-
-    # 4. 다중지표 저점 점수 (49개 조건 복합 계산)
-    all_multi_conditions = [
-        (df_test['QQQ_%B'] * (df_test['HYG_RSI'] / 100) <= 0.010),
-        (df_test['FearGreedIndex'] * np.exp(df_test['TNX_ROC'] * 2) / (df_test['VIX'] + 1e-10) <= 0.35),
-        (((df_test['FearGreedIndex'] - 50) / 20 + (df_test['QQQ_RSI'] - 50) / 15 + (df_test['QQQ_%B'] - 0.5) / 0.25 - df_test['VIX_Z']) <= -5.0),
-        ((df_test['QQQ_%B'] <= 0.01) & (df_test['FearGreedIndex'] <= 6) & (df_test['VIX'] >= 25)),
-        ((df_test['QQQ_%B'] <= -0.05) & (df_test['FearGreedIndex'] <= 7)),
-        ((df_test['슬로프10일합'] <= -26.0) & (df_test['VIX'] >= 30) & (df_test['FearGreedIndex'] <= 9)),
-        ((df_test['슬로프40일합'] <= -33.0) & (df_test['FearGreedIndex'] <= 8) & (df_test['QQQ_%B'] <= 0.02)),
-        ((df_test['HYG_RSI'] <= 18) & (df_test['VIX'] >= 32)),
-        ((df_test['FearGreedIndex'] <= 8) & (df_test['VIX'] >= 28) & (df_test['HYG_RSI'] <= 22)),
-        ((df_test['슬로프5일합'] <= -20.0) & (df_test['QQQ_RSI'] <= 22) & (df_test['VIX'] >= 28)),
-        ((df_test['QQQ_RSI7'] <= 15) & (df_test['FearGreedIndex'] <= 15)),
-        ((df_test['QQQ_RSI7'] <= 18) & (df_test['FearGreedIndex'] <= 12)),
-        ((df_test['QQQ_RSI7'] <= 20) & (df_test['FearGreedIndex'] <= 12)),
-        ((df_test['QQQ_RSI7'] <= 22) & (df_test['FearGreedIndex'] <= 12)),
-        ((df_test['VVIX_Z'] >= 3.0) & (df_test['FearGreedIndex'] <= 15)),
-        ((df_test['VVIX_Z'] >= 2.5) & (df_test['FearGreedIndex'] <= 20)),
-        ((df_test['VVIX_Pct'] >= 0.90) & (df_test['FearGreedIndex'] <= 10)),
-        ((df_test['VVIX_Pct'] >= 0.90) & (df_test['QQQ_RSI7'] <= 22)),
-        ((df_test['FearGreedIndex'].diff(7) <= -20) & (df_test['VIX_Pct'] >= 0.85)),
-        (((30 - df_test['FearGreedIndex']) * (1 - df_test['QQQ_%B']) >= 18) & (df_test['VVIX_Pct'] >= 0.70)),
-        (((25 - df_test['FearGreedIndex']) * (1 - df_test['QQQ_%B']) >= 12) & (df_test['VVIX_Pct'] >= 0.70)),
-        (((df_test['VVIX'] / (df_test['QQQ_RSI7'] + 1e-5)) >= 5.0) & (df_test['FearGreedIndex'] <= 18) & (df_test['QQQ_DD'] >= 0.05)),
-        (((df_test['VIX'] * df_test['VVIX'] / 1000) >= 2.5) & (df_test['FearGreedIndex'] <= 10) & (df_test['QQQ_DD'] >= 0.04)),
-        (((df_test['VIX'] * df_test['VVIX'] / 1000) >= 2.5) & (df_test['FearGreedIndex'] <= 10) & (df_test['QQQ_DD'] >= 0.05)),
-        (((25 - df_test['FearGreedIndex']) * (1 - df_test['QQQ_%B']) >= 15) & (df_test['VVIX_Pct'] >= 0.70)),
-        (((20 - df_test['FearGreedIndex']) * (1 - df_test['QQQ_%B']) >= 10) & (df_test['VVIX_Pct'] >= 0.70)),
-        (((30 - df_test['FearGreedIndex']) * (1 - df_test['QQQ_%B']) >= 18) & (df_test['VVIX_Pct'] >= 0.80)),
-        ((np.log(np.maximum(df_test['VVIX_Z'] + 5.0, 1e-5)) * df_test['VIX_Pct'] >= 1.0) & (df_test['FearGreedIndex'] <= 12) & (df_test['QQQ_%B'] <= 0.15)),
-        ((df_test['FearGreedIndex'] * np.exp(df_test['TNX_ROC'] * 3) <= 15) & (df_test['QQQ_RSI7'] <= 28) & (df_test['VIX_Pct'] >= 0.80)),
-        (((df_test['VVIX'] / (df_test['QQQ_RSI7'] + 1e-5)) >= 4.5) & (df_test['FearGreedIndex'] <= 30) & (df_test['QQQ_DD'] >= 0.05)),
-        (((df_test['VVIX'] / (df_test['QQQ_RSI7'] + 1e-5)) >= 3.5) & (df_test['FearGreedIndex'] <= 22) & (df_test['QQQ_DD'] >= 0.05)),
-        ((df_test['QQQ_%B'] <= 0.10) & (df_test['QQQ_RSI7'] <= 40) & (df_test['FearGreedIndex'] <= 30) & (df_test['VIX_Pct'] >= 0.60) & (df_test['VVIX_Pct'] >= 0.50)),
-        ((100 / (df_test['QQQ_RSI7'] + 1e-5) + df_test['DD_Pct'] * 3 >= 7.0) & (df_test['FGI_Pct'] <= 0.30)),
-        ((100 / (df_test['QQQ_RSI7'] + 1e-5) + df_test['DD_Pct'] * 4 >= 8.0) & (df_test['FGI_Pct'] <= 0.30)),
-        ((df_test['QQQ_%B'] <= 0.15) & (df_test['QQQ_RSI7'] <= 35) & (df_test['FearGreedIndex'] <= 20) & (df_test['VIX_Pct'] >= 0.60) & (df_test['VVIX_Pct'] >= 0.50)),
-        (((25 - df_test['FearGreedIndex']) * (1.5 - df_test['QQQ_%B'] * 1.5) >= 18) & (df_test['VVIX_Pct'] >= 0.50) & (df_test['DD_Pct'] >= 0.70)),
-        (((30 - df_test['FearGreedIndex']) * (1.5 - df_test['QQQ_%B'] * 1.5) >= 25) & (df_test['VVIX_Pct'] >= 0.50) & (df_test['DD_Pct'] >= 0.40)),
-        ((df_test['VIX_Z'] * df_test['VVIX_Z'] >= 1.2) & (df_test['FearGreedIndex'] <= 12) & (df_test['QQQ_DD'] >= 0.05)),
-        ((df_test['VIX_Z'] * df_test['VVIX_Z'] >= 1.5) & (df_test['FearGreedIndex'] <= 12) & (df_test['QQQ_DD'] >= 0.05)),
-        (((df_test['VVIX'] / (df_test['QQQ_RSI7'] + 1e-5)) >= 2.5) & (df_test['FearGreedIndex'] <= 40) & (df_test['QQQ_DD'] >= 0.05)),
-        (((df_test['VVIX'] / (df_test['QQQ_RSI7'] + 1e-5)) >= 3.0) & (df_test['FearGreedIndex'] <= 45) & (df_test['QQQ_DD'] >= 0.05)),
-        ((df_test['QQQ_%B'] <= 0.25) & (df_test['QQQ_RSI7'] <= 50) & (df_test['FearGreedIndex'] <= 40) & (df_test['VIX_Pct'] >= 0.40) & (df_test['VVIX_Pct'] >= 0.40)),
-        ((140 / (df_test['QQQ_RSI7'] + 1e-5) + df_test['DD_Pct'] * 2 >= 6.0) & (df_test['FGI_Pct'] <= 0.35)),
-        ((df_test['QQQ_%B'] <= 0.20) & (df_test['QQQ_RSI7'] <= 50) & (df_test['FearGreedIndex'] <= 45) & (df_test['VIX_Pct'] >= 0.40) & (df_test['VVIX_Pct'] >= 0.40)),
-        ((100 / (df_test['QQQ_RSI7'] + 1e-5) + df_test['DD_Pct'] * 2 >= 5.0) & (df_test['FGI_Pct'] <= 0.35)),
-        (((40 - df_test['FearGreedIndex']) * (1.5 - df_test['QQQ_%B'] * 1.5) >= 25) & (df_test['VVIX_Pct'] >= 0.30) & (df_test['DD_Pct'] >= 0.50)),
-        (((35 - df_test['FearGreedIndex']) * (1.5 - df_test['QQQ_%B'] * 1.5) >= 20) & (df_test['VVIX_Pct'] >= 0.30) & (df_test['DD_Pct'] >= 0.50)),
-        ((df_test['VIX_Z'] * df_test['VVIX_Z'] >= 0.5) & (df_test['FearGreedIndex'] <= 18) & (df_test['QQQ_DD'] >= 0.05)),
-        ((df_test['VIX_Z'] * df_test['VVIX_Z'] >= 0.8) & (df_test['FearGreedIndex'] <= 18) & (df_test['QQQ_DD'] >= 0.05))
-    ]
-    mc = sum((cond & bottom_ma_valid).fillna(False).astype(int) for cond in all_multi_conditions)
-    df_test['multi_count'] = mc
-    _m_r, _m_o, _m_y, _m_g, _m_s, _m_n, _m_p = get_7step_quantiles_int(mc, min_val=1)
-    score_multi = np.zeros(len(df_test))
-    score_multi = np.where(mc >= _m_r, 1, score_multi)
-    score_multi = np.where(mc >= _m_o, 2, score_multi)
-    score_multi = np.where(mc >= _m_y, 3, score_multi)
-    score_multi = np.where(mc >= _m_g, 4, score_multi)
-    score_multi = np.where(mc >= _m_s, 5, score_multi)
-    score_multi = np.where(mc >= _m_n, 6, score_multi)
-    score_multi = np.where(mc >= _m_p, 7, score_multi)
-    score_multi = np.where(bottom_ma_valid, score_multi, 0)
-    is_multi = (score_multi > 0)
-
-    # 5. 통합지표 (0~7)
-    c_or_final = df_test['c_or_final'] if 'c_or_final' in df_test.columns else pd.Series(False, index=df_test.index)
-    is_unified = c_or_final.fillna(False).astype(bool) & bottom_ma_valid
-    score_unified = np.where(is_unified, 7, 0)
-
-    # 6. 감마 하이브리드 (0~7단계 점수 연동)
-    is_gamma_hybrid = (df_test['Hybrid_Bottom_Signal'].fillna(False).astype(bool) if 'Hybrid_Bottom_Signal' in df_test.columns else pd.Series(False, index=df_test.index)) & bottom_ma_valid
-    score_gamma_hybrid = np.where(bottom_ma_valid, df_test['Hybrid_Bottom_Score'].fillna(0).astype(int), 0) if 'Hybrid_Bottom_Score' in df_test.columns else np.where(is_gamma_hybrid, 7, 0)
-
-    # 7. 감마 싱글 (0~7단계 점수 연동)
-    is_gamma_single = (df_test['GammaPutCall_Bottom_Signal'].fillna(False).astype(bool) if 'GammaPutCall_Bottom_Signal' in df_test.columns else pd.Series(False, index=df_test.index)) & bottom_ma_valid
-    score_gamma_single = np.where(bottom_ma_valid, df_test['GammaPutCall_Bottom_Score'].fillna(0).astype(int), 0) if 'GammaPutCall_Bottom_Score' in df_test.columns else np.where(is_gamma_single, 7, 0)
-
-    # ── 1번 차트 데이터: 동시 감지된 7대 지표 갯수 (0~7개) ──
-    total_detected_count = (
-        is_panic.astype(int) +
-        is_slope.astype(int) +
-        is_angle.astype(int) +
-        is_multi.astype(int) +
-        is_unified.astype(int) +
-        is_gamma_hybrid.astype(int) +
-        is_gamma_single.astype(int)
-    )
-    df_test['total_detected_count'] = total_detected_count
-
-    # [2020년 3월 해결 ②] 사전 연산된 qqq_bottom_ma_filter 재사용 (슬라이싱 이후 재연산으로 인한 초기 70거래일 NaN 누락 방지)
-    total_detected_count_chart1 = total_detected_count.copy()
-    total_detected_count_chart1[~bottom_ma_valid] = 0
-    df_test['total_detected_count_chart1'] = total_detected_count_chart1
-
-    # ── 2번 차트 데이터: 7개 지표 점수 총합 (0~49점) ──
-    total_score_sum = (
-        score_panic +
-        score_slope +
-        score_angle +
-        score_multi +
-        score_unified +
-        score_gamma_hybrid +
-        score_gamma_single
-    )
-    total_score_sum = np.where(bottom_ma_valid, total_score_sum, 0)
-    df_test['total_score_sum'] = total_score_sum
-
-    hd_test = [fmt_date_kor(d) for d in df_test.index]
-    max_qqq_test = float(df_test['QQQ'].max()) * 1.2
-
-    # 기간 라디오 연동 및 인덱스 범위 계산
+def _get_period_slice_and_y(df_src, asset_col):
+    hd_all = [fmt_date_kor(d) for d in df_src.index]
     if active_period_days:
-        target_date_test = datetime.date.today() - datetime.timedelta(days=active_period_days)
-        try:
-            start_idx_test = df_test.index.get_indexer([pd.to_datetime(target_date_test)], method='nearest')[0]
-        except:
-            start_idx_test = max(0, len(df_test) - active_period_days)
+        target_dt = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
+        det_idx = [i for i, d in enumerate(df_src.index) if d >= target_dt]
+        start_i = det_idx[0] if det_idx else 0
+        x_range = [start_i, len(hd_all) - 1] if det_idx else None
+        sl = df_src[asset_col].iloc[start_i:] if det_idx else df_src[asset_col]
     else:
-        start_idx_test = 0
-    end_idx_test = len(df_test) - 1
-
-    if start_idx_test < len(df_test):
-        qqq_slice_test = df_test['QQQ'].iloc[start_idx_test:end_idx_test+1]
-        q_min_t, q_max_t = float(qqq_slice_test.min()), float(qqq_slice_test.max())
-    else:
-        q_min_t, q_max_t = float(df_test['QQQ'].min()), float(df_test['QQQ'].max())
-    qqq_y_range_test = [q_min_t * 0.95, q_max_t * 1.05]
-
-    TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-    TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-    # ══════════════════════════════════════════════════════════
-    # 1. 1번 차트 : 7개 미국저점 지표 감지 갯수별 시각화 (빨주노초하남보)
-    # ══════════════════════════════════════════════════════════
-    st.markdown("<h4 style='color:#1F4E79;margin-bottom:4px;'>📊 1. 미국저점 7대 지표 감지 갯수별 신호 (빨·주·노·초·하·남·보)</h4>", unsafe_allow_html=True)
-
-    count_color_map = [
-        (df_test['total_detected_count_chart1'] == 1, '#D50000', 'rgba(213, 0, 0, 1.0)', '1개 감지 (빨강)'),
-        (df_test['total_detected_count_chart1'] == 2, '#EF6C00', 'rgba(239, 108, 0, 1.0)', '2개 감지 (주황)'),
-        (df_test['total_detected_count_chart1'] == 3, '#FBC02D', 'rgba(251, 192, 45, 1.0)', '3개 감지 (노랑)'),
-        (df_test['total_detected_count_chart1'] == 4, '#4CAF50', 'rgba(76, 175, 80, 1.0)', '4개 감지 (초록)'),
-        (df_test['total_detected_count_chart1'] == 5, '#81D4FA', 'rgba(129, 212, 250, 1.0)', '5개 감지 (하늘)'),
-        (df_test['total_detected_count_chart1'] == 6, '#283593', 'rgba(40, 53, 147, 1.0)', '6개 감지 (남색)'),
-        (df_test['total_detected_count_chart1'] >= 7, '#9C27B0', 'rgba(156, 39, 176, 1.0)', '7개 감지 (보라)'),
-    ]
-
-    # 1번 차트 상단 색깔 감지표 (최근 100개)
-    sig_dates_1 = df_test[df_test['total_detected_count_chart1'] >= 1].index.sort_values(ascending=False)[:100]
-    if len(sig_dates_1) > 0:
-        dates_row_1 = []
-        counts_row_1 = []
-        cnt_color_dict = {1: '#D50000', 2: '#EF6C00', 3: '#FBC02D', 4: '#4CAF50', 5: '#81D4FA', 6: '#283593', 7: '#9C27B0'}
-        for dt in sig_dates_1:
-            cnt_v = int(df_test.loc[dt, 'total_detected_count_chart1'])
-            bg_col = cnt_color_dict.get(cnt_v, '#9C27B0')
-            txt_col = bg_col
-            dates_row_1.append(f"<td style='background:{bg_col};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            counts_row_1.append(f"<td style='color:{txt_col};font-weight:bold;{TD_SIG}'>{cnt_v}개</td>")
-
-        table_html_1 = f"""
-        <div style='margin-bottom:0.2rem;'>
-        <span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 7대 저점 지표 동시 감지 갯수 신호 (최근 100개)</span>
-        <div style='overflow-x:auto;margin-top:3px;'>
-        <table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>
-        <tbody>
-        <tr><th style='{TH_SIG}'>날짜</th>{"".join(dates_row_1)}</tr>
-        <tr><th style='{TH_SIG}'>갯수</th>{"".join(counts_row_1)}</tr>
-        </tbody>
-        </table></div></div>
-        """
-        st.markdown(table_html_1, unsafe_allow_html=True)
-
-    fig_test_1 = make_subplots(specs=[[{"secondary_y": True}]])
-    add_ma_lines_to_chart(fig_test_1, df_test, 'QQQ', hd_test, secondary_y=False)
-    # QQQ 주축 라인
-    fig_test_1.add_trace(go.Scatter(
-        x=hd_test, y=df_test['QQQ'], name=target_asset, mode='lines+markers',
-        line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-        marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-        hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-    ), secondary_y=False)
-
-    # 감지막대그래프
-    for cond_c, hex_c, rgba_c, lbl in count_color_map:
-        fig_test_1.add_trace(go.Bar(
-            x=hd_test, y=np.where(cond_c, max_qqq_test, np.nan),
-            name=lbl, marker_color=rgba_c, showlegend=False,
-            marker_line_width=0.5, marker_line_color='white',
-            hovertemplate=get_color_hover(rgba_c, cond_c)
-        ), secondary_y=False)
-
-    fig_test_1.update_layout(
-        **COMMON_LAYOUT,
-        height=480,
-        margin=dict(l=0, r=65, t=45, b=10),
-        showlegend=False,
-        barmode='overlay',
-        bargap=0
-    )
-    fig_test_1.update_xaxes(type='category', range=[start_idx_test, end_idx_test], **crosshair_xaxis())
-    fig_test_1.update_yaxes(range=qqq_y_range_test, **crosshair_yaxis(), secondary_y=False)
-    fig_test_1.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-    fig_test_1.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_test_1.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_test_1.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_test_1, use_container_width=True, config=COMMON_CONFIG, key="tab_test_bottom_count_chart_v400")
-
-    # 1번 차트 하단 지표검증결과 통계표
-    test_1_conditions = {
-        "**[빨간색] 1단계 (1개 감지)**": (df_test['total_detected_count_chart1'] == 1, "7대 저점 지표 중 1개 단독 감지"),
-        "**[주황색] 2단계 (2개 감지)**": (df_test['total_detected_count_chart1'] == 2, "7대 저점 지표 중 2개 동시 감지"),
-        "**[노란색] 3단계 (3개 감지)**": (df_test['total_detected_count_chart1'] == 3, "7대 저점 지표 중 3개 동시 감지"),
-        "**[초록색] 4단계 (4개 감지)**": (df_test['total_detected_count_chart1'] == 4, "7대 저점 지표 중 4개 동시 감지"),
-        "**[하늘색] 5단계 (5개 감지)**": (df_test['total_detected_count_chart1'] == 5, "7대 저점 지표 중 5개 동시 감지"),
-        "**[남색] 6단계 (6개 감지)**":   (df_test['total_detected_count_chart1'] == 6, "7대 저점 지표 중 6개 동시 감지"),
-        "**[보라색] 7단계 (7개 전체)**": (df_test['total_detected_count_chart1'] >= 7, "7대 저점 지표 7개 전체 동시 감지"),
-        "**7대 지표 종합 감지 (1개 이상)**": (df_test['total_detected_count_chart1'] >= 1, "7대 저점 지표 중 1개 이상 동시 감지"),
-        "**7대 지표 강력 감지 (4개 이상)**": (df_test['total_detected_count_chart1'] >= 4, "7대 저점 지표 중 4개 이상 동시 감지 (4~7단계)")
-    }
-    stats_test_1 = calculate_indicator_stats(df_test, target_asset, test_1_conditions)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_test_1, f"1번 차트: 7대 저점 지표 갯수별 검증결과 ({target_asset} 저점 대비 실시간 자동 업데이트)")
-
-    st.markdown("<br><hr style='border:1px solid #333;'><br>", unsafe_allow_html=True)
-
-    # ══════════════════════════════════════════════════════════
-    # 2. 2번 차트 : 각 감지색깔 점수합(1점~49점) 7구간 시각화 (빨주노초하남보)
-    # ══════════════════════════════════════════════════════════
-    st.markdown("<h4 style='color:#1F4E79;margin-bottom:4px;'>📊 2. 미국저점 7대 지표 색깔별 점수합산 신호 (총합 49점 만점 ➔ 빨·주·노·초·하·남·보)</h4>", unsafe_allow_html=True)
-
-    # 7단계 점수합 단일 감지 임계값 (보라 5~10, 남 11~30, 하 31~50, 초 51~80, 노 81~110, 주 111~150, 빨 151~200)
-    t2_r, t2_o, t2_y, t2_g, t2_s, t2_n, t2_p = get_7step_quantiles_int(df_test['total_score_sum'], min_val=1)
-    score_color_map = [
-        ((df_test['total_score_sum'] >= t2_r) & (df_test['total_score_sum'] < t2_o), '#D50000', 'rgba(213, 0, 0, 1.0)', f'1단계(빨강: {t2_r}〜{t2_o-1}점)'),
-        ((df_test['total_score_sum'] >= t2_o) & (df_test['total_score_sum'] < t2_y), '#EF6C00', 'rgba(239, 108, 0, 1.0)', f'2단계(주황: {t2_o}〜{t2_y-1}점)'),
-        ((df_test['total_score_sum'] >= t2_y) & (df_test['total_score_sum'] < t2_g), '#FBC02D', 'rgba(251, 192, 45, 1.0)', f'3단계(노랑: {t2_y}〜{t2_g-1}점)'),
-        ((df_test['total_score_sum'] >= t2_g) & (df_test['total_score_sum'] < t2_s), '#4CAF50', 'rgba(76, 175, 80, 1.0)', f'4단계(초록: {t2_g}〜{t2_s-1}점)'),
-        ((df_test['total_score_sum'] >= t2_s) & (df_test['total_score_sum'] < t2_n), '#81D4FA', 'rgba(129, 212, 250, 1.0)', f'5단계(하늘: {t2_s}〜{t2_n-1}점)'),
-        ((df_test['total_score_sum'] >= t2_n) & (df_test['total_score_sum'] < t2_p), '#283593', 'rgba(40, 53, 147, 1.0)', f'6단계(남색: {t2_n}〜{t2_p-1}점)'),
-        ((df_test['total_score_sum'] >= t2_p), '#9C27B0', 'rgba(156, 39, 176, 1.0)', f'7단계(보라: {t2_p}점 이상)'),
-    ]
-
-    # 2번 차트 상단 색깔 감지표 (최근 100개)
-    sig_dates_2 = df_test[df_test['total_score_sum'] >= t2_r].index.sort_values(ascending=False)[:100]
-    if len(sig_dates_2) > 0:
-        dates_row_2 = []
-        scores_row_2 = []
-        for dt in sig_dates_2:
-            sc_v = int(df_test.loc[dt, 'total_score_sum'])
-            bg_col = '#9C27B0' if sc_v >= t2_p else '#283593' if sc_v >= t2_n else '#81D4FA' if sc_v >= t2_s else '#4CAF50' if sc_v >= t2_g else '#FBC02D' if sc_v >= t2_y else '#EF6C00' if sc_v >= t2_o else '#D50000'
-            txt_col = bg_col
-            dates_row_2.append(f"<td style='background:{bg_col};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            scores_row_2.append(f"<td style='color:{txt_col};font-weight:bold;{TD_SIG}'>{sc_v}점</td>")
-
-        table_html_2 = f"""
-        <div style='margin-bottom:0.2rem;'>
-        <span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 7대 저점 지표 합산 점수(1~49점) 신호 (최근 100개)</span>
-        <div style='overflow-x:auto;margin-top:3px;'>
-        <table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>
-        <tbody>
-        <tr><th style='{TH_SIG}'>날짜</th>{"".join(dates_row_2)}</tr>
-        <tr><th style='{TH_SIG}'>점수</th>{"".join(scores_row_2)}</tr>
-        </tbody>
-        </table></div></div>
-        """
-        st.markdown(table_html_2, unsafe_allow_html=True)
-
-    fig_test_2 = make_subplots(specs=[[{"secondary_y": True}]])
-    add_ma_lines_to_chart(fig_test_2, df_test, 'QQQ', hd_test, secondary_y=False)
-    # QQQ 주축 라인
-    fig_test_2.add_trace(go.Scatter(
-        x=hd_test, y=df_test['QQQ'], name=target_asset, mode='lines+markers',
-        line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-        marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-        hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-    ), secondary_y=False)
-
-    # 감지막대그래프
-    for cond_s, hex_s, rgba_s, lbl in score_color_map:
-        fig_test_2.add_trace(go.Bar(
-            x=hd_test, y=np.where(cond_s, max_qqq_test, np.nan),
-            name=lbl, marker_color=rgba_s, showlegend=False,
-            marker_line_width=0.5, marker_line_color='white',
-            hovertemplate=get_color_hover(rgba_s, cond_s)
-        ), secondary_y=False)
-
-    fig_test_2.update_layout(
-        **COMMON_LAYOUT,
-        height=480,
-        margin=dict(l=0, r=65, t=45, b=10),
-        showlegend=False,
-        barmode='overlay',
-        bargap=0
-    )
-    fig_test_2.update_xaxes(type='category', range=[start_idx_test, end_idx_test], **crosshair_xaxis())
-    fig_test_2.update_yaxes(range=qqq_y_range_test, **crosshair_yaxis(), secondary_y=False)
-    fig_test_2.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-    fig_test_2.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_test_2.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_test_2.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_test_2, use_container_width=True, config=COMMON_CONFIG, key="tab_test_bottom_score_chart_v400")
-
-    # 2번 차트 하단 지표검증결과 통계표
-    test_2_conditions = {
-        f"**[빨강] 1단계 ({t2_r}〜{t2_o-1}점)**": ((df_test['total_score_sum'] >= t2_r) & (df_test['total_score_sum'] < t2_o), f"합산 점수 {t2_r}〜{t2_o-1}점 (단독 감지)"),
-        f"**[주황] 2단계 ({t2_o}〜{t2_y-1}점)**": ((df_test['total_score_sum'] >= t2_o) & (df_test['total_score_sum'] < t2_y), f"합산 점수 {t2_o}〜{t2_y-1}점 (단독 감지)"),
-        f"**[노랑] 3단계 ({t2_y}〜{t2_g-1}점)**": ((df_test['total_score_sum'] >= t2_y) & (df_test['total_score_sum'] < t2_g), f"합산 점수 {t2_y}〜{t2_g-1}점 (단독 감지)"),
-        f"**[초록] 4단계 ({t2_g}〜{t2_s-1}점)**": ((df_test['total_score_sum'] >= t2_g) & (df_test['total_score_sum'] < t2_s), f"합산 점수 {t2_g}〜{t2_s-1}점 (단독 감지)"),
-        f"**[하늘] 5단계 ({t2_s}〜{t2_n-1}점)**": ((df_test['total_score_sum'] >= t2_s) & (df_test['total_score_sum'] < t2_n), f"합산 점수 {t2_s}〜{t2_n-1}점 (단독 감지)"),
-        f"**[남색] 6단계 ({t2_n}〜{t2_p-1}점)**": ((df_test['total_score_sum'] >= t2_n) & (df_test['total_score_sum'] < t2_p), f"합산 점수 {t2_n}〜{t2_p-1}점 (단독 감지)"),
-        f"**[보라] 7단계 ({t2_p}점 이상)**": (df_test['total_score_sum'] >= t2_p, f"합산 점수 {t2_p}점 이상 (단독 감지)"),
-        f"**점수합 종합 감지 ({t2_r}점 이상)**": (df_test['total_score_sum'] >= t2_r, f"합산 점수 {t2_r}점 이상 (1단계 이상)"),
-        f"**점수합 강력 감지 ({t2_s}점 이상)**": (df_test['total_score_sum'] >= t2_s, f"합산 점수 {t2_s}점 이상 (5〜7단계)")
-    }
-    stats_test_2 = calculate_indicator_stats(df_test, target_asset, test_2_conditions)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_test_2, f"2번 차트: 7대 저점 지표 점수합 검증결과 ({target_asset} 저점 대비 실시간 자동 업데이트)")
+        start_i = 0
+        x_range = None
+        sl = df_src[asset_col]
+    pmin, pmax = float(sl.min()), float(sl.max())
+    y_range = [pmin * 0.95, pmax * 1.05]
+    bar_h = float(df_src[asset_col].max()) * 1.2
+    return hd_all, start_i, x_range, y_range, bar_h
 
 
-def render_bottom_panic_us():
-    target_asset = "QQQ"
-    five_years_ago = pd.to_datetime('2020-01-01')
-    df1 = df[df.index >= five_years_ago]
-
-    bottom_ma_valid = df['qqq_bottom_ma_filter'].reindex(df1.index).fillna(False) if 'qqq_bottom_ma_filter' in df.columns else pd.Series(True, index=df1.index)
-
-    fv_p, fv_n, fv_s, fv_g, fv_y, fv_o, fv_r = get_7step_target_cutoffs_float(df1.loc[bottom_ma_valid, '(FGI-VIX)/5'], ascending=True)
-    color_cond_map = [
-        ((df1['(FGI-VIX)/5'] <= fv_p) & bottom_ma_valid, '#9C27B0', '#FFFFFF', 'rgba(156, 39, 176, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_p) & (df1['(FGI-VIX)/5'] <= fv_n) & bottom_ma_valid, '#283593', '#FFFFFF', 'rgba(40, 53, 147, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_n) & (df1['(FGI-VIX)/5'] <= fv_s) & bottom_ma_valid, '#81D4FA', '#000000', 'rgba(129, 212, 250, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_s) & (df1['(FGI-VIX)/5'] <= fv_g) & bottom_ma_valid, '#4CAF50', '#FFFFFF', 'rgba(76, 175, 80, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_g) & (df1['(FGI-VIX)/5'] <= fv_y) & bottom_ma_valid, '#FBC02D', '#000000', 'rgba(251, 192, 45, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_y) & (df1['(FGI-VIX)/5'] <= fv_o) & bottom_ma_valid, '#EF6C00', '#000000', 'rgba(239, 108, 0, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_o) & (df1['(FGI-VIX)/5'] <= fv_r) & bottom_ma_valid, '#D50000', '#FFFFFF', 'rgba(213, 0, 0, 1.0)'),
-    ]
-
-    date_color_map = {}
-    for cond, bg, fg, _ in reversed(color_cond_map):
-        for d in df1[cond].index:
-            date_color_map[d] = (bg, fg)
-    all_detected_sorted = sorted(date_color_map.keys(), reverse=True)[:100]
-
-    TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;"
-    TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;"
-
-    date_cells = "".join([f"<td style='background:{date_color_map[d][0]};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(d)}</td>" for d in all_detected_sorted]) if all_detected_sorted else ""
-    vix_cells = "".join([f"<td style='color:{date_color_map[d][0]};font-weight:bold;{TD_SIG}'>{df1.loc[d, 'VIX']:.2f}</td>" for d in all_detected_sorted]) if all_detected_sorted else ""
-    fgi_cells = "".join([f"<td style='color:{date_color_map[d][0]};font-weight:bold;{TD_SIG}'>{df1.loc[d, 'FearGreedIndex']:.1f}</td>" for d in all_detected_sorted]) if all_detected_sorted else ""
-    fv5_cells = "".join([f"<td style='color:{date_color_map[d][0]};font-weight:bold;{TD_SIG}'>{df1.loc[d, '(FGI-VIX)/5']:.2f}</td>" for d in all_detected_sorted]) if all_detected_sorted else ""
-
-    _html_val = (
-        f"<div style='margin-bottom:0.2rem;'>"
-        f"<span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 색깔 감지 날짜 (최근 100개)</span>"
-        f"<div style='overflow-x:auto;margin-top:3px;'>"
-        f"<table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>"
+def _render_7stage_signal_table(df_src, val_arr, stage_arr, title, row_label="점수", fmt_fn=None):
+    TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;vertical-align:middle;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;"
+    TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;vertical-align:middle;font-size:0.55rem;white-space:nowrap;"
+    det_idx = np.flatnonzero(stage_arr >= 1)[::-1][:100]
+    if len(det_idx) == 0:
+        return
+    if fmt_fn is None:
+        fmt_fn = lambda v: f"{int(round(v))}점"
+    dates_cells = []
+    vals_cells = []
+    for i_dt in det_idx:
+        lvl = int(stage_arr[i_dt])
+        bg = qe.STAGE_HEX.get(lvl, "#D50000")
+        dt_val = df_src.index[i_dt]
+        dates_cells.append(f"<td style='background:{bg};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt_val)}</td>")
+        vals_cells.append(f"<td style='color:{bg};font-weight:bold;{TD_SIG}'>{fmt_fn(val_arr[i_dt])}</td>")
+    html_tbl = (
+        f"<div style='margin:0 0 2px 0;'>"
+        f"<div style='font-size:0.68rem;color:#1F4E79;font-weight:700;line-height:1.15;margin:0 0 1px 0;'>{title}</div>"
+        f"<div style='overflow-x:auto;margin:0;'>"
+        f"<table style='border-collapse:collapse;font-size:0.55rem;text-align:center;vertical-align:middle;margin:0 !important;'>"
         f"<tbody>"
-        f"<tr><th style='{TH_SIG}'>날짜</th>{date_cells}</tr>"
-        f"<tr><th style='{TH_SIG}'>VIX</th>{vix_cells}</tr>"
-        f"<tr><th style='{TH_SIG}'>FGI</th>{fgi_cells}</tr>"
-        f"<tr><th style='{TH_SIG}'>FV5</th>{fv5_cells}</tr>"
-        f"</tbody>"
-        f"</table></div></div>"
+        f"<tr><th style='{TH_SIG}'>날짜</th>{''.join(dates_cells)}</tr>"
+        f"<tr><th style='{TH_SIG}'>{row_label}</th>{''.join(vals_cells)}</tr>"
+        f"</tbody></table></div></div>"
     )
-    st.session_state['summary_us_low_1_panic'] = _html_val
-    st.markdown(_html_val, unsafe_allow_html=True)
+    st.markdown(html_tbl, unsafe_allow_html=True)
 
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    for ev in static_historical_events:
-        s_d, e_d = parse_period(ev['period'])
-        fig.add_vrect(x0=s_d, x1=e_d, fillcolor="gray", opacity=0.8, layer="below", line_width=0,
-                      annotation_text=ev['title'], annotation_position="top left", annotation_font_size=9, annotation_font_color="white")
 
-    hd1 = [fmt_date_kor(d) for d in df1.index]
+def _slice_bounds(series_list, start_i, floor_val=None, ceil_val=None, pad_pct=0.06):
+    vals = []
+    for s in series_list:
+        arr = np.asarray(s, dtype=float)
+        sl = arr[start_i:] if start_i < len(arr) else arr
+        sl = sl[np.isfinite(sl)]
+        if len(sl) > 0:
+            vals.append(float(np.min(sl)))
+            vals.append(float(np.max(sl)))
+    lo = min(vals) if vals else 0.0
+    hi = max(vals) if vals else 1.0
+    span = max(hi - lo, 1e-6)
+    lo -= span * pad_pct
+    hi += span * pad_pct
+    if floor_val is not None:
+        lo = min(lo, float(floor_val)) if floor_val < 0 else float(floor_val)
+    if ceil_val is not None:
+        hi = max(hi, float(ceil_val))
+    return lo, hi
 
-    add_ma_lines_to_chart(fig, df1, 'QQQ', hd1, secondary_y=False)
-    fig.add_trace(go.Scatter(x=hd1, y=df1['QQQ'], name=target_asset, mode='lines+markers', line=dict(color='rgba(0, 0, 0, 0.5)', width=3), marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)), hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'), secondary_y=False)
-    fig.add_trace(go.Scatter(x=hd1, y=df1['VIX'], name='VIX', line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7), hovertemplate='VIX: %{y:.2f}<extra></extra>'), secondary_y=True)
-    fig.add_trace(go.Scatter(x=hd1, y=df1['FearGreedIndex'], name='FGI', line=dict(color='rgba(235, 170, 0, 0.95)', width=0.7), hovertemplate='FGI: %{y:.1f}<extra></extra>'), secondary_y=True)
-    fig.add_trace(go.Scatter(x=hd1, y=df1['(FGI-VIX)/5'], name='(FGI-VIX)/5', line=dict(color='rgba(0, 128, 0, 0.7)', width=0.7), hovertemplate='(FGI-VIX)/5: %{y:.2f}<extra></extra>'), secondary_y=True)
 
-    # 색깔 감지 그래프 윤곽선 추가: 두께 0.25, 색깔 흰색
-    max_qqq = float(df1['QQQ'].max()) * 1.2
-    for cond, _bg, _fg, fc in color_cond_map:
-        fig.add_trace(go.Bar(x=hd1, y=np.where(cond, max_qqq, np.nan), 
-            marker_color=fc, showlegend=False, 
-            marker_line_width=0.5,
-            marker_line_color='white', hovertemplate=get_color_hover(fc, cond)), secondary_y=False)
-
-    if active_period_days:
-        target_date = datetime.date.today() - datetime.timedelta(days=active_period_days)
-        detected_indices = [i for i, d in enumerate(df1.index) if d >= pd.to_datetime(target_date)]
-        initial_x_range = [detected_indices[0], len(hd1) - 1] if detected_indices else None
-        if detected_indices:
-            qqq_1y = df1['QQQ'].iloc[detected_indices[0]:]
-            q_min, q_max = float(qqq_1y.min()), float(qqq_1y.max())
-            qqq_y_range = [q_min * 0.95, q_max * 1.05]
-        else:
-            qqq_y_range = [float(df1['QQQ'].min()) * 0.95, float(df1['QQQ'].max()) * 1.05]
-    else:
-        initial_x_range = None
-        q_min, q_max = float(df1['QQQ'].min()), float(df1['QQQ'].max())
-        qqq_y_range = [q_min * 0.95, q_max * 1.05]
-
+def _finalize_standard_chart(
+    fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
+    y2_range=None, y2_band=None, stage_conds=None, y2_ticks=True, height=480, t_margin=24
+):
+    layout_cfg = COMMON_LAYOUT.copy()
+    layout_cfg.pop("shapes", None)
     fig.update_layout(
-        **COMMON_LAYOUT, 
-        height=480,
-        margin=dict(l=0, r=65, t=45, b=10),
+        **layout_cfg,
+        height=height,
+        margin=dict(l=0, r=65, t=t_margin, b=42),
         showlegend=False,
-        barmode='overlay',
-        bargap=0
+        barmode="overlay",
+        bargap=0,
     )
-    if initial_x_range:
-        fig.update_xaxes(range=initial_x_range, type='category', **crosshair_xaxis())
+    if x_range:
+        fig.update_xaxes(range=x_range, type="category", **crosshair_xaxis())
     else:
-        fig.update_xaxes(type='category', **crosshair_xaxis())
+        fig.update_xaxes(type="category", **crosshair_xaxis())
+    fig.update_yaxes(range=y_range, **crosshair_yaxis(), secondary_y=False)
+    if y2_band is not None:
+        fig.update_yaxes(**crosshair_yaxis(showticklabels=y2_ticks, **y2_band), secondary_y=True)
+    elif y2_range is not None:
+        fig.update_yaxes(**crosshair_yaxis(range=y2_range, showticklabels=y2_ticks, fixedrange=True), secondary_y=True)
+    else:
+        fig.update_yaxes(**crosshair_yaxis(showticklabels=y2_ticks, fixedrange=True), secondary_y=True)
+    # Apply Rule 15 black borders BEFORE adding invisible overlay bar axes
+    fig.update_xaxes(showline=True, linewidth=1, linecolor="black", mirror=True)
+    fig.update_yaxes(showline=True, linewidth=1, linecolor="black", mirror=True)
+    fig.update_annotations(font_size=10, yshift=6, yanchor="bottom")
+    # Layer 2 (20~100%): Detection bars on dedicated invisible overlay Y-axis (0% overlap with Volume!)
+    if stage_conds:
+        qe.add_detection_bars_to_chart(fig, hd_all, stage_conds, get_color_hover, row=1, base_frac=0.20, top_frac=1.00)
+    # Layer 1 (0~19%): Semi-transparent black Volume bars pinned at bottom 0~19%
+    qe.add_volume_bars_to_chart(fig, df_src, hd_all, asset_col=asset_col, start_idx=start_i, max_frac=0.19)
 
-    fig.update_yaxes(range=qqq_y_range, **crosshair_yaxis(), secondary_y=False)
-    fig.update_yaxes(**crosshair_yaxis(range=[-10,120]), secondary_y=True)
 
-    fig.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key="tab1_us_fgi_chart_v400")
+def _format_sub_thresholds(sub, mode):
+    """Format a single sub-indicator's 7 active thresholds into intuitive human-readable strings."""
+    no = int(sub.get("no", 0))
+    ths = sub.get("thresholds", [0.0] * 7)
+    is_bottom = (mode == "bottom")
+    if is_bottom and no in (1, 2):
+        # Internally scored on -FV5 / -FV5_VXN -> convert back to actual FV5 <= value
+        return [f"≤ {-float(t):.2f}" for t in ths]
+    if is_bottom and 3 <= no <= 16:
+        # Internally scored on -LogRet / -LogSlope -> convert back to actual % <= value
+        return [f"≤ {-float(t):.2f}%" for t in ths]
+    return [f"≥ {float(t):.2f}" for t in ths]
 
-    # 실시간 지표검증결과 자동 계산 (QQQ 기준)
-    _bm_all = df['qqq_bottom_ma_filter'].fillna(False) if 'qqq_bottom_ma_filter' in df.columns else pd.Series(True, index=df.index)
-    fgi_conditions = {
-        f"**[빨간색] 1단계 (FV5 {fv_o:.2f}~{fv_r:.2f})**": ((df['(FGI-VIX)/5'] > fv_o) & (df['(FGI-VIX)/5'] <= fv_r) & _bm_all, f"FV5 {fv_o:.2f} ~ {fv_r:.2f}"),
-        f"**[주황색] 2단계 (FV5 {fv_y:.2f}~{fv_o:.2f})**": ((df['(FGI-VIX)/5'] > fv_y) & (df['(FGI-VIX)/5'] <= fv_o) & _bm_all, f"FV5 {fv_y:.2f} ~ {fv_o:.2f}"),
-        f"**[노란색] 3단계 (FV5 {fv_g:.2f}~{fv_y:.2f})**": ((df['(FGI-VIX)/5'] > fv_g) & (df['(FGI-VIX)/5'] <= fv_y) & _bm_all, f"FV5 {fv_g:.2f} ~ {fv_y:.2f}"),
-        f"**[초록색] 4단계 (FV5 {fv_s:.2f}~{fv_g:.2f})**": ((df['(FGI-VIX)/5'] > fv_s) & (df['(FGI-VIX)/5'] <= fv_g) & _bm_all, f"FV5 {fv_s:.2f} ~ {fv_g:.2f}"),
-        f"**[하늘색] 5단계 (FV5 {fv_n:.2f}~{fv_s:.2f})**": ((df['(FGI-VIX)/5'] > fv_n) & (df['(FGI-VIX)/5'] <= fv_s) & _bm_all, f"FV5 {fv_n:.2f} ~ {fv_s:.2f}"),
-        f"**[남색] 6단계 (FV5 {fv_p:.2f}~{fv_n:.2f})**": ((df['(FGI-VIX)/5'] > fv_p) & (df['(FGI-VIX)/5'] <= fv_n) & _bm_all, f"FV5 {fv_p:.2f} ~ {fv_n:.2f}"),
-        f"**[보라색] 7단계 (FV5 <= {fv_p:.2f})**": ((df['(FGI-VIX)/5'] <= fv_p) & _bm_all, f"FV5 <= {fv_p:.2f}"),
-        f"**공탐변동 종합 감지 (FV5 <= {fv_r:.2f})**": (
-            (df['(FGI-VIX)/5'] <= fv_r) & _bm_all,
-            f"FV5 <= {fv_r:.2f} (1단계 이상 감지)"
-        ),
-        f"**강력돌파(5단계이상, FV5 <= {fv_s:.2f})**": (
-            (df['(FGI-VIX)/5'] <= fv_s) & _bm_all,
-            f"FV5 <= {fv_s:.2f} (5~7단계 감지)"
+
+def _render_indicator_spec_expander(title, rows_spec, ma_filter_desc):
+    """
+    Requirement (Turn 8 #2): Render ONE single centered table of active indicator names, formulas,
+    and 1~7 stage thresholds inside a collapsed st.expander at the very bottom of each tab.
+    rows_spec: list of dicts {id, name, formula, ths_7 (list of 7 strings), is_summary (optional bool)}
+    """
+    import html as _html
+    st.markdown("<div style='margin-top:4px;'></div>", unsafe_allow_html=True)
+    with st.expander(f"📋 {title}", expanded=False):
+        st.markdown(
+            f"<div style='font-size:0.75rem;margin-bottom:4px;text-align:center;'>"
+            f"<strong>공통 사전 필터:</strong> {_html.escape(str(ma_filter_desc))} &nbsp;|&nbsp; "
+            f"<em>(모든 수치는 현재 차트에 실시간 적용 중인 2020~현재 실데이터 로그스케일 임계값)</em>"
+            f"</div>",
+            unsafe_allow_html=True,
         )
-    }
-    stats = calculate_indicator_stats(df, target_asset, fgi_conditions)
+        stage_hdrs = [
+            ("1단계(빨강)", "#D50000", "#FFFFFF"),
+            ("2단계(주황)", "#EF6C00", "#FFFFFF"),
+            ("3단계(노랑)", "#FBC02D", "#000000"),
+            ("4단계(초록)", "#4CAF50", "#FFFFFF"),
+            ("5단계(하늘)", "#81D4FA", "#000000"),
+            ("6단계(남색)", "#283593", "#FFFFFF"),
+            ("7단계(보라)", "#9C27B0", "#FFFFFF"),
+        ]
+        th_base = "border:1px solid #555;padding:4px 5px;text-align:center;vertical-align:middle;white-space:nowrap;font-size:0.70rem;"
+        td_base = "border:1px solid #555;padding:4px 5px;text-align:center;vertical-align:middle;font-size:0.70rem;"
+
+        hdr_cells = (
+            f"<th style='{th_base}background:#1F4E79;color:white;'>구분</th>"
+            f"<th style='{th_base}background:#1F4E79;color:white;'>지표명</th>"
+            f"<th style='{th_base}background:#1F4E79;color:white;'>적용 조건식</th>"
+            + "".join(
+                f"<th style='{th_base}background:{bg};color:{fg};'>{lbl}</th>"
+                for lbl, bg, fg in stage_hdrs
+            )
+        )
+        body_rows = []
+        for r in rows_spec:
+            row_bg = "background:#EEF5FB;font-weight:bold;" if r.get("is_summary") else ""
+            id_txt = _html.escape(str(r.get("id", "")))
+            nm_txt = _html.escape(str(r.get("name", "")))
+            fm_txt = _html.escape(str(r.get("formula", "")))
+            ths_7 = r.get("ths_7", ["-"] * 7)
+            th_cells = "".join(
+                f"<td style='{td_base}{row_bg}white-space:nowrap;'>{_html.escape(str(v))}</td>"
+                for v in ths_7
+            )
+            body_rows.append(
+                f"<tr>"
+                f"<td style='{td_base}{row_bg}white-space:nowrap;'>{id_txt}</td>"
+                f"<td style='{td_base}{row_bg}'>{nm_txt}</td>"
+                f"<td style='{td_base}{row_bg}'>{fm_txt}</td>"
+                f"{th_cells}</tr>"
+            )
+        tbl_html = (
+            f"<div style='overflow-x:auto;'>"
+            f"<table style='width:100%;border-collapse:collapse;border:1px solid #555;text-align:center;vertical-align:middle;'>"
+            f"<thead><tr>{hdr_cells}</tr></thead>"
+            f"<tbody>{''.join(body_rows)}</tbody>"
+            f"</table></div>"
+        )
+        st.markdown(tbl_html, unsafe_allow_html=True)
+
+
+def _get_ma_filter_desc(asset_col, mode):
+    if mode == "bottom":
+        return f"{asset_col} 종가 ≤ 10·20·30·40·50·60·70일 이동평균선 동시 하회"
+    return f"{asset_col} 종가 ≥ 10·20·30·40·50·60·70일 이동평균선 동시 상회"
+
+
+def _build_cat_summary_row(label_id, label_name, formula_txt, ths, is_int=True):
+    if is_int:
+        ths_fmt = [f"≥ {int(round(float(t)))}점" for t in ths]
+    else:
+        ths_fmt = [f"≥ {float(t):.2f}" for t in ths]
+    return {"id": label_id, "name": label_name, "formula": formula_txt, "ths_7": ths_fmt, "is_summary": True}
+
+
+def _render_unified_7cat_score_tab(df_src, asset_col, mode, suite, chart_key):
+    """Requirement 1 & 5 & 7: 7대지표 점수기반 전용 + 거래량(0~19%)·감지막대(20~100%)·점수선(20~50% 고정) + 1줄 통합헤더."""
+    target_type = "저점" if mode == "bottom" else "고점"
+    sc7 = suite[2]
+    sc_arr = sc7["score_arr"]
+    st_arr = sc7["stage_arr"]
+    hd_all, start_i, x_range, y_range, _ = _get_period_slice_and_y(df_src, asset_col)
+
+    _render_7stage_signal_table(
+        df_src, sc_arr, st_arr,
+        f"📊 {asset_col} {target_type} 7대 지표 점수합산 (49점 만점 · 최근 100개)",
+        row_label="점수", fmt_fn=lambda v: f"{int(round(v))}점",
+    )
+
+    fig = make_subplots(
+        rows=1, cols=1,
+        subplot_titles=(f"{asset_col} {target_type} 7대 지표 점수합산 (49점 만점)",),
+        specs=[[{"secondary_y": True}]],
+    )
+    add_ma_lines_to_chart(fig, df_src, asset_col, hd_all, row=1, col=1, secondary_y=False)
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=df_src[asset_col], name=asset_col, mode="lines+markers",
+            line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+            marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+            showlegend=False, hovertemplate=f"{asset_col}: %{{y:.2f}}<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=sc7["score_series"], name="7대 점수합",
+            line=dict(color="rgba(255, 0, 0, 0.7)", width=0.7),
+            showlegend=False, hovertemplate="7대 점수합: %{y:.0f}점<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=True,
+    )
+
+    lo2, hi2 = _slice_bounds([sc7["score_series"]], start_i, floor_val=0.0, ceil_val=max(20.0, float(sc7["thresholds"][4]) * 1.15), pad_pct=0.05)
+    y2_band = qe.compute_pinned_band_axis(lo2, min(50.0, hi2), frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    _finalize_standard_chart(
+        fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
+        y2_band=y2_band, stage_conds=sc7["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+    )
+    st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
+
     st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
+    render_stats_table(
+        sc7["stats_list"],
+        f"7대 {target_type} 지표 점수합산 검증결과 (2020.01 ~ 현재 {asset_col} 로그 스윙반전 {target_type} 기준)",
+        target_type=target_type,
+    )
+
+    cat_meta = [
+        ("1_panic", "1", "공탐변동 (2개 세부지표)", "FV5 + FV5_VXN 점수합산 (0~14점)", True),
+        ("2_slope", "2", "로그 슬로프합 (7개 세부지표)", "10~70일 로그누적수익률 점수합산 (0~49점)", True),
+        ("3_angle", "3", "로그 기울기합 (7개 세부지표)", "10~70일 로그 OLS 추세기울기 점수합산 (0~49점)", True),
+        ("4_multi", "4", "정예 다중지표 (14개 세부지표)", "로그기술·거래량·변동성·신용·시장폭·매크로 14개 합산 (0~98점)", True),
+        ("5_unified", "5", "정예 통합지표 (4개 세부지표)", "구조반전 복합 통합지표 4개 합산 (0~28점)", True),
+        ("6_gamma_single", "6", "감마·다크풀 단독 (1개)", suite[0][34]["formula"], False),
+        ("7_gamma_hybrid", "7", "감마·다크풀 혼합 (1개)", suite[0][35]["formula"], False),
+    ]
+    rows_7 = [
+        _build_cat_summary_row("합산", f"{asset_col} {target_type} 7대 지표 총합 (49점 만점)", "7개 카테고리 단계점수(각 0~7점) 총합", sc7["thresholds"], is_int=True)
+    ]
+    for ck, cid, cnm, cfm, cis_int in cat_meta:
+        c_obj = suite[3][ck]
+        ths_c = [f"≥ {int(round(float(t)))}점" for t in c_obj["thresholds"]] if cis_int else [f"≥ {float(t):.2f}" for t in c_obj["thresholds"]]
+        rows_7.append({"id": cid, "name": cnm, "formula": cfm, "ths_7": ths_c})
+    _render_indicator_spec_expander(
+        f"{asset_col} {target_type} 7대 지표 구성 및 단계별 임계값 보기 (총 7개 카테고리)",
+        rows_7,
+        _get_ma_filter_desc(asset_col, mode),
+    )
 
 
+def _render_crash_events_section(df_src, asset_col):
     st.markdown("#### 📌 역사적 대폭락/하락장 주요 사건 및 하락률")
+    static_events = [dict(ev) for ev in load_historical_events_cache()]
+    if asset_col == "SOXX":
+        _full_s = df_soxx_raw['SOXX'].dropna() if ('df_soxx_raw' in globals() and 'SOXX' in df_soxx_raw.columns) else df_src['SOXX'].dropna()
+        for _sev in static_events:
+            try:
+                _sd, _ed = parse_period(_sev['period'])
+                _w_s = _full_s.loc[(_full_s.index >= pd.to_datetime(_sd) - pd.Timedelta(days=20)) & (_full_s.index <= pd.to_datetime(_ed) + pd.Timedelta(days=20))]
+                if len(_w_s) >= 2:
+                    _dd_min = float(((_w_s - _w_s.cummax()) / _w_s.cummax()).min()) * 100.0
+                    if _dd_min < -1.0:
+                        _sev['fall_rate'] = f"{int(round(_dd_min))}%"
+            except Exception:
+                pass
 
-    # 역사적 고충격 사건 기본 리스트 로드
-    static_events = load_historical_events_cache()
-
-    # 연월 파싱용 헬퍼 함수
-    def parse_to_val(ym_str):
+    def _p_val(ym_str):
         try:
             y, m = map(int, ym_str.split(' ~ ')[0].split('.'))
             return y * 12 + m
-        except:
+        except Exception:
             return 0
 
-    def parse_to_end_val(ym_str):
+    def _p_end(ym_str):
         try:
             parts = ym_str.split(' ~ ')
             if parts[1].strip() == "진행중":
-                import datetime as dt_module
-                n = dt_module.date.today()
+                n = datetime.date.today()
                 return n.year * 12 + n.month
             y, m = map(int, parts[1].split('.'))
             return y * 12 + m
-        except:
+        except Exception:
             return 0
 
-    # 최근 신규 하락장 자동 탐지 (기존 static 사건에 포함되지 않는 경우만 추가)
-    detected_evs = detect_recent_drawdowns(df, target_asset, 0.10)
+    detected_evs = detect_recent_drawdowns(df_src, asset_col, 0.10)
     final_events = list(static_events)
-
     for dev in detected_evs:
-        d_start = parse_to_val(dev['period'])
-        d_end = parse_to_end_val(dev['period'])
-
-        # 기존 static 사건과의 기간 중복 여부 확인
-        is_duplicate = False
-        for s_ev in static_events:
-            s_start = parse_to_val(s_ev['period'])
-            s_end = parse_to_end_val(s_ev['period'])
-            if max(d_start, s_start) <= min(d_end, s_end) + 1:
-                is_duplicate = True
-                break
-
-        if not is_duplicate:
+        d_s, d_e = _p_val(dev['period']), _p_end(dev['period'])
+        if not any(max(d_s, _p_val(sev['period'])) <= min(d_e, _p_end(sev['period'])) + 1 for sev in static_events):
             cached_ev = get_or_update_event_cache(dev['period'], dev['fall_rate'], HISTORICAL_EVENTS_JSON)
             dev['title'] = cached_ev.get('title', "신규 하락조정장")
             final_events.append(dev)
+    combined_events = sorted(final_events, key=lambda x: _p_val(x['period']), reverse=True)
+    rows_html = "".join(
+        f"<tr><td style='border:1px solid #555;padding:4px;text-align:center;vertical-align:middle;white-space:nowrap;'>{ev['period']}</td>"
+        f"<td style='border:1px solid #555;padding:4px;text-align:center;vertical-align:middle;white-space:nowrap;'>{calculate_duration(ev['period'])}</td>"
+        f"<td style='border:1px solid #555;padding:4px;text-align:center;vertical-align:middle;white-space:nowrap;'>{ev['title']}</td>"
+        f"<td style='border:1px solid #555;padding:4px;text-align:center;vertical-align:middle;white-space:nowrap;color:#FF6B9D;font-weight:bold;'>{ev['fall_rate']}</td></tr>"
+        for ev in combined_events
+    )
+    st.markdown(
+        f"<div><table style='width:100%;border-collapse:collapse;text-align:center;vertical-align:middle;'>"
+        f"<thead style='background:#1F4E79;color:white;'><tr>"
+        f"<th style='border:1px solid #555;padding:4px;text-align:center;vertical-align:middle;'>날짜</th>"
+        f"<th style='border:1px solid #555;padding:4px;text-align:center;vertical-align:middle;'>하락기간</th>"
+        f"<th style='border:1px solid #555;padding:4px;text-align:center;vertical-align:middle;'>사건 내용</th>"
+        f"<th style='border:1px solid #555;padding:4px;text-align:center;vertical-align:middle;'>하락률</th>"
+        f"</tr></thead><tbody>{rows_html}</tbody></table></div>",
+        unsafe_allow_html=True,
+    )
 
-    # 시작 날짜 최신순 (내림차순) 정렬
-    combined_events = sorted(final_events, key=lambda x: parse_to_val(x['period']), reverse=True)
 
-    rows_html = ""
-    for idx, ev in enumerate(combined_events):
-        duration = calculate_duration(ev['period'])
-        rows_html += f"<tr><td style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>{ev['period']}</td><td style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>{duration}</td><td style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>{ev['title']}</td><td style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;color:#FF6B9D;font-weight:bold;'>{ev['fall_rate']}</td></tr>"
-    st.markdown(f"<div style='margin-right: 0px;'><table style='width:100%;border-collapse:collapse;text-align:center;'><thead style='background:#1F4E79;color:white;'><tr><th style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>날짜</th><th style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>하락기간</th><th style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>사건 내용</th><th style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>하락률</th></tr></thead><tbody>{rows_html}</tbody></table></div>", unsafe_allow_html=True)
+def _render_unified_panic_tab(df_src, asset_col, mode, suite, chart_key, show_crash_events=False):
+    """공탐변동 탭: VIX, FGI, FV5 + FV5 10~70일 지수이평선(호버 미표시) + 정밀 7단계 감지 + 거래량 막대."""
+    target_type = "저점" if mode == "bottom" else "고점"
+    cat = suite[3]["1_panic"]
+    st_arr = cat["score_arr"]
+    hd_all, start_i, x_range, y_range, bar_h = _get_period_slice_and_y(df_src, asset_col)
+
+    TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;vertical-align:middle;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;"
+    TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;vertical-align:middle;font-size:0.55rem;white-space:nowrap;"
+    det_idx = np.flatnonzero(st_arr >= 1)[::-1][:100]
+    if len(det_idx) > 0:
+        d_c, v_c, f_c, fv_c = [], [], [], []
+        for i_dt in det_idx:
+            bg = qe.STAGE_HEX.get(int(st_arr[i_dt]), "#D50000")
+            dt_v = df_src.index[i_dt]
+            d_c.append(f"<td style='background:{bg};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt_v)}</td>")
+            v_c.append(f"<td style='color:{bg};font-weight:bold;{TD_SIG}'>{df_src['VIX'].iloc[i_dt]:.2f}</td>")
+            f_c.append(f"<td style='color:{bg};font-weight:bold;{TD_SIG}'>{df_src['FearGreedIndex'].iloc[i_dt]:.1f}</td>")
+            fv_c.append(f"<td style='color:{bg};font-weight:bold;{TD_SIG}'>{df_src['(FGI-VIX)/5'].iloc[i_dt]:.2f}</td>")
+        st.markdown(
+            f"<div style='margin:0 0 2px 0;'><div style='font-size:0.68rem;color:#1F4E79;font-weight:700;line-height:1.15;margin:0 0 1px 0;'>📊 {asset_col} {target_type} 공탐변동(FV5 · FV5_VXN) 감지 신호 (최근 100개)</div>"
+            f"<div style='overflow-x:auto;margin:0;'><table style='border-collapse:collapse;font-size:0.55rem;text-align:center;vertical-align:middle;margin:0 !important;'><tbody>"
+            f"<tr><th style='{TH_SIG}'>날짜</th>{''.join(d_c)}</tr>"
+            f"<tr><th style='{TH_SIG}'>VIX</th>{''.join(v_c)}</tr>"
+            f"<tr><th style='{TH_SIG}'>FGI</th>{''.join(f_c)}</tr>"
+            f"<tr><th style='{TH_SIG}'>FV5</th>{''.join(fv_c)}</tr>"
+            f"</tbody></table></div></div>",
+            unsafe_allow_html=True,
+        )
+
+    fig = make_subplots(
+        rows=1, cols=1,
+        subplot_titles=(f"{asset_col} {target_type} 공탐변동 [VIX · FGI · FV5 · FV5 10~70EMA]",),
+        specs=[[{"secondary_y": True}]],
+    )
+    add_ma_lines_to_chart(fig, df_src, asset_col, hd_all, row=1, col=1, secondary_y=False)
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=df_src[asset_col], name=asset_col, mode="lines+markers",
+            line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+            marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+            showlegend=False, hovertemplate=f"{asset_col}: %{{y:.2f}}<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig.add_trace(go.Scatter(x=hd_all, y=df_src['VIX'], name='VIX', line=dict(color='rgba(255, 0, 0, 0.7)', width=0.7), showlegend=False, hovertemplate='VIX: %{y:.2f}<extra></extra>'), row=1, col=1, secondary_y=True)
+    fig.add_trace(go.Scatter(x=hd_all, y=df_src['FearGreedIndex'], name='FGI', line=dict(color='rgba(255, 255, 0, 0.7)', width=0.7), showlegend=False, hovertemplate='FGI: %{y:.1f}<extra></extra>'), row=1, col=1, secondary_y=True)
+    add_fv5_ema_lines_to_chart(fig, df_src, hd_all, row=1, col=1, secondary_y=True)
+    fig.add_trace(go.Scatter(x=hd_all, y=df_src['(FGI-VIX)/5'], name='(FGI-VIX)/5', line=dict(color='rgba(0, 128, 0, 0.7)', width=0.7), showlegend=False, hovertemplate='(FGI-VIX)/5: %{y:.2f}<extra></extra>'), row=1, col=1, secondary_y=True)
+
+    lo2, hi2 = _slice_bounds([df_src['VIX'], df_src['FearGreedIndex'], df_src['(FGI-VIX)/5']], start_i, floor_val=-10.0, ceil_val=90.0, pad_pct=0.05)
+    y2_band = qe.compute_pinned_band_axis(lo2, hi2, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    _finalize_standard_chart(
+        fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
+        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+    )
+    st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
+
+    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
+    render_stats_table(
+        cat["stats_list"],
+        f"공탐변동(FV5 · FV5_VXN) {target_type} 검증결과 (2020.01 ~ 현재 {asset_col} 로그 스윙반전 기준)",
+        target_type=target_type,
+    )
+    if show_crash_events:
+        _render_crash_events_section(df_src, asset_col)
+
+    subs_panic = [s for s in suite[0] if s["cat_key"] == "1_panic"]
+    rows_p = [
+        _build_cat_summary_row("합산", f"{asset_col} {target_type} 공탐변동 종합 (만점 14점)", "세부지표 2개 단계점수(각 0~7점) 합산", cat["thresholds"], is_int=True)
+    ] + [
+        {"id": f"#{s['no']:02d}", "name": s["name"], "formula": s["formula"], "ths_7": _format_sub_thresholds(s, mode)}
+        for s in subs_panic
+    ]
+    _render_indicator_spec_expander(
+        f"{asset_col} {target_type} 공탐변동 사용 지표 및 단계별 임계값 보기 ({len(subs_panic)}개 세부지표)",
+        rows_p,
+        _get_ma_filter_desc(asset_col, mode),
+    )
 
 
-# [KR_DISABLED] def render_bottom_panic_kr():
-# [KR_DISABLED]     five_years_ago = pd.to_datetime('2020-01-01')
-# [KR_DISABLED]     df1_kr = df_kr[df_kr.index >= five_years_ago]
-# [KR_DISABLED] 
-# [KR_DISABLED]     v2_black = ((df1_kr['FearGreedIndex'] <= 18) & (df1_kr['VKOSPI'] >= 26)) | ((df1_kr['FearGreedIndex'] == 50) & (df1_kr['VKOSPI'] >= 30) & (df1_kr['KOSPI_%B'] <= 0.05))
-# [KR_DISABLED]     v2_red = (((df1_kr['FearGreedIndex'] >= 19) & (df1_kr['FearGreedIndex'] <= 25)) & (df1_kr['VKOSPI'] >= 22)) | ((df1_kr['FearGreedIndex'] == 50) & (df1_kr['VKOSPI'] >= 24) & (df1_kr['VKOSPI'] < 30) & (df1_kr['KOSPI_%B'] <= 0.10))
-# [KR_DISABLED]     v2_yellow = (((df1_kr['FearGreedIndex'] >= 26) & (df1_kr['FearGreedIndex'] <= 32)) & (df1_kr['VKOSPI'] >= 18)) | ((df1_kr['FearGreedIndex'] == 50) & (df1_kr['VKOSPI'] >= 20) & (df1_kr['VKOSPI'] < 24) & (df1_kr['KOSPI_%B'] <= 0.20))
-# [KR_DISABLED]     v2_green = (((df1_kr['FearGreedIndex'] >= 33) & (df1_kr['FearGreedIndex'] <= 40)) & (df1_kr['VKOSPI'] >= 14)) | ((df1_kr['FearGreedIndex'] == 50) & (df1_kr['VKOSPI'] >= 20) & (df1_kr['VKOSPI'] < 24) & (df1_kr['KOSPI_%B'] <= 0.20))
-# [KR_DISABLED] 
-# [KR_DISABLED]     color_cond_map_kr = [
-# [KR_DISABLED]         (v2_black,  '#595959', '#FFFFFF', 'rgba(0, 0, 0, 0.5)'),
-# [KR_DISABLED]         (v2_red,    '#D50000', '#FFFFFF', 'rgba(213, 0, 0, 1.0)'),
-# [KR_DISABLED]         (v2_yellow, '#FBC02D', '#000000', 'rgba(251, 192, 45, 1.0)'),
-# [KR_DISABLED]         (v2_green,  '#4CAF50', '#000000', 'rgba(76, 175, 80, 1.0)'),
-# [KR_DISABLED]     ]
-# [KR_DISABLED] 
-# [KR_DISABLED]     date_color_map_kr = {}
-# [KR_DISABLED]     for cond, bg, fg, _ in reversed(color_cond_map_kr):
-# [KR_DISABLED]         for d in df1_kr[cond].index:
-# [KR_DISABLED]             date_color_map_kr[d] = (bg, fg)
-# [KR_DISABLED]     all_detected_sorted_kr = sorted(date_color_map_kr.keys(), reverse=True)[:100]
-# [KR_DISABLED] 
-# [KR_DISABLED]     TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;"
-# [KR_DISABLED]     TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;"
-# [KR_DISABLED] 
-# [KR_DISABLED]     date_cells_kr = "".join([f"<td style='background:{date_color_map_kr[d][0]};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(d)}</td>" for d in all_detected_sorted_kr]) if all_detected_sorted_kr else ""
-# [KR_DISABLED]     vix_cells_kr = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df1_kr.loc[d, 'VKOSPI']:.2f}</td>" for d in all_detected_sorted_kr]) if all_detected_sorted_kr else ""
-# [KR_DISABLED]     fgi_cells_kr = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df1_kr.loc[d, 'FearGreedIndex']:.1f}</td>" for d in all_detected_sorted_kr]) if all_detected_sorted_kr else ""
-# [KR_DISABLED]     fv5_cells_kr = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df1_kr.loc[d, '(FGI-VIX)/5']:.2f}</td>" for d in all_detected_sorted_kr]) if all_detected_sorted_kr else ""
-# [KR_DISABLED] 
-# [KR_DISABLED]     _html_summary_kr_low_1_panic = (
-# [KR_DISABLED]         f"<div style='margin-bottom:0.2rem;'>"
-# [KR_DISABLED]         f"<span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 색깔 감지 날짜 (최근 100개)</span>"
-# [KR_DISABLED]         f"<div style='overflow-x:auto;margin-top:3px;'>"
-# [KR_DISABLED]         f"<table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>"
-# [KR_DISABLED]         f"<tbody>"
-# [KR_DISABLED]         f"<tr><th style='{TH_SIG}'>날짜</th>{date_cells_kr}</tr>"
-# [KR_DISABLED]         f"<tr><th style='{TH_SIG}'>VKOSPI</th>{vix_cells_kr}</tr>"
-# [KR_DISABLED]         f"<tr><th style='{TH_SIG}'>FGI</th>{fgi_cells_kr}</tr>"
-# [KR_DISABLED]         f"<tr><th style='{TH_SIG}'>FV5</th>{fv5_cells_kr}</tr>"
-# [KR_DISABLED]         f"</tbody>"
-# [KR_DISABLED]         f"</table></div></div>"
-# [KR_DISABLED]     )
-# [KR_DISABLED]     st.session_state['summary_kr_low_1_panic'] = _html_summary_kr_low_1_panic
-# [KR_DISABLED]     st.markdown(_html_summary_kr_low_1_panic, unsafe_allow_html=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_kr = make_subplots(specs=[[{"secondary_y": True}]])
-# [KR_DISABLED]     hd1_kr = [fmt_date_kor(d) for d in df1_kr.index]
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_kr.add_trace(go.Scatter(x=hd1_kr, y=df1_kr['KOSPI'], name='KOSPI', mode='lines+markers', line=dict(color='rgba(0, 0, 0, 0.5)', width=3), marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)), hovertemplate='KOSPI: %{y:.2f}<extra></extra>'), secondary_y=False)
-# [KR_DISABLED]     fig_kr.add_trace(go.Scatter(x=hd1_kr, y=df1_kr['VKOSPI'], name='VKOSPI', line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7), hovertemplate='VKOSPI: %{y:.2f}<extra></extra>'), secondary_y=True)
-# [KR_DISABLED]     fig_kr.add_trace(go.Scatter(x=hd1_kr, y=df1_kr['FearGreedIndex'], name='FGI', line=dict(color='rgba(235, 170, 0, 0.95)', width=0.7), hovertemplate='FGI: %{y:.1f}<extra></extra>'), secondary_y=True)
-# [KR_DISABLED]     fig_kr.add_trace(go.Scatter(x=hd1_kr, y=df1_kr['(FGI-VIX)/5'], name='(FGI-VKOSPI)/5', line=dict(color='rgba(0, 128, 0, 0.7)', width=0.7), hovertemplate='(FGI-VKOSPI)/5: %{y:.2f}<extra></extra>'), secondary_y=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 한국 색상바 추가 (미국과 동일 양식 설정)
-# [KR_DISABLED]     max_kospi = float(df1_kr['KOSPI'].max()) * 1.2
-# [KR_DISABLED]     for cond, _bg, _fg, fc in color_cond_map_kr:
-# [KR_DISABLED]         fig_kr.add_trace(go.Bar(x=hd1_kr, y=np.where(cond, max_kospi, np.nan), 
-# [KR_DISABLED]             marker_color=fc, showlegend=False, 
-# [KR_DISABLED]             marker_line_width=0.5,
-# [KR_DISABLED]             marker_line_color='white', hovertemplate=get_color_hover(fc, cond)), secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]     if active_period_days:
-# [KR_DISABLED]         target_date_kr = datetime.date.today() - datetime.timedelta(days=active_period_days)
-# [KR_DISABLED]         detected_indices_kr = [i for i, d in enumerate(df1_kr.index) if d >= pd.to_datetime(target_date_kr)]
-# [KR_DISABLED]         initial_x_range_kr = [detected_indices_kr[0], len(hd1_kr) - 1] if detected_indices_kr else None
-# [KR_DISABLED]         if detected_indices_kr:
-# [KR_DISABLED]             kospi_1y = df1_kr['KOSPI'].iloc[detected_indices_kr[0]:]
-# [KR_DISABLED]             k_min, k_max = float(kospi_1y.min()), float(kospi_1y.max())
-# [KR_DISABLED]             kospi_y_range = [k_min * 0.95, k_max * 1.05]
-# [KR_DISABLED]         else:
-# [KR_DISABLED]             kospi_y_range = [float(df1_kr['KOSPI'].min()) * 0.95, float(df1_kr['KOSPI'].max()) * 1.05]
-# [KR_DISABLED]     else:
-# [KR_DISABLED]         initial_x_range_kr = None
-# [KR_DISABLED]         k_min, k_max = float(df1_kr['KOSPI'].min()), float(df1_kr['KOSPI'].max())
-# [KR_DISABLED]         kospi_y_range = [k_min * 0.95, k_max * 1.05]
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_kr.update_layout(
-# [KR_DISABLED]         **COMMON_LAYOUT, 
-# [KR_DISABLED]         height=480,
-# [KR_DISABLED]         margin=dict(l=0, r=65, t=45, b=10),
-# [KR_DISABLED]         showlegend=False,
-# [KR_DISABLED]         barmode='overlay',
-# [KR_DISABLED]         bargap=0
-# [KR_DISABLED]     )
-# [KR_DISABLED]     if initial_x_range_kr:
-# [KR_DISABLED]         fig_kr.update_xaxes(range=initial_x_range_kr, type='category', **crosshair_xaxis())
-# [KR_DISABLED]     else:
-# [KR_DISABLED]         fig_kr.update_xaxes(type='category', **crosshair_xaxis())
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_kr.update_yaxes(range=kospi_y_range, **crosshair_yaxis(), secondary_y=False)
-# [KR_DISABLED]     fig_kr.update_yaxes(**crosshair_yaxis(range=[-10,120]), secondary_y=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_kr.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]     fig_kr.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]     fig_kr.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-# [KR_DISABLED]     st.plotly_chart(fig_kr, use_container_width=True, config=COMMON_CONFIG, key="tab1_kr_fgi_chart_v400")
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 실시간 지표검증결과 자동 계산 (KOSPI 기준)
-# [KR_DISABLED]     v2_black_all = ((df_kr['FearGreedIndex'] <= 18) & (df_kr['VKOSPI'] >= 26)) | ((df_kr['FearGreedIndex'] == 50) & (df_kr['VKOSPI'] >= 30) & (df_kr['KOSPI_%B'] <= 0.05))
-# [KR_DISABLED]     v2_red_all = (((df_kr['FearGreedIndex'] >= 19) & (df_kr['FearGreedIndex'] <= 25)) & (df_kr['VKOSPI'] >= 22)) | ((df_kr['FearGreedIndex'] == 50) & (df_kr['VKOSPI'] >= 24) & (df_kr['VKOSPI'] < 30) & (df_kr['KOSPI_%B'] <= 0.10))
-# [KR_DISABLED]     v2_yellow_all = (((df_kr['FearGreedIndex'] >= 26) & (df_kr['FearGreedIndex'] <= 32)) & (df_kr['VKOSPI'] >= 18)) | ((df_kr['FearGreedIndex'] == 50) & (df_kr['VKOSPI'] >= 20) & (df_kr['VKOSPI'] < 24) & (df_kr['KOSPI_%B'] <= 0.20))
-# [KR_DISABLED]     v2_green_all = (((df_kr['FearGreedIndex'] >= 33) & (df_kr['FearGreedIndex'] <= 40)) & (df_kr['VKOSPI'] >= 14)) | ((df_kr['FearGreedIndex'] == 50) & (df_kr['VKOSPI'] >= 20) & (df_kr['VKOSPI'] < 24) & (df_kr['KOSPI_%B'] <= 0.20))
-# [KR_DISABLED] 
-# [KR_DISABLED]     fgi_conditions_kr = {
-# [KR_DISABLED]         "**[검정] 극단적 패닉**": (v2_black_all, "극단적 패닉 (KR FGI <= 18 & VKOSPI >= 26)"),
-# [KR_DISABLED]         "**[빨강] 강한 패닉**": (v2_red_all, "강한 패닉 (19 <= KR FGI <= 25 & VKOSPI >= 22)"),
-# [KR_DISABLED]         "**[노랑] 약세 패닉**": (v2_yellow_all, "약세 패닉 (26 <= KR FGI <= 32 & VKOSPI >= 18)"),
-# [KR_DISABLED]         "**[초록] 주의 구간**": (v2_green_all, "주의 구간 (33 <= KR FGI <= 40 & VKOSPI >= 14)"),
-# [KR_DISABLED]         "**공탐변동 종합 감지**": (
-# [KR_DISABLED]             v2_black_all | v2_red_all | v2_yellow_all | v2_green_all,
-# [KR_DISABLED]             "위 4가지 색 중 하나 이상 감지"
-# [KR_DISABLED]         )
-# [KR_DISABLED]     }
-# [KR_DISABLED]     stats_kr = calculate_indicator_stats(df_kr, 'KOSPI', fgi_conditions_kr)
-# [KR_DISABLED]     st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-# [KR_DISABLED]     render_stats_table(stats_kr, "지표검증결과 (2018.01 ~ 현재 KOSPI 저점 대비 실시간 자동 업데이트)")
+def _render_unified_slope_or_angle_tab(df_src, asset_col, mode, suite, cat_key, chart_key):
+    """로그스케일 슬로프합 / 기울기합 탭 (10~70일 1선 통합 그래프 20~50% 고정 + 감지막대 20~100% + 거래량 0~19%)."""
+    target_type = "저점" if mode == "bottom" else "고점"
+    is_slope = (cat_key == "2_slope")
+    cat_title = "로그 슬로프합 (10~70일 통합 %)" if is_slope else "로그 기울기합 (10~70일 통합 %)"
+    col_prefix = "LogRet_" if is_slope else "LogSlope_"
+    line_lbl = "통합 슬로프(30일환산)" if is_slope else "통합 기울기(30일환산)"
+    cat = suite[3][cat_key]
+    raw_arr = cat["raw_series"].values
+    st_arr = cat["score_arr"]
+    hd_all, start_i, x_range, y_range, _ = _get_period_slice_and_y(df_src, asset_col)
+
+    _render_7stage_signal_table(
+        df_src, raw_arr, st_arr,
+        f"📊 {asset_col} {target_type} {cat_title} 종합 신호 (최근 100개)",
+        row_label="합산점수", fmt_fn=lambda v: f"{int(round(v))}점",
+    )
+
+    fig = make_subplots(
+        rows=1, cols=1,
+        subplot_titles=(f"{asset_col} {target_type} {cat_title}",),
+        specs=[[{"secondary_y": True}]],
+    )
+    add_ma_lines_to_chart(fig, df_src, asset_col, hd_all, row=1, col=1, secondary_y=False)
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=df_src[asset_col], name=asset_col, mode="lines+markers",
+            line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+            marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+            showlegend=False, hovertemplate=f"{asset_col}: %{{y:.2f}}<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    unified_curve = qe.compute_unified_slope_curve(df_src, col_prefix).round(3)
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=unified_curve, name=line_lbl,
+            line=dict(color="rgba(255, 0, 0, 0.7)", width=0.7),
+            showlegend=False, hovertemplate=f"{line_lbl}: %{{y:+.2f}}%<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=True,
+    )
+    fig.add_hline(y=0.0, line_dash="dash", line_color="gray", line_width=0.7, secondary_y=True)
+
+    lo2, hi2 = _slice_bounds([unified_curve], start_i, floor_val=-2.0, ceil_val=2.0, pad_pct=0.08)
+    y2_band = qe.compute_pinned_band_axis(lo2, hi2, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False, suffix="%")
+    _finalize_standard_chart(
+        fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
+        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+    )
+    st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
+
+    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
+    render_stats_table(
+        cat["stats_list"],
+        f"{cat_title} {target_type} 검증결과 (2020.01 ~ 현재 {asset_col} 로그 스윙반전 기준)",
+        target_type=target_type,
+    )
+
+    subs_sa = [s for s in suite[0] if s["cat_key"] == cat_key]
+    rows_sa = [
+        _build_cat_summary_row("합산", f"{asset_col} {target_type} {cat_title} 종합 (만점 49점)", "10~70일 7개 세부지표 단계점수(각 0~7점) 합산", cat["thresholds"], is_int=True)
+    ] + [
+        {"id": f"#{s['no']:02d}", "name": s["name"], "formula": s["formula"], "ths_7": _format_sub_thresholds(s, mode)}
+        for s in subs_sa
+    ]
+    _render_indicator_spec_expander(
+        f"{asset_col} {target_type} {cat_title} 사용 지표 및 단계별 임계값 보기 ({len(subs_sa)}개 세부지표)",
+        rows_sa,
+        _get_ma_filter_desc(asset_col, mode),
+    )
+
+
+def _render_unified_multi_tab(df_src, asset_col, mode, suite, chart_key):
+    """정예 다중지표 탭 (중복 36개 제거 -> 14개 독립 실데이터 로그스케일 다중지표 합산 + 거래량 막대)."""
+    target_type = "저점" if mode == "bottom" else "고점"
+    cat = suite[3]["4_multi"]
+    raw_arr = cat["raw_series"].values
+    st_arr = cat["score_arr"]
+    hd_all, start_i, x_range, y_range, _ = _get_period_slice_and_y(df_src, asset_col)
+
+    _render_7stage_signal_table(
+        df_src, raw_arr, st_arr,
+        f"📊 {asset_col} {target_type} 정예 14대 다중지표 감지 신호 (최근 100개)",
+        row_label="합산점수", fmt_fn=lambda v: f"{int(round(v))}점",
+    )
+
+    fig = make_subplots(
+        rows=1, cols=1,
+        subplot_titles=(f"{asset_col} {target_type} 정예 14대 다중지표 합산 (만점 98점)",),
+        specs=[[{"secondary_y": True}]],
+    )
+    add_ma_lines_to_chart(fig, df_src, asset_col, hd_all, row=1, col=1, secondary_y=False)
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=df_src[asset_col], name=asset_col, mode="lines+markers",
+            line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+            marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+            showlegend=False, hovertemplate=f"{asset_col}: %{{y:.2f}}<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=cat["raw_series"], name="다중14 점수합",
+            line=dict(color="rgba(255, 0, 0, 0.7)", width=0.7),
+            showlegend=False, hovertemplate="다중14 점수합: %{y:.0f}점<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=True,
+    )
+
+    lo2, hi2 = _slice_bounds([cat["raw_series"]], start_i, floor_val=0.0, ceil_val=max(25.0, float(cat["thresholds"][4]) * 1.15), pad_pct=0.05)
+    y2_band = qe.compute_pinned_band_axis(lo2, min(98.0, hi2), frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    _finalize_standard_chart(
+        fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
+        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+    )
+    st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
+
+    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
+    render_stats_table(
+        cat["stats_list"],
+        f"정예 14대 다중지표 {target_type} 검증결과 (2020.01 ~ 현재 {asset_col} 로그 스윙반전 기준)",
+        target_type=target_type,
+    )
+
+    subs_m = [s for s in suite[0] if s["cat_key"] == "4_multi"]
+    rows_m = [
+        _build_cat_summary_row("합산", f"{asset_col} {target_type} 정예 14대 다중지표 종합 (만점 98점)", "정예 다중지표 14개 단계점수(각 0~7점) 합산", cat["thresholds"], is_int=True)
+    ] + [
+        {"id": f"#{s['no']:02d}", "name": s["name"], "formula": s["formula"], "ths_7": _format_sub_thresholds(s, mode)}
+        for s in subs_m
+    ]
+    _render_indicator_spec_expander(
+        f"{asset_col} {target_type} 정예 14대 다중지표 사용 조건 및 단계별 임계값 보기 ({len(subs_m)}개 세부지표)",
+        rows_m,
+        _get_ma_filter_desc(asset_col, mode),
+    )
+
+
+def _render_unified_combo_tab(df_src, asset_col, mode, suite, chart_key):
+    """정예 4대 통합지표 탭 (매크로·신용·거래량·시장폭 구조 반전 복합 7단계 + 거래량 막대)."""
+    target_type = "저점" if mode == "bottom" else "고점"
+    cat = suite[3]["5_unified"]
+    raw_arr = cat["raw_series"].values
+    st_arr = cat["score_arr"]
+    hd_all, start_i, x_range, y_range, _ = _get_period_slice_and_y(df_src, asset_col)
+
+    _render_7stage_signal_table(
+        df_src, raw_arr, st_arr,
+        f"📊 {asset_col} {target_type} 정예 4대 통합지표 감지 신호 (최근 100개)",
+        row_label="통합점수", fmt_fn=lambda v: f"{int(round(v))}점",
+    )
+
+    fig = make_subplots(
+        rows=1, cols=1,
+        subplot_titles=(f"{asset_col} {target_type} 정예 4대 구조반전 통합지표 (만점 28점)",),
+        specs=[[{"secondary_y": True}]],
+    )
+    add_ma_lines_to_chart(fig, df_src, asset_col, hd_all, row=1, col=1, secondary_y=False)
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=df_src[asset_col], name=asset_col, mode="lines+markers",
+            line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+            marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+            showlegend=False, hovertemplate=f"{asset_col}: %{{y:.2f}}<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=hd_all, y=cat["raw_series"], name="4대 통합점수",
+            line=dict(color="rgba(255, 0, 0, 0.7)", width=0.7),
+            showlegend=False, hovertemplate="4대 통합점수: %{y:.0f}점<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=True,
+    )
+
+    lo2, hi2 = _slice_bounds([cat["raw_series"]], start_i, floor_val=0.0, ceil_val=max(12.0, float(cat["thresholds"][4]) * 1.15), pad_pct=0.05)
+    y2_band = qe.compute_pinned_band_axis(lo2, min(28.0, hi2), frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    _finalize_standard_chart(
+        fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
+        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+    )
+    st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
+
+    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
+    render_stats_table(
+        cat["stats_list"],
+        f"정예 4대 통합지표 {target_type} 검증결과 (2020.01 ~ 현재 {asset_col} 로그 스윙반전 기준)",
+        target_type=target_type,
+    )
+
+    subs_u = [s for s in suite[0] if s["cat_key"] == "5_unified"]
+    rows_u = [
+        _build_cat_summary_row("합산", f"{asset_col} {target_type} 정예 4대 통합지표 종합 (만점 28점)", "정예 통합지표 4개 단계점수(각 0~7점) 합산", cat["thresholds"], is_int=True)
+    ] + [
+        {"id": f"#{s['no']:02d}", "name": s["name"], "formula": s["formula"], "ths_7": _format_sub_thresholds(s, mode)}
+        for s in subs_u
+    ]
+    _render_indicator_spec_expander(
+        f"{asset_col} {target_type} 정예 4대 통합지표 사용 조건 및 단계별 임계값 보기 ({len(subs_u)}개 세부지표)",
+        rows_u,
+        _get_ma_filter_desc(asset_col, mode),
+    )
+
+
+def render_bottom_test_us():
+    _render_unified_7cat_score_tab(df, "QQQ", "bottom", SUITE_QQQ_BOT, "tab_test_bottom_score_chart_v500_qqq")
+
+
+def render_bottom_panic_us():
+    _render_unified_panic_tab(df, "QQQ", "bottom", SUITE_QQQ_BOT, "tab1_us_fgi_chart_v500_qqq", show_crash_events=True)
 
 
 def render_bottom_slope_us():
-    target_asset = "QQQ"
-    SLOPE_BOTTOM_CHARTS_NEW = [
-        (2, 10, '신규슬로프10일합', -17.5),
-        (3, 20, '신규슬로프20일합', -19.4),
-        (4, 30, '신규슬로프30일합', -22.5),
-        (5, 40, '신규슬로프40일합', -25.2),
-        (6, 50, '신규슬로프50일합', -41.5),
-        (7, 60, '신규슬로프60일합', -47.4),
-        (8, 70, '신규슬로프70일합', -52.0),
-    ]
-
-    bottom_ma_valid = df['qqq_bottom_ma_filter'].fillna(False) if 'qqq_bottom_ma_filter' in df.columns else pd.Series(True, index=df.index)
-
-    # 동시 감지 갯수 계산 및 저장
-    slope_detect_count = sum(((df[sfc] <= thresh) & bottom_ma_valid).astype(int) for _, _, sfc, thresh in SLOPE_BOTTOM_CHARTS_NEW if sfc in df.columns)
-    df['slope_detect_count'] = slope_detect_count
-    df['qqq_bottom_slope_flag'] = (df['slope_detect_count'] >= 1)
-
-    # 하한 돌파 신호 감지표
-    all_low_sl = []
-    for _, days_t, sfc, thresh in SLOPE_BOTTOM_CHARTS_NEW:
-        if sfc in df.columns:
-            _cond_sl = (df[sfc] <= thresh) & bottom_ma_valid
-            all_low_sl.extend(df[_cond_sl].index.tolist())
-    dc_low_sl = Counter(all_low_sl)
-    parent_dates_sl_new = sorted(list(set(all_low_sl)), reverse=True)
-
-    # 7단계 동시 감지 갯수 (1~7개)
-    sl_r, sl_o, sl_y, sl_g, sl_s, sl_n, sl_p = 1, 2, 3, 4, 5, 6, 7
-
-    if parent_dates_sl_new:
-        r100_sl_new = parent_dates_sl_new[:100]
-        dates_row_sl_new = []
-        counts_row_sl_new = []
-        for dt in r100_sl_new:
-            cnt = dc_low_sl.get(dt, 1)
-            bg = '#9C27B0' if cnt >= sl_p else '#283593' if cnt >= sl_n else '#81D4FA' if cnt >= sl_s else '#4CAF50' if cnt >= sl_g else '#FBC02D' if cnt >= sl_y else '#EF6C00' if cnt >= sl_o else '#D50000'
-            fg = "#FFF"
-            dates_row_sl_new.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-
-            detected_items = []
-            for _, days, sc_col, th in SLOPE_BOTTOM_CHARTS_NEW:
-                if sc_col in df.columns and dt in df.index and df.loc[dt, sc_col] <= th:
-                    val_diff_pct = (th - df.loc[dt, sc_col]) / abs(th)
-                    if 0.0 <= val_diff_pct <= 0.15:
-                        color = '#4CAF50'
-                    elif 0.15 < val_diff_pct <= 0.30:
-                        color = '#FBC02D'
-                    elif 0.30 < val_diff_pct <= 0.45:
-                        color = '#D50000'
-                    else:
-                        color = '#595959'
-                    detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-                else:
-                    detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-
-            val_str = "<br>".join(detected_items)
-            counts_row_sl_new.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-
-        _slope_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 종합 최근 이탈 신호 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-             <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-                {"".join(dates_row_sl_new)}
-             </tr>
-             <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>이탈</th>
-                {"".join(counts_row_sl_new)}
-             </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_2_slope'] = _slope_html
-        st.markdown(_slope_html, unsafe_allow_html=True)
-
-
-    hd_df = [fmt_date_kor(d) for d in df.index]
-    bottom_slope_options_new = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-    selected_bottom_slopes_new = ["슬로프통합"]
-
-    if not selected_bottom_slopes_new:
-        st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-    else:
-        num_charts_new = len(selected_bottom_slopes_new)
-        fig_dsi_new = make_subplots(rows=num_charts_new, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, num_charts_new * 480), 4) if num_charts_new > 1 else 0.0),
-            subplot_titles=tuple(selected_bottom_slopes_new),
-            specs=[[{"secondary_y": True}]]*num_charts_new)
-
-        chart_info_map_new = {
-            10: ('신규슬로프10일합', -17.5),
-            20: ('신규슬로프20일합', -19.4),
-            30: ('신규슬로프30일합', -22.5),
-            40: ('신규슬로프40일합', -25.2),
-            50: ('신규슬로프50일합', -41.5),
-            60: ('신규슬로프60일합', -47.4),
-            70: ('신규슬로프70일합', -52.0),
-    }
-
-        for idx, choice in enumerate(selected_bottom_slopes_new):
-            row_i = idx + 1
-            sf = (idx == 0)
-
-            if choice == "슬로프통합":
-                add_ma_lines_to_chart(fig_dsi_new, df, 'QQQ', hd_df, row=row_i, col=1, secondary_y=False)
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=df['QQQ'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='qqq',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-
-                detect_levels_new = [
-                    ((df['slope_detect_count'] >= sl_r) & (df['slope_detect_count'] < sl_o), 'rgba(213, 0, 0, 1.0)'),
-                    ((df['slope_detect_count'] >= sl_o) & (df['slope_detect_count'] < sl_y), 'rgba(239, 108, 0, 1.0)'),
-                    ((df['slope_detect_count'] >= sl_y) & (df['slope_detect_count'] < sl_g), 'rgba(251, 192, 45, 1.0)'),
-                    ((df['slope_detect_count'] >= sl_g) & (df['slope_detect_count'] < sl_s), 'rgba(76, 175, 80, 1.0)'),
-                    ((df['slope_detect_count'] >= sl_s) & (df['slope_detect_count'] < sl_n), 'rgba(129, 212, 250, 1.0)'),
-                    ((df['slope_detect_count'] >= sl_n) & (df['slope_detect_count'] < sl_p), 'rgba(40, 53, 147, 1.0)'),
-                    ((df['slope_detect_count'] >= sl_p), 'rgba(156, 39, 176, 1.0)'),
-                ]
-                for cond_bar, bar_color in detect_levels_new:
-                    fig_dsi_new.add_trace(go.Bar(x=hd_df,
-                        y=np.where(cond_bar, float(df['QQQ'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False,
-                        marker_line_width=0.5,
-                        marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-
-            else:
-                days = int(choice.replace("일합", ""))
-                sc, thresh = chart_info_map_new[days]
-
-                add_ma_lines_to_chart(fig_dsi_new, df, 'QQQ', hd_df, row=row_i, col=1, secondary_y=False)
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=df['QQQ'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='qqq',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=df[sc],name=f'신규슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'신규슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=[-thresh]*len(hd_df),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=[thresh]*len(hd_df),name='하한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='lower',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-
-                # 초과 비율(%)에 따른 막대 그래프 렌더링 (0% 초과부터 표시)
-                diff_pct = (thresh - df[sc]) / abs(thresh)
-                bottom_cond_vals_new = [
-                    ((diff_pct >= 0.0) & (diff_pct <= 0.15) & bottom_ma_valid, 'rgba(76, 175, 80, 1.0)'),   # 0~15%: 초록
-                    ((diff_pct > 0.15) & (diff_pct <= 0.30) & bottom_ma_valid, 'rgba(251, 192, 45, 1.0)'),    # 15~30%: 노랑
-                    ((diff_pct > 0.30) & (diff_pct <= 0.45) & bottom_ma_valid, 'rgba(213, 0, 0, 1.0)'),    # 30~45%: 빨강
-                    ((diff_pct > 0.45) & bottom_ma_valid, 'rgba(0, 0, 0, 0.5)'),                             # 45% 초과: 검정
-                ]
-                for tc, tfc in bottom_cond_vals_new:
-                    fig_dsi_new.add_trace(go.Bar(x=hd_df, y=np.where(tc, float(df['QQQ'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-
-        if active_period_days:
-            target_date_dsi = datetime.date.today() - datetime.timedelta(days=active_period_days)
-            detected_indices_dsi = [i for i, d in enumerate(df.index) if d >= pd.to_datetime(target_date_dsi)]
-            initial_x_range_dsi_new = [detected_indices_dsi[0], len(hd_df) - 1] if detected_indices_dsi else None
-            if detected_indices_dsi:
-                qqq_1y_dsi = df['QQQ'].iloc[detected_indices_dsi[0]:]
-                qmin_dsi, qmax_dsi = float(qqq_1y_dsi.min()), float(qqq_1y_dsi.max())
-            else:
-                qmin_dsi, qmax_dsi = float(df['QQQ'].min()), float(df['QQQ'].max())
-        else:
-            initial_x_range_dsi_new = None
-            qmin_dsi, qmax_dsi = float(df['QQQ'].min()), float(df['QQQ'].max())
-
-        chart_height_new = max(480, num_charts_new * 480)
-        layout_params_new = COMMON_LAYOUT.copy()
-        layout_params_new.pop('shapes', None)
-
-        shapes_new = []
-        for idx in range(num_charts_new):
-            y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-        # rect shape removed
-
-        fig_dsi_new.update_layout(**layout_params_new, height=chart_height_new, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes_new)
-
-        for idx, choice in enumerate(selected_bottom_slopes_new):
-            row_i = idx + 1
-            fig_dsi_new.update_yaxes(range=[qmin_dsi*0.95,qmax_dsi*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-            if choice == "슬로프통합":
-                fig_dsi_new.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-            else:
-                fig_dsi_new.update_yaxes(range=[-120,180],tick0=-120,dtick=20,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-
-        if initial_x_range_dsi_new:
-            fig_dsi_new.update_xaxes(range=initial_x_range_dsi_new, type='category', **crosshair_xaxis())
-        else:
-            fig_dsi_new.update_xaxes(type='category', **crosshair_xaxis())
-        fig_dsi_new.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-
-        fig_dsi_new.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi_new.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi_new.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_dsi_new, use_container_width=True, config=COMMON_CONFIG, key="tab2_us_slope_new_chart_v400")
-
-    # 7단계 색깔 막대그래프 1:1 완전 연동 실시간 지표검증결과 (QQQ 신규 슬로프합 기준)
-    slope_rainbow_conditions_us = {
-        f"**[보라] 7단계 ({sl_p}개 이상)**": (df['slope_detect_count'] >= sl_p, f"동시 감지 {sl_p}개 이상"),
-        f"**[남색] 6단계 ({sl_n}~{sl_p-1}개)**": ((df['slope_detect_count'] >= sl_n) & (df['slope_detect_count'] < sl_p), f"동시 감지 {sl_n}~{sl_p-1}개"),
-        f"**[하늘] 5단계 ({sl_s}~{sl_n-1}개)**": ((df['slope_detect_count'] >= sl_s) & (df['slope_detect_count'] < sl_n), f"동시 감지 {sl_s}~{sl_n-1}개"),
-        f"**[초록] 4단계 ({sl_g}~{sl_s-1}개)**": ((df['slope_detect_count'] >= sl_g) & (df['slope_detect_count'] < sl_s), f"동시 감지 {sl_g}~{sl_s-1}개"),
-        f"**[노랑] 3단계 ({sl_y}~{sl_g-1}개)**": ((df['slope_detect_count'] >= sl_y) & (df['slope_detect_count'] < sl_g), f"동시 감지 {sl_y}~{sl_g-1}개"),
-        f"**[주황] 2단계 ({sl_o}~{sl_y-1}개)**": ((df['slope_detect_count'] >= sl_o) & (df['slope_detect_count'] < sl_y), f"동시 감지 {sl_o}~{sl_y-1}개"),
-        f"**[빨강] 1단계 ({sl_r}~{sl_o-1}개)**": ((df['slope_detect_count'] >= sl_r) & (df['slope_detect_count'] < sl_o), f"동시 감지 {sl_r}~{sl_o-1}개"),
-        "**종합감지(1단계이상)**": (df['slope_detect_count'] >= sl_r, f"동시 감지 {sl_r}개 이상"),
-        f"**강력돌파(5단계이상)**": (df['slope_detect_count'] >= sl_s, f"동시 감지 {sl_s}개 이상 (5~7단계)")
-    }
-    stats_slope_rainbow_us = calculate_indicator_stats(df, target_asset, slope_rainbow_conditions_us)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_slope_rainbow_us, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-    slope_conditions_us = {
-        f"**{days}일합 하한이탈**": ((df[sfc] <= thresh) & bottom_ma_valid, f"{sfc} <= {thresh}") for days, sfc, thresh in [(10, '신규슬로프10일합', -17.5), (20, '신규슬로프20일합', -19.4), (30, '신규슬로프30일합', -22.5), (40, '신규슬로프40일합', -25.2), (50, '신규슬로프50일합', -41.5), (60, '신규슬로프60일합', -47.4), (70, '신규슬로프70일합', -52.0)]
-    }
-    slope_conditions_us["**슬로프합 종합 감지**"] = (
-        (((df['신규슬로프10일합'] <= -17.5) | (df['신규슬로프20일합'] <= -19.4) | (df['신규슬로프30일합'] <= -22.5) | (df['신규슬로프40일합'] <= -25.2) | (df['신규슬로프50일합'] <= -41.5) | (df['신규슬로프60일합'] <= -47.4) | (df['신규슬로프70일합'] <= -52.0)) & bottom_ma_valid), "1개 이상 하한선 이탈"
-        )
-    stats_slope_us = calculate_indicator_stats(df, target_asset, slope_conditions_us)
-    render_stats_table(stats_slope_us, f"슬로프 10~70일합 저점 검증결과 통계 ({target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
-
-
-# [KR_DISABLED] def render_bottom_slope_kr():
-# [KR_DISABLED]     SLOPE_BOTTOM_CHARTS_KR = [
-# [KR_DISABLED]     (2, 10, '슬로프10일합', -90),
-# [KR_DISABLED]     (3, 20, '슬로프20일합', -140),
-# [KR_DISABLED]     (4, 30, '슬로프30일합', -170),
-# [KR_DISABLED]     (5, 40, '슬로프40일합', -200),
-# [KR_DISABLED]     (6, 50, '슬로프50일합', -230),
-# [KR_DISABLED]     (7, 60, '슬로프60일합', -260),
-# [KR_DISABLED]     (8, 70, '슬로프70일합', -290),
-# [KR_DISABLED]     ]
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 동시 감지 갯수 계산 및 저장
-# [KR_DISABLED]     slope_detect_count_kr = sum(((df_kr[sfc] <= thresh)).astype(int) for _, _, sfc, thresh in SLOPE_BOTTOM_CHARTS_KR)
-# [KR_DISABLED]     df_kr['slope_detect_count'] = slope_detect_count_kr
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 상한 돌파 신호 감지표 (하한 돌파 저점 신호 수집)
-# [KR_DISABLED]     all_top_sl_kr = []
-# [KR_DISABLED]     for _, days_t, sfc, thresh in SLOPE_BOTTOM_CHARTS_KR:
-# [KR_DISABLED]         _cond_sl = (df_kr[sfc] <= thresh)
-# [KR_DISABLED]         all_top_sl_kr.extend(df_kr[_cond_sl].index.tolist())
-# [KR_DISABLED]     dc_top_sl_kr = Counter(all_top_sl_kr)
-# [KR_DISABLED]     parent_dates_sl_kr = sorted(list(set(all_top_sl_kr)), reverse=True)
-# [KR_DISABLED]     if parent_dates_sl_kr:
-# [KR_DISABLED]         r100_sl_kr = parent_dates_sl_kr[:100]
-# [KR_DISABLED]         dates_row_sl_kr = []
-# [KR_DISABLED]         counts_row_sl_kr = []
-# [KR_DISABLED]         for dt in r100_sl_kr:
-# [KR_DISABLED]             cnt = dc_top_sl_kr.get(dt, 1)
-# [KR_DISABLED]             bg = "#D50000" if cnt==1 else "#EF6C00" if cnt==2 else '#FBC02D' if cnt==3 else "#4CAF50" if cnt==4 else "#81D4FA" if cnt==5 else "#283593" if cnt==6 else "#9C27B0"
-# [KR_DISABLED]             fg = "#FFF"
-# [KR_DISABLED]             dates_row_sl_kr.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-# [KR_DISABLED] 
-# [KR_DISABLED]             detected_items = []
-# [KR_DISABLED]             for _, days, sc_col, th in SLOPE_BOTTOM_CHARTS_KR:
-# [KR_DISABLED]                 if dt in df_kr.index and df_kr.loc[dt, sc_col] <= th:
-# [KR_DISABLED]                     val_diff_pct = (th - df_kr.loc[dt, sc_col]) / abs(th)
-# [KR_DISABLED]                     if 0.0 <= val_diff_pct <= 0.40:
-# [KR_DISABLED]                         color = '#4CAF50'
-# [KR_DISABLED]                     elif 0.40 < val_diff_pct <= 0.60:
-# [KR_DISABLED]                         color = '#FBC02D'
-# [KR_DISABLED]                     elif 0.60 < val_diff_pct <= 0.80:
-# [KR_DISABLED]                         color = '#D50000'
-# [KR_DISABLED]                     else:
-# [KR_DISABLED]                         color = '#595959'
-# [KR_DISABLED]                     detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-# [KR_DISABLED]                 else:
-# [KR_DISABLED]                     detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-# [KR_DISABLED] 
-# [KR_DISABLED]             val_str = "<br>".join(detected_items)
-# [KR_DISABLED]             counts_row_sl_kr.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-# [KR_DISABLED] 
-# [KR_DISABLED]         _html_summary_kr_low_2_slope = f"""
-# [KR_DISABLED]         <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-# [KR_DISABLED]         <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 종합 최근 이탈 신호 (최근 100개)</span>
-# [KR_DISABLED]         <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-# [KR_DISABLED]             <tr>
-# [KR_DISABLED]                 <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-# [KR_DISABLED]                 {"".join(dates_row_sl_kr)}
-# [KR_DISABLED]             </tr>
-# [KR_DISABLED]             <tr>
-# [KR_DISABLED]                 <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>이탈</th>
-# [KR_DISABLED]                 {"".join(counts_row_sl_kr)}
-# [KR_DISABLED]             </tr>
-# [KR_DISABLED]         </table>
-# [KR_DISABLED]         </div>
-# [KR_DISABLED]         """
-# [KR_DISABLED]         st.session_state['summary_kr_low_2_slope'] = _html_summary_kr_low_2_slope
-# [KR_DISABLED]         st.markdown(_html_summary_kr_low_2_slope, unsafe_allow_html=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]     hd_df_kr = [fmt_date_kor(d) for d in df_kr.index]
-# [KR_DISABLED] 
-# [KR_DISABLED]     bottom_slope_options_kr = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-# [KR_DISABLED]     selected_bottom_slopes_kr = ["슬로프통합"]
-# [KR_DISABLED] 
-# [KR_DISABLED]     if not selected_bottom_slopes_kr:
-# [KR_DISABLED]         st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-# [KR_DISABLED]     else:
-# [KR_DISABLED]         num_charts_kr = len(selected_bottom_slopes_kr)
-# [KR_DISABLED]         fig_dsi_kr = make_subplots(rows=num_charts_kr, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(400, num_charts_kr * 400), 4) if num_charts_kr > 1 else 0.0),
-# [KR_DISABLED]             subplot_titles=tuple(selected_bottom_slopes_kr),
-# [KR_DISABLED]             specs=[[{"secondary_y": True}]]*num_charts_kr)
-# [KR_DISABLED] 
-# [KR_DISABLED]         chart_info_map_kr = {
-# [KR_DISABLED]             10: ('슬로프10일합', -15),
-# [KR_DISABLED]             20: ('슬로프20일합', -20),
-# [KR_DISABLED]             30: ('슬로프30일합', -25),
-# [KR_DISABLED]             40: ('슬로프40일합', -30),
-# [KR_DISABLED]             50: ('슬로프50일합', -35),
-# [KR_DISABLED]             60: ('슬로프60일합', -40),
-# [KR_DISABLED]             70: ('슬로프70일합', -45),
-# [KR_DISABLED]     }
-# [KR_DISABLED] 
-# [KR_DISABLED]         for idx, choice in enumerate(selected_bottom_slopes_kr):
-# [KR_DISABLED]             row_i = idx + 1
-# [KR_DISABLED]             sf = (idx == 0)
-# [KR_DISABLED] 
-# [KR_DISABLED]             if choice == "슬로프통합":
-# [KR_DISABLED]                 fig_dsi_kr.add_trace(go.Scatter(x=hd_df_kr,y=df_kr['KOSPI'],name='KOSPI 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='kospi',hovertemplate='KOSPI: %{y:.2f}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]                 detect_colors = {
-# [KR_DISABLED]                     1: 'rgba(213, 0, 0, 1.0)', # 빨강
-# [KR_DISABLED]                     2: 'rgba(239, 108, 0, 1.0)',   # 주황
-# [KR_DISABLED]                     3: 'rgba(251, 192, 45, 1.0)', # 노랑
-# [KR_DISABLED]                     4: 'rgba(76, 175, 80, 1.0)', # 초록
-# [KR_DISABLED]                     5: 'rgba(129, 212, 250, 1.0)', # 하늘
-# [KR_DISABLED]                     6: 'rgba(40, 53, 147, 1.0)',     # 남색
-# [KR_DISABLED]                     7: 'rgba(156, 39, 176, 1.0)'    # 보라
-# [KR_DISABLED]         }
-# [KR_DISABLED]                 for cnt_val, bar_color in detect_colors.items():
-# [KR_DISABLED]                     cond_bar = (df_kr['slope_detect_count'] == cnt_val)
-# [KR_DISABLED]                     fig_dsi_kr.add_trace(go.Bar(x=hd_df_kr,
-# [KR_DISABLED]                         y=np.where(cond_bar, float(df_kr['KOSPI'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False,
-# [KR_DISABLED]                         marker_line_width=0.5,
-# [KR_DISABLED]                         marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]             else:
-# [KR_DISABLED]                 days = int(choice.replace("일합", ""))
-# [KR_DISABLED]                 sc, thresh = chart_info_map_kr[days]
-# [KR_DISABLED] 
-# [KR_DISABLED]                 fig_dsi_kr.add_trace(go.Scatter(x=hd_df_kr,y=df_kr['KOSPI'],name='KOSPI 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='kospi',hovertemplate='KOSPI: %{y:.2f}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-# [KR_DISABLED]                 fig_dsi_kr.add_trace(go.Scatter(x=hd_df_kr,y=df_kr[sc],name=f'슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-# [KR_DISABLED]                 fig_dsi_kr.add_trace(go.Scatter(x=hd_df_kr,y=[-thresh]*len(hd_df_kr),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper_kr',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-# [KR_DISABLED]                 fig_dsi_kr.add_trace(go.Scatter(x=hd_df_kr,y=[thresh]*len(hd_df_kr),name='하한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='lower_kr',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]                 # 초과 비율(%)에 따른 막대 그래프 렌더링 (0% 초과부터 표시)
-# [KR_DISABLED]                 diff_pct = (thresh - df_kr[sc]) / abs(thresh)
-# [KR_DISABLED]                 bottom_cond_vals = [
-# [KR_DISABLED]                     ((diff_pct >= 0.0) & (diff_pct <= 0.40), 'rgba(76, 175, 80, 1.0)'),
-# [KR_DISABLED]                     ((diff_pct > 0.40) & (diff_pct <= 0.60), 'rgba(251, 192, 45, 1.0)'),
-# [KR_DISABLED]                     ((diff_pct > 0.60) & (diff_pct <= 0.80), 'rgba(213, 0, 0, 1.0)'),
-# [KR_DISABLED]                     ((diff_pct > 0.80), 'rgba(0, 0, 0, 0.5)'),
-# [KR_DISABLED]                 ]
-# [KR_DISABLED]                 for tc, tfc in bottom_cond_vals:
-# [KR_DISABLED]                     fig_dsi_kr.add_trace(go.Bar(x=hd_df_kr, y=np.where(tc, float(df_kr['KOSPI'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]         if active_period_days:
-# [KR_DISABLED]             target_date_dsi_kr = datetime.date.today() - datetime.timedelta(days=active_period_days)
-# [KR_DISABLED]             detected_indices_dsi_kr = [i for i, d in enumerate(df_kr.index) if d >= pd.to_datetime(target_date_dsi_kr)]
-# [KR_DISABLED]             initial_x_range_dsi_kr = [detected_indices_dsi_kr[0], len(hd_df_kr) - 1] if detected_indices_dsi_kr else None
-# [KR_DISABLED]             if detected_indices_dsi_kr:
-# [KR_DISABLED]                 kospi_1y_dsi = df_kr['KOSPI'].iloc[detected_indices_dsi_kr[0]:]
-# [KR_DISABLED]                 kmin_dsi, kmax_dsi = float(kospi_1y_dsi.min()), float(kospi_1y_dsi.max())
-# [KR_DISABLED]             else:
-# [KR_DISABLED]                 kmin_dsi, kmax_dsi = float(df_kr['KOSPI'].min()), float(df_kr['KOSPI'].max())
-# [KR_DISABLED]         else:
-# [KR_DISABLED]             initial_x_range_dsi_kr = None
-# [KR_DISABLED]             kmin_dsi, kmax_dsi = float(df_kr['KOSPI'].min()), float(df_kr['KOSPI'].max())
-# [KR_DISABLED] 
-# [KR_DISABLED]         chart_height_kr = max(400, num_charts_kr * 400)
-# [KR_DISABLED]         layout_params_kr = COMMON_LAYOUT.copy()
-# [KR_DISABLED]         layout_params_kr.pop('shapes', None)
-# [KR_DISABLED] 
-# [KR_DISABLED]         shapes_kr = []
-# [KR_DISABLED]         for idx in range(num_charts_kr):
-# [KR_DISABLED]             y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-# [KR_DISABLED]         # rect shape removed
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_dsi_kr.update_layout(**layout_params_kr, height=chart_height_kr, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes_kr)
-# [KR_DISABLED] 
-# [KR_DISABLED]         for idx, choice in enumerate(selected_bottom_slopes_kr):
-# [KR_DISABLED]             row_i = idx + 1
-# [KR_DISABLED]             fig_dsi_kr.update_yaxes(range=[kmin_dsi*0.95,kmax_dsi*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-# [KR_DISABLED]             if choice == "슬로프통합":
-# [KR_DISABLED]                 fig_dsi_kr.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-# [KR_DISABLED]             else:
-# [KR_DISABLED]                 fig_dsi_kr.update_yaxes(range=[-120,180],tick0=-120,dtick=20,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-# [KR_DISABLED] 
-# [KR_DISABLED]         if initial_x_range_dsi_kr:
-# [KR_DISABLED]             fig_dsi_kr.update_xaxes(range=initial_x_range_dsi_kr, type='category', **crosshair_xaxis())
-# [KR_DISABLED]         else:
-# [KR_DISABLED]             fig_dsi_kr.update_xaxes(type='category', **crosshair_xaxis())
-# [KR_DISABLED]         fig_dsi_kr.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_dsi_kr.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]         fig_dsi_kr.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]         fig_dsi_kr.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-# [KR_DISABLED]         st.plotly_chart(fig_dsi_kr, use_container_width=True, config=COMMON_CONFIG, key="tab2_kr_slope_chart_v400")
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 실시간 지표검증결과 자동 계산 (KOSPI 슬로프합 기준)
-# [KR_DISABLED]     slope_conditions_kr = {
-# [KR_DISABLED]         "**10일합 이탈**": (df_kr['슬로프10일합'] <= -90, "10일슬로프합 <= -90"),
-# [KR_DISABLED]         "**20일합 이탈**": (df_kr['슬로프20일합'] <= -140, "20일슬로프합 <= -140"),
-# [KR_DISABLED]         "**30일합 이탈**": (df_kr['슬로프30일합'] <= -170, "30일슬로프합 <= -170"),
-# [KR_DISABLED]         "**40일합 이탈**": (df_kr['슬로프40일합'] <= -200, "40일슬로프합 <= -200"),
-# [KR_DISABLED]         "**50일합 이탈**": (df_kr['슬로프50일합'] <= -230, "50일슬로프합 <= -230"),
-# [KR_DISABLED]         "**60일합 이탈**": (df_kr['슬로프60일합'] <= -260, "60일슬로프합 <= -260"),
-# [KR_DISABLED]         "**70일합 이탈**": (df_kr['슬로프70일합'] <= -290, "70일슬로프합 <= -290"),
-# [KR_DISABLED]         "**슬로프합 종합 감지**": (
-# [KR_DISABLED]             (df_kr['슬로프10일합'] <= -90) | (df_kr['슬로프20일합'] <= -140) | (df_kr['슬로프30일합'] <= -170) | 
-# [KR_DISABLED]             (df_kr['슬로프40일합'] <= -200) | (df_kr['슬로프50일합'] <= -230) | (df_kr['슬로프60일합'] <= -260) | (df_kr['슬로프70일합'] <= -290),
-# [KR_DISABLED]             "1개 이상 지표 이탈"
-# [KR_DISABLED]         ),
-# [KR_DISABLED]         "**강력돌파(5단계이상)**": (
-# [KR_DISABLED]             ((df_kr['슬로프10일합'] <= -90).astype(int) + 
-# [KR_DISABLED]              (df_kr['슬로프20일합'] <= -140).astype(int) + 
-# [KR_DISABLED]              (df_kr['슬로프30일합'] <= -170).astype(int) + 
-# [KR_DISABLED]              (df_kr['슬로프40일합'] <= -200).astype(int) + 
-# [KR_DISABLED]              (df_kr['슬로프50일합'] <= -230).astype(int) + 
-# [KR_DISABLED]              (df_kr['슬로프60일합'] <= -260).astype(int) + 
-# [KR_DISABLED]              (df_kr['슬로프70일합'] <= -290).astype(int)) >= 4,
-# [KR_DISABLED]             "4개 이상 지표 동시 이탈"
-# [KR_DISABLED]         )
-# [KR_DISABLED]     }
-# [KR_DISABLED]     df_kr_past = df_kr[df_kr.index < pd.to_datetime(datetime.date.today())]
-# [KR_DISABLED]     stats_slope_kr = calculate_indicator_stats(df_kr_past, 'KOSPI', slope_conditions_kr)
-# [KR_DISABLED]     st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-# [KR_DISABLED]     render_stats_table(stats_slope_kr, "지표검증결과 (2018.01 ~ 현재 KOSPI 저점 대비 실시간 자동 업데이트 - 당일 제외)")
-# [KR_DISABLED] 
-# [KR_DISABLED]     v2_slope_rainbow_verify_kr = {
-# [KR_DISABLED]         "빨간색 (1개 감지)": (df_kr_past['slope_detect_count'] == 1, "동시 감지 1개"),
-# [KR_DISABLED]         "주황색 (2개 감지)": (df_kr_past['slope_detect_count'] == 2, "동시 감지 2개"),
-# [KR_DISABLED]         "노란색 (3개 감지)": (df_kr_past['slope_detect_count'] == 3, "동시 감지 3개"),
-# [KR_DISABLED]         "초록색 (4개 감지)": (df_kr_past['slope_detect_count'] == 4, "동시 감지 4개"),
-# [KR_DISABLED]         "하늘색 (5개 감지)": (df_kr_past['slope_detect_count'] == 5, "동시 감지 5개"),
-# [KR_DISABLED]         "남색 (6개 감지)": (df_kr_past['slope_detect_count'] == 6, "동시 감지 6개"),
-# [KR_DISABLED]         "보라색 (7개 감지)": (df_kr_past['slope_detect_count'] == 7, "동시 감지 7개")
-# [KR_DISABLED]     }
-# [KR_DISABLED]     stats_slope_rainbow_kr = calculate_indicator_stats(df_kr_past, 'KOSPI', v2_slope_rainbow_verify_kr)
-# [KR_DISABLED]     st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-# [KR_DISABLED]     render_stats_table(stats_slope_rainbow_kr, "슬로프합 최종본 다중 감지 검증 결과 (당일 제외)")
+    _render_unified_slope_or_angle_tab(df, "QQQ", "bottom", SUITE_QQQ_BOT, "2_slope", "tab2_us_slope_new_chart_v500_qqq")
 
 
 def render_bottom_multi_us():
-    target_asset = "QQQ"
-    df_multi = df.copy()
-
-    # 49개의 후보 지표 조건들을 하나의 리스트로 통합
-    all_conditions = [
-        # 지표개발 19개
-        (df_multi['QQQ_%B'] * (df_multi['HYG_RSI'] / 100) <= 0.010),
-        (df_multi['FearGreedIndex'] * np.exp(df_multi['TNX_ROC'] * 2) / (df_multi['VIX'] + 1e-10) <= 0.35),
-        (((df_multi['FearGreedIndex'] - 50) / 20 + (df_multi['QQQ_RSI'] - 50) / 15 + (df_multi['QQQ_%B'] - 0.5) / 0.25 - df_multi['VIX_Z']) <= -5.0),
-        ((df_multi['QQQ_%B'] <= 0.01) & (df_multi['FearGreedIndex'] <= 6) & (df_multi['VIX'] >= 25)),
-        ((df_multi['QQQ_%B'] <= -0.05) & (df_multi['FearGreedIndex'] <= 7)),
-        ((df_multi['슬로프10일합'] <= -26.0) & (df_multi['VIX'] >= 30) & (df_multi['FearGreedIndex'] <= 9)),
-        ((df_multi['슬로프40일합'] <= -33.0) & (df_multi['FearGreedIndex'] <= 8) & (df_multi['QQQ_%B'] <= 0.02)),
-        ((df_multi['HYG_RSI'] <= 18) & (df_multi['VIX'] >= 32)),
-        ((df_multi['FearGreedIndex'] <= 8) & (df_multi['VIX'] >= 28) & (df_multi['HYG_RSI'] <= 22)),
-        ((df_multi['슬로프5일합'] <= -20.0) & (df_multi['QQQ_RSI'] <= 22) & (df_multi['VIX'] >= 28)),
-        ((df_multi['QQQ_RSI7'] <= 15) & (df_multi['FearGreedIndex'] <= 15)),
-        ((df_multi['QQQ_RSI7'] <= 18) & (df_multi['FearGreedIndex'] <= 12)),
-        ((df_multi['QQQ_RSI7'] <= 20) & (df_multi['FearGreedIndex'] <= 12)),
-        ((df_multi['QQQ_RSI7'] <= 22) & (df_multi['FearGreedIndex'] <= 12)),
-        ((df_multi['VVIX_Z'] >= 3.0) & (df_multi['FearGreedIndex'] <= 15)),
-        ((df_multi['VVIX_Z'] >= 2.5) & (df_multi['FearGreedIndex'] <= 20)),
-        ((df_multi['VVIX_Pct'] >= 0.90) & (df_multi['FearGreedIndex'] <= 10)),
-        ((df_multi['VVIX_Pct'] >= 0.90) & (df_multi['QQQ_RSI7'] <= 22)),
-        ((df_multi['FearGreedIndex'].diff(7) <= -20) & (df_multi['VIX_Pct'] >= 0.85)),
-        # 적중집중 10개
-        (((30 - df_multi['FearGreedIndex']) * (1 - df_multi['QQQ_%B']) >= 18) & (df_multi['VVIX_Pct'] >= 0.70)),
-        (((25 - df_multi['FearGreedIndex']) * (1 - df_multi['QQQ_%B']) >= 12) & (df_multi['VVIX_Pct'] >= 0.70)),
-        (((df_multi['VVIX'] / (df_multi['QQQ_RSI7'] + 1e-5)) >= 5.0) & (df_multi['FearGreedIndex'] <= 18) & (df_multi['QQQ_DD'] >= 0.05)),
-        (((df_multi['VIX'] * df_multi['VVIX'] / 1000) >= 2.5) & (df_multi['FearGreedIndex'] <= 10) & (df_multi['QQQ_DD'] >= 0.04)),
-        (((df_multi['VIX'] * df_multi['VVIX'] / 1000) >= 2.5) & (df_multi['FearGreedIndex'] <= 10) & (df_multi['QQQ_DD'] >= 0.05)),
-        (((25 - df_multi['FearGreedIndex']) * (1 - df_multi['QQQ_%B']) >= 15) & (df_multi['VVIX_Pct'] >= 0.70)),
-        (((20 - df_multi['FearGreedIndex']) * (1 - df_multi['QQQ_%B']) >= 10) & (df_multi['VVIX_Pct'] >= 0.70)),
-        (((30 - df_multi['FearGreedIndex']) * (1 - df_multi['QQQ_%B']) >= 18) & (df_multi['VVIX_Pct'] >= 0.80)),
-        ((np.log(np.maximum(df_multi['VVIX_Z'] + 5.0, 1e-5)) * df_multi['VIX_Pct'] >= 1.0) & (df_multi['FearGreedIndex'] <= 12) & (df_multi['QQQ_%B'] <= 0.15)),
-        ((df_multi['FearGreedIndex'] * np.exp(df_multi['TNX_ROC'] * 3) <= 15) & (df_multi['QQQ_RSI7'] <= 28) & (df_multi['VIX_Pct'] >= 0.80)),
-        # 균형집중 10개
-        (((df_multi['VVIX'] / (df_multi['QQQ_RSI7'] + 1e-5)) >= 4.5) & (df_multi['FearGreedIndex'] <= 30) & (df_multi['QQQ_DD'] >= 0.05)),
-        (((df_multi['VVIX'] / (df_multi['QQQ_RSI7'] + 1e-5)) >= 3.5) & (df_multi['FearGreedIndex'] <= 22) & (df_multi['QQQ_DD'] >= 0.05)),
-        ((df_multi['QQQ_%B'] <= 0.10) & (df_multi['QQQ_RSI7'] <= 40) & (df_multi['FearGreedIndex'] <= 30) & (df_multi['VIX_Pct'] >= 0.60) & (df_multi['VVIX_Pct'] >= 0.50)),
-        ((100 / (df_multi['QQQ_RSI7'] + 1e-5) + df_multi['DD_Pct'] * 3 >= 7.0) & (df_multi['FGI_Pct'] <= 0.30)),
-        ((100 / (df_multi['QQQ_RSI7'] + 1e-5) + df_multi['DD_Pct'] * 4 >= 8.0) & (df_multi['FGI_Pct'] <= 0.30)),
-        ((df_multi['QQQ_%B'] <= 0.15) & (df_multi['QQQ_RSI7'] <= 35) & (df_multi['FearGreedIndex'] <= 20) & (df_multi['VIX_Pct'] >= 0.60) & (df_multi['VVIX_Pct'] >= 0.50)),
-        (((25 - df_multi['FearGreedIndex']) * (1.5 - df_multi['QQQ_%B'] * 1.5) >= 18) & (df_multi['VVIX_Pct'] >= 0.50) & (df_multi['DD_Pct'] >= 0.70)),
-        (((30 - df_multi['FearGreedIndex']) * (1.5 - df_multi['QQQ_%B'] * 1.5) >= 25) & (df_multi['VVIX_Pct'] >= 0.50) & (df_multi['DD_Pct'] >= 0.40)),
-        ((df_multi['VIX_Z'] * df_multi['VVIX_Z'] >= 1.2) & (df_multi['FearGreedIndex'] <= 12) & (df_multi['QQQ_DD'] >= 0.05)),
-        ((df_multi['VIX_Z'] * df_multi['VVIX_Z'] >= 1.5) & (df_multi['FearGreedIndex'] <= 12) & (df_multi['QQQ_DD'] >= 0.05)),
-        # 포착집중 10개
-        (((df_multi['VVIX'] / (df_multi['QQQ_RSI7'] + 1e-5)) >= 2.5) & (df_multi['FearGreedIndex'] <= 40) & (df_multi['QQQ_DD'] >= 0.05)),
-        (((df_multi['VVIX'] / (df_multi['QQQ_RSI7'] + 1e-5)) >= 3.0) & (df_multi['FearGreedIndex'] <= 45) & (df_multi['QQQ_DD'] >= 0.05)),
-        ((df_multi['QQQ_%B'] <= 0.25) & (df_multi['QQQ_RSI7'] <= 50) & (df_multi['FearGreedIndex'] <= 40) & (df_multi['VIX_Pct'] >= 0.40) & (df_multi['VVIX_Pct'] >= 0.40)),
-        ((140 / (df_multi['QQQ_RSI7'] + 1e-5) + df_multi['DD_Pct'] * 2 >= 6.0) & (df_multi['FGI_Pct'] <= 0.35)),
-        ((df_multi['QQQ_%B'] <= 0.20) & (df_multi['QQQ_RSI7'] <= 50) & (df_multi['FearGreedIndex'] <= 45) & (df_multi['VIX_Pct'] >= 0.40) & (df_multi['VVIX_Pct'] >= 0.40)),
-        ((100 / (df_multi['QQQ_RSI7'] + 1e-5) + df_multi['DD_Pct'] * 2 >= 5.0) & (df_multi['FGI_Pct'] <= 0.35)),
-        (((40 - df_multi['FearGreedIndex']) * (1.5 - df_multi['QQQ_%B'] * 1.5) >= 25) & (df_multi['VVIX_Pct'] >= 0.30) & (df_multi['DD_Pct'] >= 0.50)),
-        (((35 - df_multi['FearGreedIndex']) * (1.5 - df_multi['QQQ_%B'] * 1.5) >= 20) & (df_multi['VVIX_Pct'] >= 0.30) & (df_multi['DD_Pct'] >= 0.50)),
-        ((df_multi['VIX_Z'] * df_multi['VVIX_Z'] >= 0.5) & (df_multi['FearGreedIndex'] <= 18) & (df_multi['QQQ_DD'] >= 0.05)),
-        ((df_multi['VIX_Z'] * df_multi['VVIX_Z'] >= 0.8) & (df_multi['FearGreedIndex'] <= 18) & (df_multi['QQQ_DD'] >= 0.05))
-    ]
-
-    # 합산(개수 세기) - 10~70MA 하회 조건 적용
-    bottom_ma_valid = df_multi['qqq_bottom_ma_filter'].fillna(False) if 'qqq_bottom_ma_filter' in df_multi.columns else pd.Series(True, index=df_multi.index)
-    df_multi['multi_count'] = sum((cond & bottom_ma_valid).fillna(False).astype(int) for cond in all_conditions)
-    df['qqq_bottom_multi_flag'] = (df_multi['multi_count'] >= get_7step_quantiles_int(df_multi['multi_count'], min_val=1)[0])
-
-    # 날짜 범위 설정 (기간 필터링)
-    if active_period_days:
-        target_date_multi = datetime.date.today() - datetime.timedelta(days=active_period_days)
-        detected_indices = [i for i, d in enumerate(df_multi.index) if d >= pd.to_datetime(target_date_multi)]
-        initial_x_range_multi = [detected_indices[0], len(df_multi.index) - 1] if detected_indices else None
-        if detected_indices:
-            qqq_1y = df_multi['QQQ'].iloc[detected_indices[0]:]
-            q_min, q_max = float(qqq_1y.min()), float(qqq_1y.max())
-            qqq_y_range = [q_min * 0.95, q_max * 1.05]
-        else:
-            qqq_y_range = [float(df_multi['QQQ'].min()) * 0.95, float(df_multi['QQQ'].max()) * 1.05]
-    else:
-        initial_x_range_multi = None
-        q_min, q_max = float(df_multi['QQQ'].min()), float(df_multi['QQQ'].max())
-        qqq_y_range = [q_min * 0.95, q_max * 1.05]
-
-    max_qqq_multi = float(df_multi['QQQ'].max()) * 1.2
-
-    # 7단계 다중지표 분위수 임계값 (보라 5~10, 남 11~20, 하 21~30)
-    m_r, m_o, m_y, m_g, m_s, m_n, m_p = get_7step_quantiles_int(df_multi['multi_count'], min_val=1)
-    cond_map = [
-        ((df_multi['multi_count'] >= m_r) & (df_multi['multi_count'] < m_o), '#D50000', f'{m_r}~{m_o-1}개 감지'), # 빨간색
-        ((df_multi['multi_count'] >= m_o) & (df_multi['multi_count'] < m_y), '#EF6C00', f'{m_o}~{m_y-1}개 감지'), # 주황색
-        ((df_multi['multi_count'] >= m_y) & (df_multi['multi_count'] < m_g), '#FBC02D', f'{m_y}~{m_g-1}개 감지'), # 노란색
-        ((df_multi['multi_count'] >= m_g) & (df_multi['multi_count'] < m_s), '#4CAF50', f'{m_g}~{m_s-1}개 감지'), # 초록색
-        ((df_multi['multi_count'] >= m_s) & (df_multi['multi_count'] < m_n), '#81D4FA', f'{m_s}~{m_n-1}개 감지'), # 하늘색
-        ((df_multi['multi_count'] >= m_n) & (df_multi['multi_count'] < m_p), '#283593', f'{m_n}~{m_p-1}개 감지'), # 남색
-        ((df_multi['multi_count'] >= m_p), '#9C27B0', f'{m_p}개 이상 감지'), # 보라색
-    ]
-
-    # 표 생성을 위한 데이터 준비 (최근 100개)
-    df_sig = df_multi[df_multi['multi_count'] >= m_r].sort_index(ascending=False).head(100)
-
-    if not df_sig.empty:
-        dates_row_multi = []
-        counts_row_multi = []
-
-        for dt, row in df_sig.iterrows():
-            cnt = row['multi_count']
-            bg = '#D50000'
-            for c, color, lbl in cond_map:
-                if c.loc[dt]:
-                    bg = color
-                    break
-
-            TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;"
-            dates_row_multi.append(f"<td style='background:{bg};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            counts_row_multi.append(f"<td style='color:black;font-weight:bold;{TD_SIG}'>{int(cnt)}</td>")
-
-        top_html_multi = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 49지표 갯수 감지 신호 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-            <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-                {"".join(dates_row_multi)}
-            </tr>
-            <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>갯수</th>
-                {"".join(counts_row_multi)}
-            </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_4_multi'] = top_html_multi
-        st.markdown(top_html_multi, unsafe_allow_html=True)
-    else:
-        st.info("조건을 만족하는 감지 신호가 없습니다.")
-
-    # 색깔별로 막대그래프를 그리기 위해 figure 생성
-    fig_multi = make_subplots(specs=[[{"secondary_y": True}]])
-    hd_multi = [fmt_date_kor(d) for d in df_multi.index]
-
-    add_ma_lines_to_chart(fig_multi, df_multi, 'QQQ', hd_multi, secondary_y=False)
-    # QQQ 라인 그래프 (슬로프합탭과 동일한 설정)
-    fig_multi.add_trace(go.Scatter(
-        x=hd_multi, y=df_multi['QQQ'], name=f'{target_asset} 가격', mode='lines+markers',
-        line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-        marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-        hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-    ), secondary_y=False)
-
-    # 감지 막대그래프 추가
-    bar_colors = {
-        '#D50000': 'rgba(213, 0, 0, 1.0)',
-        '#EF6C00': 'rgba(239, 108, 0, 1.0)',
-        '#FBC02D': 'rgba(251, 192, 45, 1.0)',
-        '#4CAF50': 'rgba(76, 175, 80, 1.0)',
-        '#81D4FA': 'rgba(129, 212, 250, 1.0)',
-        '#283593': 'rgba(40, 53, 147, 1.0)',
-        '#9C27B0': 'rgba(156, 39, 176, 1.0)'
-    }
-    for cond, color, label in cond_map:
-        fig_multi.add_trace(go.Bar(x=hd_multi, y=np.where(cond, max_qqq_multi, np.nan),
-            marker_color=bar_colors.get(color, 'rgba(0, 0, 0, 0.8)'),
-            showlegend=False,
-
-            marker_line_width=0.5,
-            marker_line_color='white', hovertemplate=get_color_hover(bar_colors.get(color, 'rgba(0, 0, 0, 0.8)'), cond)), secondary_y=False)
-
-    fig_multi.update_layout(
-        **COMMON_LAYOUT, 
-        height=480,
-        margin=dict(l=0, r=65, t=45, b=10),
-        showlegend=False,
-        barmode='overlay',
-        bargap=0
-    )
-    if initial_x_range_multi:
-        fig_multi.update_xaxes(range=initial_x_range_multi, type='category', **crosshair_xaxis())
-    else:
-        fig_multi.update_xaxes(type='category', **crosshair_xaxis())
-
-    fig_multi.update_yaxes(range=qqq_y_range, **crosshair_yaxis(), secondary_y=False, title_text="")
-    fig_multi.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-
-    fig_multi.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_multi.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_multi.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_multi, use_container_width=True, config=COMMON_CONFIG, key="tab5_multi_chart_v400")
-
-    # 지표 검증 결과
-    multi_conditions = {
-        f"**[빨강] 1단계 ({m_r}~{m_o-1}개)**": (cond_map[0][0], f"49개 저점 지표 중 {m_r}~{m_o-1}개 동시 감지"),
-        f"**[주황] 2단계 ({m_o}~{m_y-1}개)**": (cond_map[1][0], f"49개 저점 지표 중 {m_o}~{m_y-1}개 동시 감지"),
-        f"**[노랑] 3단계 ({m_y}~{m_g-1}개)**": (cond_map[2][0], f"49개 저점 지표 중 {m_y}~{m_g-1}개 동시 감지"),
-        f"**[초록] 4단계 ({m_g}~{m_s-1}개)**": (cond_map[3][0], f"49개 저점 지표 중 {m_g}~{m_s-1}개 동시 감지"),
-        f"**[하늘] 5단계 ({m_s}~{m_n-1}개)**": (cond_map[4][0], f"49개 저점 지표 중 {m_s}~{m_n-1}개 동시 감지"),
-        f"**[남색] 6단계 ({m_n}~{m_p-1}개)**": (cond_map[5][0], f"49개 저점 지표 중 {m_n}~{m_p-1}개 동시 감지"),
-        f"**[보라] 7단계 ({m_p}개 이상)**": (cond_map[6][0], f"49개 저점 지표 중 {m_p}개 이상 동시 감지"),
-        f"**종합감지(1단계이상)**": (df_multi['multi_count'] >= m_r, f"49개 저점 지표 중 {m_r}개 이상 동시 감지"),
-        f"**강력돌파(5단계이상)**": (df_multi['multi_count'] >= m_s, f"49개 저점 지표 중 {m_s}개 이상 동시 감지 (5~7단계)")
-    }
-    stats_multi = calculate_indicator_stats(df_multi, target_asset, multi_conditions)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_multi, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
-# [KR_DISABLED] def render_bottom_multi_kr():
-# [KR_DISABLED]     df_multi_kr = df_kr.copy()
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 보조 지표 계산 (임시비교 탭의 계산 방식과 100% 일치)
-# [KR_DISABLED]     ema12_c = df_multi_kr['KOSPI'].ewm(span=12, adjust=False).mean()
-# [KR_DISABLED]     ema26_c = df_multi_kr['KOSPI'].ewm(span=26, adjust=False).mean()
-# [KR_DISABLED]     df_multi_kr['MACD'] = ema12_c - ema26_c
-# [KR_DISABLED]     df_multi_kr['MACD_Signal'] = df_multi_kr['MACD'].ewm(span=9, adjust=False).mean()
-# [KR_DISABLED]     df_multi_kr['MACD_Hist'] = df_multi_kr['MACD'] - df_multi_kr['MACD_Signal']
-# [KR_DISABLED]     df_multi_kr['SKEW_Z'] = (df_multi_kr['SKEW'] - df_multi_kr['SKEW'].rolling(252).mean()) / (df_multi_kr['SKEW'].rolling(252).std() + 1e-5)
-# [KR_DISABLED] 
-# [KR_DISABLED]     # KOSPI Volume & Vol_Z
-# [KR_DISABLED]     _vol_kr = yf.download('^KS11', start="2020-01-01", progress=False)
-# [KR_DISABLED]     vol_data_kr = _vol_kr['Volume'] if not _vol_kr.empty and 'Volume' in _vol_kr.columns else pd.Series()
-# [KR_DISABLED]     if isinstance(vol_data_kr, pd.DataFrame): 
-# [KR_DISABLED]         vol_data_kr = vol_data_kr.iloc[:, 0]
-# [KR_DISABLED]     if hasattr(vol_data_kr.index, 'normalize'): vol_data_kr.index = vol_data_kr.index.normalize()
-# [KR_DISABLED]     df_multi_kr['Volume'] = vol_data_kr.reindex(df_multi_kr.index).ffill()
-# [KR_DISABLED]     df_multi_kr['Vol_Z'] = (df_multi_kr['Volume'] - df_multi_kr['Volume'].rolling(50).mean()) / (df_multi_kr['Volume'].rolling(50).std() + 1e-5)
-# [KR_DISABLED] 
-# [KR_DISABLED]     # Velocity, Accel, VVIX_Vel
-# [KR_DISABLED]     x_arr = np.arange(10)
-# [KR_DISABLED]     var_x = np.var(x_arr)
-# [KR_DISABLED]     def calc_slope(y):
-# [KR_DISABLED]         if len(y) < 10: return 0
-# [KR_DISABLED]         return np.cov(x_arr, y)[0,1] / var_x
-# [KR_DISABLED]     df_multi_kr['KOSPI_Slope10'] = df_multi_kr['KOSPI'].rolling(10).apply(calc_slope, raw=True)
-# [KR_DISABLED]     df_multi_kr['KOSPI_Vel'] = df_multi_kr['KOSPI'].pct_change(5)
-# [KR_DISABLED]     df_multi_kr['KOSPI_Accel'] = df_multi_kr['KOSPI_Vel'].diff(3)
-# [KR_DISABLED]     df_multi_kr['VVIX_Vel'] = df_multi_kr['VVIX'].diff(3)
-# [KR_DISABLED] 
-# [KR_DISABLED]     # RSI
-# [KR_DISABLED]     delta_comp = df_multi_kr['KOSPI'].diff()
-# [KR_DISABLED]     up_comp = delta_comp.clip(lower=0)
-# [KR_DISABLED]     down_comp = -1 * delta_comp.clip(upper=0)
-# [KR_DISABLED]     rs14_comp = up_comp.rolling(14).mean() / (down_comp.rolling(14).mean() + 1e-5)
-# [KR_DISABLED]     df_multi_kr['KOSPI_RSI14'] = 100 - (100 / (1 + rs14_comp))
-# [KR_DISABLED]     rs7_comp = up_comp.rolling(7).mean() / (down_comp.rolling(7).mean() + 1e-5)
-# [KR_DISABLED]     df_multi_kr['KOSPI_RSI7'] = 100 - (100 / (1 + rs7_comp))
-# [KR_DISABLED] 
-# [KR_DISABLED]     df_multi_kr['DD_Sq'] = df_multi_kr['KOSPI_DD'] ** 2
-# [KR_DISABLED]     df_multi_kr['FGI_Proxy'] = 100 - (df_multi_kr['VKOSPI'] / df_multi_kr['VKOSPI'].rolling(252).max() * 100)
-# [KR_DISABLED]     df_multi_kr['VKOSPI_Pct'] = (df_multi_kr['VKOSPI'] - df_multi_kr['VKOSPI'].rolling(252).min()) / (df_multi_kr['VKOSPI'].rolling(252).max() - df_multi_kr['VKOSPI'].rolling(252).min() + 1e-5)
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 슬로프합 보조 연산 (df_multi_kr에 슬로프5~70일합 연산)
-# [KR_DISABLED]     df_multi_s = df_multi_kr.copy().reset_index()
-# [KR_DISABLED]     df_multi_s.rename(columns={df_multi_s.columns[0]: 'Date'}, inplace=True)
-# [KR_DISABLED]     df_multi_s['Date'] = pd.to_datetime(df_multi_s['Date'])
-# [KR_DISABLED]     df_multi_s = df_multi_s.sort_values('Date').reset_index(drop=True)
-# [KR_DISABLED]     df_multi_s['슬로프'] = df_multi_s['KOSPI'].diff()
-# [KR_DISABLED]     sl_multi = df_multi_s['슬로프'].values
-# [KR_DISABLED] 
-# [KR_DISABLED]     df_multi_kr['슬로프5일합'] = slope_sum_lagged(sl_multi, 5)
-# [KR_DISABLED]     df_multi_kr['슬로프10일합'] = slope_sum_lagged(sl_multi, 10)
-# [KR_DISABLED]     df_multi_kr['슬로프20일합'] = slope_sum_lagged(sl_multi, 20)
-# [KR_DISABLED]     df_multi_kr['슬로프30일합'] = slope_sum_lagged(sl_multi, 30)
-# [KR_DISABLED]     df_multi_kr['슬로프40일합'] = slope_sum_lagged(sl_multi, 40)
-# [KR_DISABLED]     df_multi_kr['슬로프50일합'] = slope_sum_lagged(sl_multi, 50)
-# [KR_DISABLED]     df_multi_kr['슬로프60일합'] = slope_sum_lagged(sl_multi, 60)
-# [KR_DISABLED]     df_multi_kr['슬로프70일합'] = slope_sum_lagged(sl_multi, 70)
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 49개의 후보 지표 조건들을 KOSPI 및 연동된 글로벌 피처들을 활용한 조건식으로 정의
-# [KR_DISABLED]     all_conditions_kr = [
-# [KR_DISABLED]         (df_multi_kr['KOSPI_%B'] * (df_multi_kr['HYG_RSI'] / 100) <= 0.11) & (df_multi_kr['KOSPI_DD'] >= 0.038), 
-# [KR_DISABLED]         (((df_multi_kr['FearGreedIndex'] <= 18) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.045))) & (np.exp(df_multi_kr['TNX_ROC'] * 2) / (df_multi_kr['VKOSPI'] + 1e-10) <= 0.12)), 
-# [KR_DISABLED]         ((((df_multi_kr['FearGreedIndex'] - 50) / 20 if df_multi_kr['FearGreedIndex'].mean() != 50 else 0) + (df_multi_kr['KOSPI_RSI'] - 50) / 15 + (df_multi_kr['KOSPI_%B'] - 0.5) / 0.25 - df_multi_kr['VKOSPI_Z']) <= -1.5) & (df_multi_kr['KOSPI_DD'] >= 0.04), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_%B'] <= 0.22) & ((df_multi_kr['FearGreedIndex'] <= 18) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.045))) & (df_multi_kr['VKOSPI'] >= 22)), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_%B'] <= 0.18) & ((df_multi_kr['FearGreedIndex'] <= 22) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.045)))), 
-# [KR_DISABLED]         ((df_multi_kr['슬로프10일합'] <= -70) & (df_multi_kr['VKOSPI'] >= 20) & ((df_multi_kr['FearGreedIndex'] <= 20) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04)))), 
-# [KR_DISABLED]         ((df_multi_kr['슬로프40일합'] <= -130) & ((df_multi_kr['FearGreedIndex'] <= 20) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.045))) & (df_multi_kr['KOSPI_%B'] <= 0.16)), 
-# [KR_DISABLED]         ((df_multi_kr['HYG_RSI'] <= 38) & (df_multi_kr['VKOSPI'] >= 22) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         (((df_multi_kr['FearGreedIndex'] <= 22) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.045))) & (df_multi_kr['VKOSPI'] >= 20) & (df_multi_kr['HYG_RSI'] <= 38)), 
-# [KR_DISABLED]         ((df_multi_kr['슬로프5일합'] <= -30) & (df_multi_kr['KOSPI_RSI'] <= 40) & (df_multi_kr['VKOSPI'] >= 19) & (df_multi_kr['KOSPI_DD'] >= 0.035)), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_RSI7'] <= 33) & ((df_multi_kr['FearGreedIndex'] <= 26) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.035)))), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_RSI7'] <= 35) & ((df_multi_kr['FearGreedIndex'] <= 24) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.035)))), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_RSI7'] <= 37) & ((df_multi_kr['FearGreedIndex'] <= 24) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04)))), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_RSI7'] <= 39) & ((df_multi_kr['FearGreedIndex'] <= 24) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04)))), 
-# [KR_DISABLED]         ((df_multi_kr['VVIX_Z'] >= 1.2) & ((df_multi_kr['FearGreedIndex'] <= 26) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.035)))), 
-# [KR_DISABLED]         ((df_multi_kr['VVIX_Z'] >= 1.0) & ((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04)))), 
-# [KR_DISABLED]         ((df_multi_kr['VVIX_Pct'] >= 0.55) & ((df_multi_kr['FearGreedIndex'] <= 24) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04)))), 
-# [KR_DISABLED]         ((df_multi_kr['VVIX_Pct'] >= 0.55) & (df_multi_kr['KOSPI_RSI7'] <= 40) & (df_multi_kr['KOSPI_DD'] >= 0.035)), 
-# [KR_DISABLED]         (((df_multi_kr['FearGreedIndex'].diff(7) <= -6) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.035))) & (df_multi_kr['VKOSPI_Pct'] >= 0.65)),
-# [KR_DISABLED]         (((50 - df_multi_kr['FearGreedIndex']) * (2.0 - df_multi_kr['KOSPI_%B']) >= 12) & (df_multi_kr['VVIX_Pct'] >= 0.50) & (df_multi_kr['KOSPI_DD'] >= 0.035)), 
-# [KR_DISABLED]         (((45 - df_multi_kr['FearGreedIndex']) * (2.0 - df_multi_kr['KOSPI_%B']) >= 9) & (df_multi_kr['VVIX_Pct'] >= 0.50) & (df_multi_kr['KOSPI_DD'] >= 0.035)), 
-# [KR_DISABLED]         (((df_multi_kr['VVIX'] / (df_multi_kr['KOSPI_RSI7'] + 1e-5)) >= 2.0) & ((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         (((df_multi_kr['VKOSPI'] * df_multi_kr['VVIX'] / 1000) >= 1.2) & ((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.035))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         (((df_multi_kr['VKOSPI'] * df_multi_kr['VVIX'] / 1000) >= 1.2) & ((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.03)), 
-# [KR_DISABLED]         (((45 - df_multi_kr['FearGreedIndex']) * (2.0 - df_multi_kr['KOSPI_%B']) >= 10) & (df_multi_kr['VVIX_Pct'] >= 0.50) & (df_multi_kr['KOSPI_DD'] >= 0.035)), 
-# [KR_DISABLED]         (((40 - df_multi_kr['FearGreedIndex']) * (2.0 - df_multi_kr['KOSPI_%B']) >= 8) & (df_multi_kr['VVIX_Pct'] >= 0.50) & (df_multi_kr['KOSPI_DD'] >= 0.035)), 
-# [KR_DISABLED]         (((50 - df_multi_kr['FearGreedIndex']) * (2.0 - df_multi_kr['KOSPI_%B']) >= 12) & (df_multi_kr['VVIX_Pct'] >= 0.60) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         ((np.log(np.maximum(df_multi_kr['VVIX_Z'] + 5.0, 1e-5)) * df_multi_kr['VKOSPI_Pct'] >= 0.6) & ((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_%B'] <= 0.30)), 
-# [KR_DISABLED]         ((((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & np.exp(df_multi_kr['TNX_ROC'] * 3) <= 52) & (df_multi_kr['KOSPI_RSI7'] <= 40) & (df_multi_kr['VKOSPI_Pct'] >= 0.60)), 
-# [KR_DISABLED]         (((df_multi_kr['VVIX'] / (df_multi_kr['KOSPI_RSI7'] + 1e-5)) >= 1.6) & ((df_multi_kr['FearGreedIndex'] <= 32) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         (((df_multi_kr['VVIX'] / (df_multi_kr['KOSPI_RSI7'] + 1e-5)) >= 1.4) & ((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_%B'] <= 0.30) & (df_multi_kr['KOSPI_RSI7'] <= 40) & ((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['VKOSPI_Pct'] >= 0.50) & (df_multi_kr['VVIX_Pct'] >= 0.50)), 
-# [KR_DISABLED]         ((100 / (df_multi_kr['KOSPI_RSI7'] + 1e-5) + df_multi_kr['K_DD_Pct'] * 3 >= 4.5) & (df_multi_kr['FGI_Pct'] <= 0.40) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         ((100 / (df_multi_kr['KOSPI_RSI7'] + 1e-5) + df_multi_kr['K_DD_Pct'] * 4 >= 5.5) & (df_multi_kr['FGI_Pct'] <= 0.40) & (df_multi_kr['KOSPI_DD'] >= 0.045)), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_%B'] <= 0.32) & (df_multi_kr['KOSPI_RSI7'] <= 44) & ((df_multi_kr['FearGreedIndex'] <= 28) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['VKOSPI_Pct'] >= 0.50) & (df_multi_kr['VVIX_Pct'] >= 0.50)), 
-# [KR_DISABLED]         (((50 - df_multi_kr['FearGreedIndex']) * (2.5 - df_multi_kr['KOSPI_%B'] * 1.5) >= 16) & (df_multi_kr['VVIX_Pct'] >= 0.50) & (df_multi_kr['K_DD_Pct'] >= 0.50) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         (((55 - df_multi_kr['FearGreedIndex']) * (2.5 - df_multi_kr['KOSPI_%B'] * 1.5) >= 20) & (df_multi_kr['VVIX_Pct'] >= 0.50) & (df_multi_kr['K_DD_Pct'] >= 0.40) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         ((df_multi_kr['VKOSPI_Z'] * df_multi_kr['VVIX_Z'] >= 0.6) & ((df_multi_kr['FearGreedIndex'] <= 26) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         ((df_multi_kr['VKOSPI_Z'] * df_multi_kr['VVIX_Z'] >= 0.9) & ((df_multi_kr['FearGreedIndex'] <= 26) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         (((df_multi_kr['VVIX'] / (df_multi_kr['KOSPI_RSI7'] + 1e-5)) >= 1.4) & ((df_multi_kr['FearGreedIndex'] <= 36) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         (((df_multi_kr['VVIX'] / (df_multi_kr['KOSPI_RSI7'] + 1e-5)) >= 1.6) & ((df_multi_kr['FearGreedIndex'] <= 42) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_%B'] <= 0.38) & (df_multi_kr['KOSPI_RSI7'] <= 48) & ((df_multi_kr['FearGreedIndex'] <= 36) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['VKOSPI_Pct'] >= 0.40) & (df_multi_kr['VVIX_Pct'] >= 0.40)), 
-# [KR_DISABLED]         ((140 / (df_multi_kr['KOSPI_RSI7'] + 1e-5) + df_multi_kr['K_DD_Pct'] * 2 >= 2.8) & (df_multi_kr['FGI_Pct'] <= 0.45) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         ((df_multi_kr['KOSPI_%B'] <= 0.36) & (df_multi_kr['KOSPI_RSI7'] <= 48) & ((df_multi_kr['FearGreedIndex'] <= 38) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['VKOSPI_Pct'] >= 0.40) & (df_multi_kr['VVIX_Pct'] >= 0.40)), 
-# [KR_DISABLED]         ((100 / (df_multi_kr['KOSPI_RSI7'] + 1e-5) + df_multi_kr['K_DD_Pct'] * 2 >= 2.8) & (df_multi_kr['FGI_Pct'] <= 0.45) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         (((75 - df_multi_kr['FearGreedIndex']) * (2.5 - df_multi_kr['KOSPI_%B'] * 1.5) >= 20) & (df_multi_kr['VVIX_Pct'] >= 0.32) & (df_multi_kr['K_DD_Pct'] >= 0.32) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         (((70 - df_multi_kr['FearGreedIndex']) * (2.5 - df_multi_kr['KOSPI_%B'] * 1.5) >= 16) & (df_multi_kr['VVIX_Pct'] >= 0.32) & (df_multi_kr['K_DD_Pct'] >= 0.32) & (df_multi_kr['KOSPI_DD'] >= 0.04)), 
-# [KR_DISABLED]         ((df_multi_kr['VKOSPI_Z'] * df_multi_kr['VVIX_Z'] >= 0.38) & ((df_multi_kr['FearGreedIndex'] <= 32) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025)), 
-# [KR_DISABLED]         ((df_multi_kr['VKOSPI_Z'] * df_multi_kr['VVIX_Z'] >= 0.45) & ((df_multi_kr['FearGreedIndex'] <= 32) | ((df_multi_kr['FearGreedIndex'] == 50) & (df_multi_kr['KOSPI_DD'] >= 0.04))) & (df_multi_kr['KOSPI_DD'] >= 0.025))  
-# [KR_DISABLED]     ]
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 합산(개수 세기)
-# [KR_DISABLED]     df_multi_kr['multi_count'] = sum(cond.fillna(False).astype(int) for cond in all_conditions_kr)
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 날짜 범위 설정 (기간 필터링)
-# [KR_DISABLED]     if active_period_days:
-# [KR_DISABLED]         target_date_multi_kr = datetime.date.today() - datetime.timedelta(days=active_period_days)
-# [KR_DISABLED]         detected_indices_kr = [i for i, d in enumerate(df_multi_kr.index) if d >= pd.to_datetime(target_date_multi_kr)]
-# [KR_DISABLED]         initial_x_range_multi_kr = [detected_indices_kr[0], len(df_multi_kr.index) - 1] if detected_indices_kr else None
-# [KR_DISABLED]         if detected_indices_kr:
-# [KR_DISABLED]             kospi_1y_multi = df_multi_kr['KOSPI'].iloc[detected_indices_kr[0]:]
-# [KR_DISABLED]             k_min, k_max = float(kospi_1y_multi.min()), float(kospi_1y_multi.max())
-# [KR_DISABLED]             kospi_y_range = [k_min * 0.95, k_max * 1.05]
-# [KR_DISABLED]         else:
-# [KR_DISABLED]             kospi_y_range = [float(df_multi_kr['KOSPI'].min()) * 0.95, float(df_multi_kr['KOSPI'].max()) * 1.05]
-# [KR_DISABLED]     else:
-# [KR_DISABLED]         initial_x_range_multi_kr = None
-# [KR_DISABLED]         k_min, k_max = float(df_multi_kr['KOSPI'].min()), float(df_multi_kr['KOSPI'].max())
-# [KR_DISABLED]         kospi_y_range = [k_min * 0.95, k_max * 1.05]
-# [KR_DISABLED] 
-# [KR_DISABLED]     max_kospi_multi = float(df_multi_kr['KOSPI'].max()) * 1.2
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 색상 매핑
-# [KR_DISABLED]     cond_map_kr = [
-# [KR_DISABLED]         ((df_multi_kr['multi_count'] >= 1) & (df_multi_kr['multi_count'] <= 7), '#D50000', '1~7개 감지'), # 빨간색
-# [KR_DISABLED]         ((df_multi_kr['multi_count'] >= 8) & (df_multi_kr['multi_count'] <= 14), '#EF6C00', '8~14개 감지'), 
-# [KR_DISABLED]         ((df_multi_kr['multi_count'] >= 15) & (df_multi_kr['multi_count'] <= 21), '#FBC02D', '15~21개 감지'), 
-# [KR_DISABLED]         ((df_multi_kr['multi_count'] >= 22) & (df_multi_kr['multi_count'] <= 28), '#4CAF50', '22~28개 감지'), 
-# [KR_DISABLED]         ((df_multi_kr['multi_count'] >= 29) & (df_multi_kr['multi_count'] <= 35), '#81D4FA', '29~35개 감지'), 
-# [KR_DISABLED]         ((df_multi_kr['multi_count'] >= 36) & (df_multi_kr['multi_count'] <= 42), '#283593', '36~42개 감지'), 
-# [KR_DISABLED]         ((df_multi_kr['multi_count'] >= 43) & (df_multi_kr['multi_count'] <= 49), '#9C27B0', '43~49개 감지'), 
-# [KR_DISABLED]     ]
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 표 생성을 위한 데이터 준비 (최근 100개)
-# [KR_DISABLED]     df_sig_kr = df_multi_kr[df_multi_kr['multi_count'] >= 1].sort_index(ascending=False).head(100)
-# [KR_DISABLED] 
-# [KR_DISABLED]     if not df_sig_kr.empty:
-# [KR_DISABLED]         dates_row_tm_kr = []
-# [KR_DISABLED]         counts_row_tm_kr = []
-# [KR_DISABLED]         for dt in df_sig_kr.index:
-# [KR_DISABLED]             cnt = df_sig_kr.loc[dt, 'multi_count']
-# [KR_DISABLED]             bg_color = '#D50000' if cnt <= 7 else '#EF6C00' if cnt <= 14 else '#FBC02D' if cnt <= 21 else '#4CAF50' if cnt <= 28 else '#81D4FA' if cnt <= 35 else '#283593' if cnt <= 42 else '#9C27B0'
-# [KR_DISABLED]             TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;"
-# [KR_DISABLED]             dates_row_tm_kr.append(f"<td style='background:{bg_color};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-# [KR_DISABLED]             counts_row_tm_kr.append(f"<td style='color:black;font-weight:bold;{TD_SIG}'>{cnt}개</td>")
-# [KR_DISABLED] 
-# [KR_DISABLED]         _multi_html_kr = f"""
-# [KR_DISABLED]         <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-# [KR_DISABLED]         <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 49지표 저점 감지 신호 (최근 100개)</span>
-# [KR_DISABLED]         <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-# [KR_DISABLED]             <tr>
-# [KR_DISABLED]                 <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-# [KR_DISABLED]                 {"".join(dates_row_tm_kr)}
-# [KR_DISABLED]             </tr>
-# [KR_DISABLED]             <tr>
-# [KR_DISABLED]                 <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>갯수</th>
-# [KR_DISABLED]                 {"".join(counts_row_tm_kr)}
-# [KR_DISABLED]             </tr>
-# [KR_DISABLED]         </table>
-# [KR_DISABLED]         </div>
-# [KR_DISABLED]         """
-# [KR_DISABLED]         st.session_state['summary_kr_low_4_multi'] = _multi_html_kr
-# [KR_DISABLED]         st.markdown(_multi_html_kr, unsafe_allow_html=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_multi_kr = make_subplots(specs=[[{"secondary_y": True}]])
-# [KR_DISABLED]     hd_multi_kr = [fmt_date_kor(d) for d in df_multi_kr.index]
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_multi_kr.add_trace(go.Scatter(x=hd_multi_kr, y=df_multi_kr['KOSPI'], name='KOSPI 가격', mode='lines+markers',
-# [KR_DISABLED]         line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-# [KR_DISABLED]         marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-# [KR_DISABLED]         hovertemplate='KOSPI: %{y:.2f}<extra></extra>'), secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]     bar_colors_kr = {
-# [KR_DISABLED]         '#D50000': 'rgba(213, 0, 0, 1.0)',
-# [KR_DISABLED]         '#EF6C00': 'rgba(239, 108, 0, 1.0)',
-# [KR_DISABLED]         '#FBC02D': 'rgba(251, 192, 45, 1.0)',
-# [KR_DISABLED]         '#4CAF50': 'rgba(76, 175, 80, 1.0)',
-# [KR_DISABLED]         '#81D4FA': 'rgba(129, 212, 250, 1.0)',
-# [KR_DISABLED]         '#283593': 'rgba(40, 53, 147, 1.0)',
-# [KR_DISABLED]         '#9C27B0': 'rgba(156, 39, 176, 1.0)'
-# [KR_DISABLED]     }
-# [KR_DISABLED]     for cond, color, label in cond_map_kr:
-# [KR_DISABLED]         fig_multi_kr.add_trace(go.Bar(x=hd_multi_kr, y=np.where(cond, max_kospi_multi, np.nan),
-# [KR_DISABLED]             marker_color=bar_colors_kr.get(color, 'rgba(0, 0, 0, 0.8)'),
-# [KR_DISABLED]             showlegend=False,
-# [KR_DISABLED] 
-# [KR_DISABLED]             marker_line_width=0.5,
-# [KR_DISABLED]             marker_line_color='white', hovertemplate=get_color_hover(bar_colors_kr.get(color, 'rgba(0, 0, 0, 0.8)'), cond)), secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_multi_kr.update_layout(
-# [KR_DISABLED]         **COMMON_LAYOUT, 
-# [KR_DISABLED]         height=480,
-# [KR_DISABLED]         margin=dict(l=0, r=65, t=45, b=10),
-# [KR_DISABLED]         showlegend=False,
-# [KR_DISABLED]         barmode='overlay',
-# [KR_DISABLED]         bargap=0
-# [KR_DISABLED]     )
-# [KR_DISABLED]     if initial_x_range_multi_kr:
-# [KR_DISABLED]         fig_multi_kr.update_xaxes(range=initial_x_range_multi_kr, type='category', **crosshair_xaxis())
-# [KR_DISABLED]     else:
-# [KR_DISABLED]         fig_multi_kr.update_xaxes(type='category', **crosshair_xaxis())
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_multi_kr.update_yaxes(range=kospi_y_range, **crosshair_yaxis(), secondary_y=False, title_text="")
-# [KR_DISABLED]     fig_multi_kr.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]     fig_multi_kr.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]     fig_multi_kr.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]     fig_multi_kr.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-# [KR_DISABLED]     st.plotly_chart(fig_multi_kr, use_container_width=True, config=COMMON_CONFIG, key="tab5_multi_chart_kr_v400")
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 지표 검증 결과
-# [KR_DISABLED]     multi_conditions_kr = {
-# [KR_DISABLED]         "**빨간색**": (cond_map_kr[0][0], cond_map_kr[0][2]),
-# [KR_DISABLED]         "**주황색**": (cond_map_kr[1][0], cond_map_kr[1][2]),
-# [KR_DISABLED]         "**노란색**": (cond_map_kr[2][0], cond_map_kr[2][2]),
-# [KR_DISABLED]         "**초록색**": (cond_map_kr[3][0], cond_map_kr[3][2]),
-# [KR_DISABLED]         "**하늘색**": (cond_map_kr[4][0], cond_map_kr[4][2]),
-# [KR_DISABLED]         "**남색**":   (cond_map_kr[5][0], cond_map_kr[5][2]),
-# [KR_DISABLED]         "**보라색**": (cond_map_kr[6][0], cond_map_kr[6][2]),
-# [KR_DISABLED]     }
-# [KR_DISABLED]     stats_multi_kr = calculate_indicator_stats(df_multi_kr, 'KOSPI', multi_conditions_kr)
-# [KR_DISABLED]     st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-# [KR_DISABLED]     render_stats_table(stats_multi_kr, "지표검증결과 (2018.01 ~ 현재 KOSPI 저점 대비 실시간 자동 업데이트)")
+    _render_unified_multi_tab(df, "QQQ", "bottom", SUITE_QQQ_BOT, "tab5_multi_chart_v500_qqq")
 
 
 def render_bottom_unified_us():
-    target_asset = "QQQ"
-    with st.spinner("통합지표 데이터를 계산 중입니다..."):
-        df_pre = df.copy()
-        bottom_ma_valid = df_pre['qqq_bottom_ma_filter'].fillna(False) if 'qqq_bottom_ma_filter' in df_pre.columns else pd.Series(True, index=df_pre.index)
-        c_all_1 = (df_pre['c_all_1'] if 'c_all_1' in df_pre.columns else pd.Series(False, index=df_pre.index)) & bottom_ma_valid
-        c2_2 = (df_pre['c2_2'] if 'c2_2' in df_pre.columns else pd.Series(False, index=df_pre.index)) & bottom_ma_valid
-        c4_2 = (df_pre['c4_2'] if 'c4_2' in df_pre.columns else pd.Series(False, index=df_pre.index)) & bottom_ma_valid
-        c_or_final = (df_pre['c_or_final'] if 'c_or_final' in df_pre.columns else pd.Series(False, index=df_pre.index)) & bottom_ma_valid
-
-    triggered_dates = df_pre[c_or_final].index.sort_values(ascending=False)
-    recent_100 = triggered_dates[:100]
-    if len(recent_100) > 0:
-        dates_row = ""
-        for dt in recent_100:
-            dates_row += f"<td style='background:#9C27B0;color:white;font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>"
-
-        table_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 3대 기발한 아이디어 감지 신호 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-            <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-                {dates_row}
-            </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_5_unified'] = table_html
-        st.markdown(table_html, unsafe_allow_html=True)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-
-    pre_conditions = {
-        "**최종 3대 통합 괴물지표 (OR)**": (c_or_final, '3대 조건 중 1개 이상 충족 (10~70MA 하회 필터 적용)'),
-        "1. 4종 통합(AND)": (c_all_1, '(SKEW_Z>0.5|HYG_RSI<=25) & MACD_Hist<-1&Slope10<-1 & DD>=6%&FGI<=15 & DD>=5%&RSI<=45'),
-        "2. 물리학적 에너지 역전 법칙": (c2_2, '투매 운동에너지(KE*20) > 공포 위치에너지(PE) & Vol_Z>0.1 & %B<=0.10'),
-        "3. 푸리에 변환 모방 위상 천이": (c4_2, 'FGI<=40 & DD>=9% & %B<=0.02 & 5일속도<=-3.5% (위상 반전)'),
-    }
-
-    df_pre_plot = df_pre.copy()
-    initial_x_range = None
-    qqq_y_range = None
-    if not df_pre_plot.empty:
-        if active_period_days:
-            target_date = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
-            detected_indices = [i for i, d in enumerate(df_pre_plot.index) if d >= target_date]
-            if detected_indices:
-                initial_x_range = [detected_indices[0], len(df_pre_plot) - 1]
-                sub_q = df_pre_plot['QQQ'].iloc[detected_indices[0]:]
-                qqq_y_range = [float(sub_q.min()) * 0.95, float(sub_q.max()) * 1.05]
-        if qqq_y_range is None:
-            qqq_y_range = [float(df_pre_plot['QQQ'].min()) * 0.95, float(df_pre_plot['QQQ'].max()) * 1.05]
-
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-
-    fig_pre = make_subplots(specs=[[{"secondary_y": True}]])
-    hd_pre = [fmt_date_kor(d) for d in df_pre_plot.index]
-
-    add_ma_lines_to_chart(fig_pre, df_pre_plot, 'QQQ', hd_pre, secondary_y=False)
-    fig_pre.add_trace(go.Scatter(
-        x=hd_pre, y=df_pre_plot['QQQ'], name=f'{target_asset} 가격', mode='lines+markers',
-        line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-        marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-        hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-    ), secondary_y=False)
-
-    fig_pre.add_trace(go.Bar(x=hd_pre, y=np.where(c_or_final.reindex(df_pre_plot.index), qqq_y_range[1], np.nan), name='통합 감지 신호 (OR)',
-        marker_color='rgba(156, 39, 176, 1.0)',
-        marker_line_width=0.5,
-        marker_line_color='white',
-        hovertemplate=get_color_hover('rgba(156, 39, 176, 1.0)', (c_or_final.reindex(df_pre_plot.index).astype(int) * qqq_y_range[1] > 0))), secondary_y=False)
-
-    fig_pre.update_layout(
-        **COMMON_LAYOUT,
-        height=480,
-        margin=dict(l=0, r=65, t=10, b=10),
-        showlegend=False
-    )
-    fig_pre.update_xaxes(type='category', categoryorder='array', categoryarray=hd_pre, **crosshair_xaxis())
-    if initial_x_range:
-        fig_pre.update_xaxes(range=initial_x_range)
-
-    fig_pre.update_yaxes(title_text="", range=qqq_y_range, **crosshair_yaxis(), secondary_y=False)
-    fig_pre.update_yaxes(range=[0, 1.2], showticklabels=False, showgrid=False, secondary_y=True)
-
-    fig_pre.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_pre.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_pre.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_pre, use_container_width=True, config=COMMON_CONFIG, key="pre_chart_final_or_v400")
-
-    stats_pre = calculate_indicator_stats(df_pre, target_asset, pre_conditions)
-    render_stats_table(stats_pre, f"통합지표 통합 검증 결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
-# [KR_DISABLED] def render_bottom_unified_kr():
-# [KR_DISABLED]     with st.spinner("통합지표 데이터를 계산 중입니다..."):
-# [KR_DISABLED]         df_pre_kr = df_kr.copy()
-# [KR_DISABLED]         c_all_1 = df_pre_kr['c_all_1_kr'] if 'c_all_1_kr' in df_pre_kr.columns else pd.Series(False, index=df_pre_kr.index)
-# [KR_DISABLED]         c2_2 = df_pre_kr['c2_2_kr'] if 'c2_2_kr' in df_pre_kr.columns else pd.Series(False, index=df_pre_kr.index)
-# [KR_DISABLED]         c4_2 = df_pre_kr['c4_2_kr'] if 'c4_2_kr' in df_pre_kr.columns else pd.Series(False, index=df_pre_kr.index)
-# [KR_DISABLED]         c_or_final = df_pre_kr['c_or_final_kr'] if 'c_or_final_kr' in df_pre_kr.columns else pd.Series(False, index=df_pre_kr.index)
-# [KR_DISABLED] 
-# [KR_DISABLED]         triggered_dates = df_pre_kr[c_or_final].index.sort_values(ascending=False)
-# [KR_DISABLED]         recent_100 = triggered_dates[:100]
-# [KR_DISABLED]         if len(recent_100) > 0:
-# [KR_DISABLED]             dates_row = ""
-# [KR_DISABLED]             for dt in recent_100:
-# [KR_DISABLED]                 dates_row += f"<td style='background:#9C27B0;color:white;font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>"
-# [KR_DISABLED] 
-# [KR_DISABLED]             table_html = f"""
-# [KR_DISABLED]             <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-# [KR_DISABLED]             <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 통합지표 저점 감지 신호 (최근 100개)</span>
-# [KR_DISABLED]             <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-# [KR_DISABLED]                 <tr>
-# [KR_DISABLED]                     <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-# [KR_DISABLED]                     {dates_row}
-# [KR_DISABLED]                 </tr>
-# [KR_DISABLED]             </table>
-# [KR_DISABLED]             </div>
-# [KR_DISABLED]             """
-# [KR_DISABLED]             st.session_state['summary_kr_low_5_unified'] = table_html
-# [KR_DISABLED]             st.markdown(table_html, unsafe_allow_html=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]         pre_conditions_kr = {
-# [KR_DISABLED]             "**최종 3대 통합 괴물지표 (OR)**": (c_or_final, "4종 통합(AND), 물리학적 에너지, 푸리에 변환 중 하나 이상 저점 신호 감지"),
-# [KR_DISABLED]             "4종 통합(AND)": (c_all_1, "매크로/마이크로, 유동성/심리, 중력/변동성, 옵션/금리/기술적 4개 조건 모두 만족"),
-# [KR_DISABLED]             "물리학적 에너지 역전 법칙": (c2_2, "Vol_Z기반 KOSPI 운동에너지가 VKOSPI & KOSPI_DD기반 위치에너지 이상으로 과도 분출"),
-# [KR_DISABLED]             "푸리에 변환 모방 위상 천이": (c4_2, "한국 FGI Proxy 기반 위상 주기함수 주기 반전 구간 & KOSPI 하강 속도 & VKOSPI 급등 동시 만족"),
-# [KR_DISABLED]     }
-# [KR_DISABLED] 
-# [KR_DISABLED]         df_pre_plot = df_pre_kr.copy()
-# [KR_DISABLED]     initial_x_range = None
-# [KR_DISABLED]     kospi_y_range = None
-# [KR_DISABLED]     if not df_pre_plot.empty:
-# [KR_DISABLED]         if active_period_days:
-# [KR_DISABLED]             target_date = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
-# [KR_DISABLED]             detected_indices = [i for i, d in enumerate(df_pre_plot.index) if d >= target_date]
-# [KR_DISABLED]             if detected_indices:
-# [KR_DISABLED]                 initial_x_range = [detected_indices[0], len(df_pre_plot) - 1]
-# [KR_DISABLED]                 sub_q = df_pre_plot['KOSPI'].iloc[detected_indices[0]:]
-# [KR_DISABLED]                 kospi_y_range = [float(sub_q.min()) * 0.95, float(sub_q.max()) * 1.05]
-# [KR_DISABLED]         if kospi_y_range is None:
-# [KR_DISABLED]             kospi_y_range = [float(df_pre_plot['KOSPI'].min()) * 0.95, float(df_pre_plot['KOSPI'].max()) * 1.05]
-# [KR_DISABLED] 
-# [KR_DISABLED]         st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_pre = make_subplots(specs=[[{"secondary_y": True}]])
-# [KR_DISABLED]         hd_pre = [fmt_date_kor(d) for d in df_pre_plot.index]
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_pre.add_trace(go.Scatter(
-# [KR_DISABLED]             x=hd_pre, y=df_pre_plot['KOSPI'], name='KOSPI 가격', mode='lines+markers',
-# [KR_DISABLED]             line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-# [KR_DISABLED]             marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-# [KR_DISABLED]             hovertemplate='KOSPI: %{y:.2f}<extra></extra>'
-# [KR_DISABLED]         ), secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_pre.add_trace(go.Bar(x=hd_pre, y=np.where(c_or_final.reindex(df_pre_plot.index), (kospi_y_range[1] if kospi_y_range else 3000), np.nan), name='통합 감지 신호 (OR)',
-# [KR_DISABLED]             marker_color='rgba(156, 39, 176, 1.0)',
-# [KR_DISABLED]             marker_line_width=0.5,
-# [KR_DISABLED]             marker_line_color='white',
-# [KR_DISABLED]             hovertemplate=get_color_hover('rgba(156, 39, 176, 1.0)', (c_or_final.reindex(df_pre_plot.index).astype(int) * (kospi_y_range[1] if kospi_y_range else 3000) > 0))), secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_pre.update_layout(
-# [KR_DISABLED]             **COMMON_LAYOUT,
-# [KR_DISABLED]             height=480,
-# [KR_DISABLED]             margin=dict(l=0, r=65, t=10, b=10),
-# [KR_DISABLED]             showlegend=False
-# [KR_DISABLED]         )
-# [KR_DISABLED]         fig_pre.update_xaxes(type='category', categoryorder='array', categoryarray=hd_pre, **crosshair_xaxis())
-# [KR_DISABLED]         if initial_x_range:
-# [KR_DISABLED]             fig_pre.update_xaxes(range=initial_x_range)
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_pre.update_yaxes(title_text="", range=kospi_y_range, **crosshair_yaxis(), secondary_y=False)
-# [KR_DISABLED]         fig_pre.update_yaxes(range=[0, 1.2], showticklabels=False, showgrid=False, secondary_y=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_pre.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]         fig_pre.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]         fig_pre.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-# [KR_DISABLED]         st.plotly_chart(fig_pre, use_container_width=True, config=COMMON_CONFIG, key="pre_chart_final_or_kr_v400")
-# [KR_DISABLED] 
-# [KR_DISABLED]         stats_pre_kr = calculate_indicator_stats(df_pre_kr, 'KOSPI', pre_conditions_kr)
-# [KR_DISABLED]         render_stats_table(stats_pre_kr, "통합지표 통합 검증 결과 (2018.01 ~ 현재 KOSPI 저점 대비 실시간 자동 업데이트)")
+    _render_unified_combo_tab(df, "QQQ", "bottom", SUITE_QQQ_BOT, "pre_chart_final_or_v500_qqq")
 
 
 def render_bottom_angle_us():
-    target_asset = "QQQ"
-    SLOPE_BOTTOM_CHARTS_TEST = [
-        (2, 10, '테스트_슬로프10일합', -15.0),
-        (3, 20, '테스트_슬로프20일합', -17.6),
-        (4, 30, '테스트_슬로프30일합', -17.7),
-        (5, 40, '테스트_슬로프40일합', -21.2),
-        (6, 50, '테스트_슬로프50일합', -38.5),
-        (7, 60, '테스트_슬로프60일합', -38.7),
-        (8, 70, '테스트_슬로프70일합', -39.0),
-    ]
-
-    # 동시 감지 갯수 계산 및 저장 (10~70MA 하회 조건 적용)
-    bottom_ma_valid = df['qqq_bottom_ma_filter'].fillna(False) if 'qqq_bottom_ma_filter' in df.columns else pd.Series(True, index=df.index)
-    angle_detect_count = sum(((df[sfc] <= thresh) & bottom_ma_valid).astype(int) for _, _, sfc, thresh in SLOPE_BOTTOM_CHARTS_TEST if sfc in df.columns)
-    df['angle_detect_count'] = angle_detect_count
-    df['qqq_bottom_angle_flag'] = (df['angle_detect_count'] >= 1)
-
-    # 하한 돌파 신호 감지표
-    all_low_ang = []
-    for _, days_t, sfc, thresh in SLOPE_BOTTOM_CHARTS_TEST:
-        if sfc in df.columns:
-            _cond_ang = (df[sfc] <= thresh) & bottom_ma_valid
-            all_low_ang.extend(df[_cond_ang].index.tolist())
-    dc_low_ang = Counter(all_low_ang)
-    parent_dates_sl_test = sorted(list(set(all_low_ang)), reverse=True)
-
-    # 7단계 분위수 임계값 (단일 감지 기준 1~7 고정)
-    sl_r, sl_o, sl_y, sl_g, sl_s, sl_n, sl_p = 1, 2, 3, 4, 5, 6, 7
-
-    if parent_dates_sl_test:
-        r100_sl_test = parent_dates_sl_test[:100]
-        dates_row_sl_test = []
-        counts_row_sl_test = []
-        for dt in r100_sl_test:
-            cnt = dc_low_ang.get(dt, 1)
-            bg = '#9C27B0' if cnt >= sl_p else '#283593' if cnt >= sl_n else '#81D4FA' if cnt >= sl_s else '#4CAF50' if cnt >= sl_g else '#FBC02D' if cnt >= sl_y else '#EF6C00' if cnt >= sl_o else '#D50000'
-            fg = "#FFF"
-            dates_row_sl_test.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-
-            detected_items = []
-            for _, days, sc_col, th in SLOPE_BOTTOM_CHARTS_TEST:
-                if sc_col in df.columns and dt in df.index and df.loc[dt, sc_col] <= th:
-                    val_diff_pct = (th - df.loc[dt, sc_col]) / abs(th)
-                    if 0.0 <= val_diff_pct <= 0.15:
-                        color = '#4CAF50'
-                    elif 0.15 < val_diff_pct <= 0.30:
-                        color = '#FBC02D'
-                    elif 0.30 < val_diff_pct <= 0.45:
-                        color = '#D50000'
-                    else:
-                        color = '#595959'
-                    detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-                else:
-                    detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-
-            val_str = "<br>".join(detected_items)
-            counts_row_sl_test.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-
-        _angle_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 종합 최근 이탈 신호 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-             <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-                {"".join(dates_row_sl_test)}
-             </tr>
-             <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>이탈</th>
-                {"".join(counts_row_sl_test)}
-             </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_3_slope_angle'] = _angle_html
-        st.markdown(_angle_html, unsafe_allow_html=True)
-
-
-    hd_df = [fmt_date_kor(d) for d in df.index]
-    bottom_slope_options_test = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-    selected_bottom_slopes_test = ["슬로프통합"]
-
-    if not selected_bottom_slopes_test:
-        st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-    else:
-        num_charts_test = len(selected_bottom_slopes_test)
-        fig_dsi_test = make_subplots(rows=num_charts_test, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, num_charts_test * 480), 4) if num_charts_test > 1 else 0.0),
-            subplot_titles=tuple(selected_bottom_slopes_test),
-            specs=[[{"secondary_y": True}]]*num_charts_test)
-
-        chart_info_map_test = {
-            10: ('테스트_슬로프10일합', -15.0),
-            20: ('테스트_슬로프20일합', -17.6),
-            30: ('테스트_슬로프30일합', -17.7),
-            40: ('테스트_슬로프40일합', -21.2),
-            50: ('테스트_슬로프50일합', -38.5),
-            60: ('테스트_슬로프60일합', -38.7),
-            70: ('테스트_슬로프70일합', -39.0),
-    }
-
-        for idx, choice in enumerate(selected_bottom_slopes_test):
-            row_i = idx + 1
-            sf = (idx == 0)
-
-            if choice == "슬로프통합":
-                add_ma_lines_to_chart(fig_dsi_test, df, 'QQQ', hd_df, row=row_i, col=1, secondary_y=False)
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=df['QQQ'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='qqq',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-
-                detect_levels_test = [
-                    ((df['angle_detect_count'] >= sl_r) & (df['angle_detect_count'] < sl_o), 'rgba(213, 0, 0, 1.0)'),
-                    ((df['angle_detect_count'] >= sl_o) & (df['angle_detect_count'] < sl_y), 'rgba(239, 108, 0, 1.0)'),
-                    ((df['angle_detect_count'] >= sl_y) & (df['angle_detect_count'] < sl_g), 'rgba(251, 192, 45, 1.0)'),
-                    ((df['angle_detect_count'] >= sl_g) & (df['angle_detect_count'] < sl_s), 'rgba(76, 175, 80, 1.0)'),
-                    ((df['angle_detect_count'] >= sl_s) & (df['angle_detect_count'] < sl_n), 'rgba(129, 212, 250, 1.0)'),
-                    ((df['angle_detect_count'] >= sl_n) & (df['angle_detect_count'] < sl_p), 'rgba(40, 53, 147, 1.0)'),
-                    ((df['angle_detect_count'] >= sl_p), 'rgba(156, 39, 176, 1.0)'),
-                ]
-                for cond_bar, bar_color in detect_levels_test:
-                    fig_dsi_test.add_trace(go.Bar(x=hd_df,
-                        y=np.where(cond_bar, float(df['QQQ'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False,
-                        marker_line_width=0.5,
-                        marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-
-            else:
-                days = int(choice.replace("일합", ""))
-                sc, thresh = chart_info_map_test[days]
-
-                add_ma_lines_to_chart(fig_dsi_test, df, 'QQQ', hd_df, row=row_i, col=1, secondary_y=False)
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=df['QQQ'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='qqq',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=df[sc],name=f'테스트슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'테스트슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=[-thresh]*len(hd_df),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=[thresh]*len(hd_df),name='하한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='lower',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-
-                # 초과 비율(%)에 따른 막대 그래프 렌더링 (0% 초과부터 표시)
-                diff_pct = (thresh - df[sc]) / abs(thresh)
-                bottom_cond_vals_test = [
-                    ((diff_pct >= 0.0) & (diff_pct <= 0.15) & bottom_ma_valid, 'rgba(76, 175, 80, 1.0)'),   # 0~15%: 초록
-                    ((diff_pct > 0.15) & (diff_pct <= 0.30) & bottom_ma_valid, 'rgba(251, 192, 45, 1.0)'),    # 15~30%: 노랑
-                    ((diff_pct > 0.30) & (diff_pct <= 0.45) & bottom_ma_valid, 'rgba(213, 0, 0, 1.0)'),    # 30~45%: 빨강
-                    ((diff_pct > 0.45) & bottom_ma_valid, 'rgba(0, 0, 0, 0.5)'),                             # 45% 초과: 검정
-                ]
-                for tc, tfc in bottom_cond_vals_test:
-                    fig_dsi_test.add_trace(go.Bar(x=hd_df, y=np.where(tc, float(df['QQQ'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-
-        if active_period_days:
-            target_date_dsi = datetime.date.today() - datetime.timedelta(days=active_period_days)
-            detected_indices_dsi = [i for i, d in enumerate(df.index) if d >= pd.to_datetime(target_date_dsi)]
-            initial_x_range_dsi_test = [detected_indices_dsi[0], len(hd_df) - 1] if detected_indices_dsi else None
-            if detected_indices_dsi:
-                qqq_1y_dsi = df['QQQ'].iloc[detected_indices_dsi[0]:]
-                qmin_dsi, qmax_dsi = float(qqq_1y_dsi.min()), float(qqq_1y_dsi.max())
-            else:
-                qmin_dsi, qmax_dsi = float(df['QQQ'].min()), float(df['QQQ'].max())
-        else:
-            initial_x_range_dsi_test = None
-            qmin_dsi, qmax_dsi = float(df['QQQ'].min()), float(df['QQQ'].max())
-
-        chart_height_test = max(480, num_charts_test * 480)
-        layout_params_test = COMMON_LAYOUT.copy()
-        layout_params_test.pop('shapes', None)
-
-        shapes_test = []
-        for idx in range(num_charts_test):
-            y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-        # rect shape removed
-
-        fig_dsi_test.update_layout(**layout_params_test, height=chart_height_test, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes_test)
-
-        for idx, choice in enumerate(selected_bottom_slopes_test):
-            row_i = idx + 1
-            fig_dsi_test.update_yaxes(range=[qmin_dsi*0.95,qmax_dsi*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-            if choice == "슬로프통합":
-                fig_dsi_test.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-            else:
-                fig_dsi_test.update_yaxes(range=[-120,180],tick0=-120,dtick=20,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-
-        if initial_x_range_dsi_test:
-            fig_dsi_test.update_xaxes(range=initial_x_range_dsi_test, type='category', **crosshair_xaxis())
-        else:
-            fig_dsi_test.update_xaxes(type='category', **crosshair_xaxis())
-        fig_dsi_test.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-
-        fig_dsi_test.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi_test.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi_test.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_dsi_test, use_container_width=True, config=COMMON_CONFIG, key="tab2_us_slope_test_chart_v400")
-
-    # 7단계 색깔 막대그래프 1:1 완전 연동 실시간 지표검증결과 (QQQ 테스트 슬로프합 기준)
-    slope_rainbow_conditions_test = {
-        f"**[보라] 7단계 ({sl_p}개 이상)**": (df['angle_detect_count'] >= sl_p, f"동시 감지 {sl_p}개 이상"),
-        f"**[남색] 6단계 ({sl_n}~{sl_p-1}개)**": ((df['angle_detect_count'] >= sl_n) & (df['angle_detect_count'] < sl_p), f"동시 감지 {sl_n}~{sl_p-1}개"),
-        f"**[하늘] 5단계 ({sl_s}~{sl_n-1}개)**": ((df['angle_detect_count'] >= sl_s) & (df['angle_detect_count'] < sl_n), f"동시 감지 {sl_s}~{sl_n-1}개"),
-        f"**[초록] 4단계 ({sl_g}~{sl_s-1}개)**": ((df['angle_detect_count'] >= sl_g) & (df['angle_detect_count'] < sl_s), f"동시 감지 {sl_g}~{sl_s-1}개"),
-        f"**[노랑] 3단계 ({sl_y}~{sl_g-1}개)**": ((df['angle_detect_count'] >= sl_y) & (df['angle_detect_count'] < sl_g), f"동시 감지 {sl_y}~{sl_g-1}개"),
-        f"**[주황] 2단계 ({sl_o}~{sl_y-1}개)**": ((df['angle_detect_count'] >= sl_o) & (df['angle_detect_count'] < sl_y), f"동시 감지 {sl_o}~{sl_y-1}개"),
-        f"**[빨강] 1단계 ({sl_r}~{sl_o-1}개)**": ((df['angle_detect_count'] >= sl_r) & (df['angle_detect_count'] < sl_o), f"동시 감지 {sl_r}~{sl_o-1}개"),
-        "**종합감지(1단계이상)**": (df['angle_detect_count'] >= sl_r, f"동시 감지 {sl_r}개 이상"),
-        f"**강력돌파(5단계이상)**": (df['angle_detect_count'] >= sl_s, f"동시 감지 {sl_s}개 이상 (5~7단계)")
-    }
-    stats_slope_rainbow_test = calculate_indicator_stats(df, target_asset, slope_rainbow_conditions_test)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_slope_rainbow_test, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-    slope_conditions_test = {
-        f"**{days}일합 하한이탈**": ((df[sfc] <= thresh) & bottom_ma_valid, f"{sfc} <= {thresh}") for days, sfc, thresh in [(10, '테스트_슬로프10일합', -15.0), (20, '테스트_슬로프20일합', -17.6), (30, '테스트_슬로프30일합', -17.7), (40, '테스트_슬로프40일합', -21.2), (50, '테스트_슬로프50일합', -38.5), (60, '테스트_슬로프60일합', -38.7), (70, '테스트_슬로프70일합', -39.0)]
-    }
-    slope_conditions_test["**기울기합 종합 감지**"] = (
-        (((df['테스트_슬로프10일합'] <= -15.0) | (df['테스트_슬로프20일합'] <= -17.6) | (df['테스트_슬로프30일합'] <= -17.7) | (df['테스트_슬로프40일합'] <= -21.2) | (df['테스트_슬로프50일합'] <= -38.5) | (df['테스트_슬로프60일합'] <= -38.7) | (df['테스트_슬로프70일합'] <= -39.0)) & bottom_ma_valid), "1개 이상 하한선 이탈"
-        )
-    stats_slope_test = calculate_indicator_stats(df, target_asset, slope_conditions_test)
-    render_stats_table(stats_slope_test, f"기울기합 저점 검증결과 통계 ({target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
-
-# [KR_DISABLED] def render_bottom_angle_kr():
-# [KR_DISABLED]     SLOPE_BOTTOM_CHARTS_TEST_KR = [
-# [KR_DISABLED]         (2, 10, '테스트_슬로프10일합', -15),
-# [KR_DISABLED]         (3, 20, '테스트_슬로프20일합', -20),
-# [KR_DISABLED]         (4, 30, '테스트_슬로프30일합', -25),
-# [KR_DISABLED]         (5, 40, '테스트_슬로프40일합', -30),
-# [KR_DISABLED]         (6, 50, '테스트_슬로프50일합', -35),
-# [KR_DISABLED]         (7, 60, '테스트_슬로프60일합', -40),
-# [KR_DISABLED]         (8, 70, '테스트_슬로프70일합', -45),
-# [KR_DISABLED]     ]
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 동시 감지 갯수 계산 및 저장
-# [KR_DISABLED]     slope_detect_count_test_kr = sum(((df_kr[sfc] <= thresh)).astype(int) for _, _, sfc, thresh in SLOPE_BOTTOM_CHARTS_TEST_KR)
-# [KR_DISABLED]     df_kr['slope_detect_count_test_kr'] = slope_detect_count_test_kr
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 상한 돌파 신호 감지표 (하한 돌파 저점 신호 수집)
-# [KR_DISABLED]     all_top_sl_test_kr = []
-# [KR_DISABLED]     for _, days_t, sfc, thresh in SLOPE_BOTTOM_CHARTS_TEST_KR:
-# [KR_DISABLED]         _cond_sl = (df_kr[sfc] <= thresh)
-# [KR_DISABLED]         all_top_sl_test_kr.extend(df_kr[_cond_sl].index.tolist())
-# [KR_DISABLED]     dc_top_sl_test_kr = Counter(all_top_sl_test_kr)
-# [KR_DISABLED]     parent_dates_sl_test_kr = sorted(list(set(all_top_sl_test_kr)), reverse=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]     if parent_dates_sl_test_kr:
-# [KR_DISABLED]         r100_sl_test_kr = parent_dates_sl_test_kr[:100]
-# [KR_DISABLED]         dates_row_sl_test_kr = []
-# [KR_DISABLED]         counts_row_sl_test_kr = []
-# [KR_DISABLED]         for dt in r100_sl_test_kr:
-# [KR_DISABLED]             cnt = dc_top_sl_test_kr.get(dt, 1)
-# [KR_DISABLED]             bg = "#D50000" if cnt==1 else "#EF6C00" if cnt==2 else '#FBC02D' if cnt==3 else "#4CAF50" if cnt==4 else "#81D4FA" if cnt==5 else "#283593" if cnt==6 else "#9C27B0"
-# [KR_DISABLED]             fg = "#FFF"
-# [KR_DISABLED]             dates_row_sl_test_kr.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-# [KR_DISABLED] 
-# [KR_DISABLED]             detected_items = []
-# [KR_DISABLED]             for _, days, sc_col, th in SLOPE_BOTTOM_CHARTS_TEST_KR:
-# [KR_DISABLED]                 if dt in df_kr.index and df_kr.loc[dt, sc_col] <= th:
-# [KR_DISABLED]                     val_diff_pct = (th - df_kr.loc[dt, sc_col]) / abs(th)
-# [KR_DISABLED]                     if 0.0 <= val_diff_pct <= 0.40:
-# [KR_DISABLED]                         color = '#4CAF50'
-# [KR_DISABLED]                     elif 0.40 < val_diff_pct <= 0.60:
-# [KR_DISABLED]                         color = '#FBC02D'
-# [KR_DISABLED]                     elif 0.60 < val_diff_pct <= 0.80:
-# [KR_DISABLED]                         color = '#D50000'
-# [KR_DISABLED]                     else:
-# [KR_DISABLED]                         color = '#595959'
-# [KR_DISABLED]                     detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-# [KR_DISABLED]                 else:
-# [KR_DISABLED]                     detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-# [KR_DISABLED] 
-# [KR_DISABLED]             val_str = "<br>".join(detected_items)
-# [KR_DISABLED]             counts_row_sl_test_kr.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-# [KR_DISABLED] 
-# [KR_DISABLED]         _angle_html_kr = f"""
-# [KR_DISABLED]         <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-# [KR_DISABLED]         <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 저점 지표 감지 날짜 (기울기합 최근 100개, 신호 발생일)</span>
-# [KR_DISABLED]         <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-# [KR_DISABLED]             <tr>
-# [KR_DISABLED]                 <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-# [KR_DISABLED]                 {"".join(dates_row_sl_test_kr)}
-# [KR_DISABLED]             </tr>
-# [KR_DISABLED]             <tr>
-# [KR_DISABLED]                 <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>감지</th>
-# [KR_DISABLED]                 {"".join(counts_row_sl_test_kr)}
-# [KR_DISABLED]             </tr>
-# [KR_DISABLED]         </table>
-# [KR_DISABLED]         </div>
-# [KR_DISABLED]         """
-# [KR_DISABLED]         st.session_state['summary_kr_low_3_slope_angle'] = _angle_html_kr
-# [KR_DISABLED]         st.markdown(_angle_html_kr, unsafe_allow_html=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]     hd_df_kr_test = [fmt_date_kor(d) for d in df_kr.index]
-# [KR_DISABLED] 
-# [KR_DISABLED]     bottom_slope_options_test_kr = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-# [KR_DISABLED]     selected_bottom_slopes_test_kr = ["슬로프통합"]
-# [KR_DISABLED] 
-# [KR_DISABLED]     if not selected_bottom_slopes_test_kr:
-# [KR_DISABLED]         st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-# [KR_DISABLED]     else:
-# [KR_DISABLED]         num_charts_test_kr = len(selected_bottom_slopes_test_kr)
-# [KR_DISABLED]         fig_dsi_test_kr = make_subplots(rows=num_charts_test_kr, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(400, num_charts_test_kr * 400), 4) if num_charts_test_kr > 1 else 0.0),
-# [KR_DISABLED]             subplot_titles=tuple(selected_bottom_slopes_test_kr),
-# [KR_DISABLED]             specs=[[{"secondary_y": True}]]*num_charts_test_kr)
-# [KR_DISABLED] 
-# [KR_DISABLED]         chart_info_map_test_kr = {
-# [KR_DISABLED]             10: ('테스트_슬로프10일합', -15),
-# [KR_DISABLED]             20: ('테스트_슬로프20일합', -20),
-# [KR_DISABLED]             30: ('테스트_슬로프30일합', -25),
-# [KR_DISABLED]             40: ('테스트_슬로프40일합', -30),
-# [KR_DISABLED]             50: ('테스트_슬로프50일합', -35),
-# [KR_DISABLED]             60: ('테스트_슬로프60일합', -40),
-# [KR_DISABLED]             70: ('테스트_슬로프70일합', -45),
-# [KR_DISABLED]     }
-# [KR_DISABLED] 
-# [KR_DISABLED]         for idx, choice in enumerate(selected_bottom_slopes_test_kr):
-# [KR_DISABLED]             row_i = idx + 1
-# [KR_DISABLED]             sf = (idx == 0)
-# [KR_DISABLED] 
-# [KR_DISABLED]             if choice == "슬로프통합":
-# [KR_DISABLED]                 fig_dsi_test_kr.add_trace(go.Scatter(x=hd_df_kr_test,y=df_kr['KOSPI'],name='KOSPI 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='kospi',hovertemplate='KOSPI: %{y:.2f}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]                 detect_colors = {
-# [KR_DISABLED]                     1: 'rgba(213, 0, 0, 1.0)',
-# [KR_DISABLED]                     2: 'rgba(239, 108, 0, 1.0)',
-# [KR_DISABLED]                     3: 'rgba(251, 192, 45, 1.0)',
-# [KR_DISABLED]                     4: 'rgba(76, 175, 80, 1.0)',
-# [KR_DISABLED]                     5: 'rgba(129, 212, 250, 1.0)',
-# [KR_DISABLED]                     6: 'rgba(40, 53, 147, 1.0)',
-# [KR_DISABLED]                     7: 'rgba(156, 39, 176, 1.0)'
-# [KR_DISABLED]         }
-# [KR_DISABLED]                 for cnt_val, bar_color in detect_colors.items():
-# [KR_DISABLED]                     cond_bar = (df_kr['slope_detect_count_test_kr'] == cnt_val)
-# [KR_DISABLED]                     fig_dsi_test_kr.add_trace(go.Bar(x=hd_df_kr_test,
-# [KR_DISABLED]                         y=np.where(cond_bar, float(df_kr['KOSPI'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False,
-# [KR_DISABLED]                         marker_line_width=0.5,
-# [KR_DISABLED]                         marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]             else:
-# [KR_DISABLED]                 days = int(choice.replace("일합", ""))
-# [KR_DISABLED]                 sc, thresh = chart_info_map_test_kr[days]
-# [KR_DISABLED] 
-# [KR_DISABLED]                 fig_dsi_test_kr.add_trace(go.Scatter(x=hd_df_kr_test,y=df_kr['KOSPI'],name='KOSPI 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='kospi',hovertemplate='KOSPI: %{y:.2f}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-# [KR_DISABLED]                 fig_dsi_test_kr.add_trace(go.Scatter(x=hd_df_kr_test,y=df_kr[sc],name=f'테스트 슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'테스트슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-# [KR_DISABLED]                 fig_dsi_test_kr.add_trace(go.Scatter(x=hd_df_kr_test, y=[thresh]*len(hd_df_kr_test), name='하한선', line=dict(color='gray', width=0.7, dash='dash'), showlegend=sf, legendgroup='lower', hoverinfo='skip'), row=row_i, col=1, secondary_y=True)
-# [KR_DISABLED] 
-# [KR_DISABLED]                 diff_pct = (thresh - df_kr[sc]) / abs(thresh)
-# [KR_DISABLED]                 bottom_cond_vals = [
-# [KR_DISABLED]                     (((diff_pct >= 0.0) & (diff_pct <= 0.40)), 'rgba(76, 175, 80, 1.0)'),
-# [KR_DISABLED]                     (((diff_pct > 0.40) & (diff_pct <= 0.60)), 'rgba(251, 192, 45, 1.0)'),
-# [KR_DISABLED]                     (((diff_pct > 0.60) & (diff_pct <= 0.80)), 'rgba(213, 0, 0, 1.0)'),
-# [KR_DISABLED]                     ((diff_pct > 0.80), 'rgba(0, 0, 0, 0.5)'),
-# [KR_DISABLED]                 ]
-# [KR_DISABLED]                 for tc, tfc in bottom_cond_vals:
-# [KR_DISABLED]                     fig_dsi_test_kr.add_trace(go.Bar(x=hd_df_kr_test, y=np.where(tc, float(df_kr['KOSPI'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-# [KR_DISABLED] 
-# [KR_DISABLED]         if active_period_days:
-# [KR_DISABLED]             target_date_dsi_test_kr = datetime.date.today() - datetime.timedelta(days=active_period_days)
-# [KR_DISABLED]             detected_indices_dsi_test_kr = [i for i, d in enumerate(df_kr.index) if d >= pd.to_datetime(target_date_dsi_test_kr)]
-# [KR_DISABLED]             initial_x_range_dsi_test_kr = [detected_indices_dsi_test_kr[0], len(hd_df_kr_test) - 1] if detected_indices_dsi_test_kr else None
-# [KR_DISABLED]             if detected_indices_dsi_test_kr:
-# [KR_DISABLED]                 kospi_1y_dsi_test = df_kr['KOSPI'].iloc[detected_indices_dsi_test_kr[0]:]
-# [KR_DISABLED]                 kmin_dsi_test, kmax_dsi_test = float(kospi_1y_dsi_test.min()), float(kospi_1y_dsi_test.max())
-# [KR_DISABLED]             else:
-# [KR_DISABLED]                 kmin_dsi_test, kmax_dsi_test = float(df_kr['KOSPI'].min()), float(df_kr['KOSPI'].max())
-# [KR_DISABLED]         else:
-# [KR_DISABLED]             initial_x_range_dsi_test_kr = None
-# [KR_DISABLED]             kmin_dsi_test, kmax_dsi_test = float(df_kr['KOSPI'].min()), float(df_kr['KOSPI'].max())
-# [KR_DISABLED] 
-# [KR_DISABLED]         chart_height_test_kr = max(400, num_charts_test_kr * 400)
-# [KR_DISABLED]         layout_params_test_kr = COMMON_LAYOUT.copy()
-# [KR_DISABLED]         layout_params_test_kr.pop('shapes', None)
-# [KR_DISABLED] 
-# [KR_DISABLED]         shapes_test_kr = []
-# [KR_DISABLED]         for idx in range(num_charts_test_kr):
-# [KR_DISABLED]             y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-# [KR_DISABLED]         # rect shape removed
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_dsi_test_kr.update_layout(**layout_params_test_kr, height=chart_height_test_kr, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes_test_kr)
-# [KR_DISABLED] 
-# [KR_DISABLED]         for idx, choice in enumerate(selected_bottom_slopes_test_kr):
-# [KR_DISABLED]             row_i = idx + 1
-# [KR_DISABLED]             fig_dsi_test_kr.update_yaxes(range=[kmin_dsi_test*0.95,kmax_dsi_test*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-# [KR_DISABLED]             if choice == "슬로프통합":
-# [KR_DISABLED]                 fig_dsi_test_kr.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-# [KR_DISABLED]             else:
-# [KR_DISABLED]                 fig_dsi_test_kr.update_yaxes(range=[-120,180],tick0=-120,dtick=20,tickfont=dict(size=9),**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-# [KR_DISABLED] 
-# [KR_DISABLED]         if initial_x_range_dsi_test_kr:
-# [KR_DISABLED]             fig_dsi_test_kr.update_xaxes(range=initial_x_range_dsi_test_kr, type='category', **crosshair_xaxis())
-# [KR_DISABLED]         else:
-# [KR_DISABLED]             fig_dsi_test_kr.update_xaxes(type='category', **crosshair_xaxis())
-# [KR_DISABLED]         fig_dsi_test_kr.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-# [KR_DISABLED] 
-# [KR_DISABLED]         fig_dsi_test_kr.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]         fig_dsi_test_kr.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-# [KR_DISABLED]         fig_dsi_test_kr.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-# [KR_DISABLED]         st.plotly_chart(fig_dsi_test_kr, use_container_width=True, config=COMMON_CONFIG, key="tab2_kr_slope_test_chart_v400")
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 실시간 지표검증결과 자동 계산 (KOSPI 테스트 슬로프합 기준)
-# [KR_DISABLED]     slope_conditions_test_kr = {
-# [KR_DISABLED]         "**10일합 이탈**": (df_kr['테스트_슬로프10일합'] <= -15, "10일테스트슬로프합 <= -15"),
-# [KR_DISABLED]         "**20일합 이탈**": (df_kr['테스트_슬로프20일합'] <= -20, "20일테스트슬로프합 <= -20"),
-# [KR_DISABLED]         "**30일합 이탈**": (df_kr['테스트_슬로프30일합'] <= -25, "30일테스트슬로프합 <= -25"),
-# [KR_DISABLED]         "**40일합 이탈**": (df_kr['테스트_슬로프40일합'] <= -30, "40일테스트슬로프합 <= -30"),
-# [KR_DISABLED]         "**50일합 이탈**": (df_kr['테스트_슬로프50일합'] <= -35, "50일테스트슬로프합 <= -35"),
-# [KR_DISABLED]         "**60일합 이탈**": (df_kr['테스트_슬로프60일합'] <= -40, "60일테스트슬로프합 <= -40"),
-# [KR_DISABLED]         "**70일합 이탈**": (df_kr['테스트_슬로프70일합'] <= -45, "70일테스트슬로프합 <= -45"),
-# [KR_DISABLED]         "**슬로프합 종합 감지**": (
-# [KR_DISABLED]             (df_kr['테스트_슬로프10일합'] <= -15) | (df_kr['테스트_슬로프20일합'] <= -20) | (df_kr['테스트_슬로프30일합'] <= -25) | 
-# [KR_DISABLED]             (df_kr['테스트_슬로프40일합'] <= -30) | (df_kr['테스트_슬로프50일합'] <= -35) | (df_kr['테스트_슬로프60일합'] <= -40) | (df_kr['테스트_슬로프70일합'] <= -45),
-# [KR_DISABLED]             "1개 이상 지표 이탈"
-# [KR_DISABLED]         ),
-# [KR_DISABLED]         "**강력돌파(5단계이상)**": (
-# [KR_DISABLED]             ((df_kr['테스트_슬로프10일합'] <= -15).astype(int) + 
-# [KR_DISABLED]              (df_kr['테스트_슬로프20일합'] <= -20).astype(int) + 
-# [KR_DISABLED]              (df_kr['테스트_슬로프30일합'] <= -25).astype(int) + 
-# [KR_DISABLED]              (df_kr['테스트_슬로프40일합'] <= -30).astype(int) + 
-# [KR_DISABLED]              (df_kr['테스트_슬로프50일합'] <= -35).astype(int) + 
-# [KR_DISABLED]              (df_kr['테스트_슬로프60일합'] <= -40).astype(int) + 
-# [KR_DISABLED]              (df_kr['테스트_슬로프70일합'] <= -45).astype(int)) >= 4,
-# [KR_DISABLED]             "4개 이상 지표 동시 이탈"
-# [KR_DISABLED]         )
-# [KR_DISABLED]     }
-# [KR_DISABLED]     stats_slope_test_kr = calculate_indicator_stats(df_kr, 'KOSPI', slope_conditions_test_kr)
-# [KR_DISABLED]     st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-# [KR_DISABLED]     render_stats_table(stats_slope_test_kr, "지표검증결과 (2018.10 ~ 현재 KOSPI 저점 대비 실시간 자동 업데이트)")
-# [KR_DISABLED] 
-# [KR_DISABLED]     # 빨주노초하남보 다중 감지 검증 결과 추가
-# [KR_DISABLED]     v2_slope_rainbow_verify_test_kr = {
-# [KR_DISABLED]         "빨간색 (1개 감지)": (df_kr['slope_detect_count_test_kr'] == 1, "동시 감지 1개"),
-# [KR_DISABLED]         "주황색 (2개 감지)": (df_kr['slope_detect_count_test_kr'] == 2, "동시 감지 2개"),
-# [KR_DISABLED]         "노란색 (3개 감지)": (df_kr['slope_detect_count_test_kr'] == 3, "동시 감지 3개"),
-# [KR_DISABLED]         "초록색 (4개 감지)": (df_kr['slope_detect_count_test_kr'] == 4, "동시 감지 4개"),
-# [KR_DISABLED]         "하늘색 (5개 감지)": (df_kr['slope_detect_count_test_kr'] == 5, "동시 감지 5개"),
-# [KR_DISABLED]         "남색 (6개 감지)": (df_kr['slope_detect_count_test_kr'] == 6, "동시 감지 6개"),
-# [KR_DISABLED]         "보라색 (7개 감지)": (df_kr['slope_detect_count_test_kr'] == 7, "동시 감지 7개")
-# [KR_DISABLED]     }
-# [KR_DISABLED]     stats_slope_rainbow_test_kr = calculate_indicator_stats(df_kr, 'KOSPI', v2_slope_rainbow_verify_test_kr)
-# [KR_DISABLED]     st.markdown("<div style='margin-top:10px;'></div>", unsafe_allow_html=True)
-# [KR_DISABLED]     render_stats_table(stats_slope_rainbow_test_kr, "슬로프합 최종본 다중 감지 검증 결과")
+    _render_unified_slope_or_angle_tab(df, "QQQ", "bottom", SUITE_QQQ_BOT, "3_angle", "tab2_us_slope_test_chart_v500_qqq")
 
 
 def render_gamma_us():
-    target_asset = "QQQ"
-    if not df.empty:
-        df_gex = df.copy()
-        hd_gex = [fmt_date_kor(d) for d in df_gex.index]
+    """감마·다크풀 탭: 가짜 PutCallRatio 완전 제거 -> 100% 실제 SqueezeMetrics GEX + DIX + CBOE VIX기간구조 + 거래량 막대."""
+    if df.empty:
+        return
+    asset_col = "QQQ"
+    hd_gex, start_i, x_range, y_range, bar_h = _get_period_slice_and_y(df, asset_col)
 
-        # Determine X range based on active_period_days or entire range
-        if active_period_days:
-            target_start = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
-            detected_indices = [i for i, d in enumerate(df_gex.index) if d >= target_start]
-            initial_x_range_gex = [detected_indices[0], len(hd_gex) - 1] if detected_indices else None
-        else:
-            initial_x_range_gex = None
+    cat_sb = SUITE_QQQ_BOT[3]["6_gamma_single"]
+    cat_st = SUITE_QQQ_TOP[3]["6_gamma_single"]
+    cat_hb = SUITE_QQQ_BOT[3]["7_gamma_hybrid"]
+    cat_ht = SUITE_QQQ_TOP[3]["7_gamma_hybrid"]
 
-        # QQQ Y-range calculation for better scaling
-        if active_period_days and detected_indices:
-            q_prices = df_gex['QQQ'].iloc[detected_indices[0]:]
-            qmin, qmax = float(q_prices.min()), float(q_prices.max())
-        else:
-            qmin, qmax = float(df_gex['QQQ'].min()), float(df_gex['QQQ'].max())
-
-        # ── 1. 감마풋콜 단독 저점 지표 & 7단계 감지 차트 ──
-        # 단독 저점 강도 지표 (PCR이 높고 GEX가 낮을수록 강력한 저점, 10~70MA 하회 필터 적용)
-        _gex_bm_valid = df_gex['qqq_bottom_ma_filter'].fillna(False) if 'qqq_bottom_ma_filter' in df_gex.columns else pd.Series(True, index=df_gex.index)
-        _gex_tp_valid = df_gex['qqq_top_ma_filter'].fillna(False) if 'qqq_top_ma_filter' in df_gex.columns else pd.Series(True, index=df_gex.index)
-        df_gex['Single_Bottom_Val'] = (df_gex['PutCallRatio'] - 1.0) * 8.0 - (df_gex['GEX_Bil'] * 1.5)
-        sb_q = df_gex['Single_Bottom_Val'].where(_gex_bm_valid, -999.0)
-    # 7단계 임계값 매핑 (보라 5~10, 남 11~30, 하 31~50, 초 51~80, 노 81~110, 주 111~150, 빨 151~200)
-        sb_th_red, sb_th_orange, sb_th_yellow, sb_th_green, sb_th_sky, sb_th_navy, sb_th_purple = get_7step_target_cutoffs_float(df_gex.loc[_gex_bm_valid, 'Single_Bottom_Val'].dropna(), ascending=False, cums_override=[7, 22, 47, 72, 112, 152, 192])
-
-        sb_conds = [
-            ((sb_q >= sb_th_red) & (sb_q < sb_th_orange), '#D50000', 'rgba(213, 0, 0, 1.0)', '1단계(빨강)'),
-            ((sb_q >= sb_th_orange) & (sb_q < sb_th_yellow), '#EF6C00', 'rgba(239, 108, 0, 1.0)', '2단계(주황)'),
-            ((sb_q >= sb_th_yellow) & (sb_q < sb_th_green), '#FBC02D', 'rgba(251, 192, 45, 1.0)', '3단계(노랑)'),
-            ((sb_q >= sb_th_green) & (sb_q < sb_th_sky), '#4CAF50', 'rgba(76, 175, 80, 1.0)', '4단계(초록)'),
-            ((sb_q >= sb_th_sky) & (sb_q < sb_th_navy), '#81D4FA', 'rgba(129, 212, 250, 1.0)', '5단계(하늘)'),
-            ((sb_q >= sb_th_navy) & (sb_q < sb_th_purple), '#283593', 'rgba(40, 53, 147, 1.0)', '6단계(남색)'),
-            ((sb_q >= sb_th_purple), '#9C27B0', 'rgba(156, 39, 176, 1.0)', '7단계(보라)'),
-        ]
-
-        TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-        # 단독 저점 색깔 감지 날짜 표 (최근 100개)
-        sb_sig_dates = df_gex[sb_q >= sb_th_red].index.sort_values(ascending=False)[:100]
-        if len(sb_sig_dates) > 0:
-            sb_dates_row = []
-            sb_levels_row = []
-            for dt in sb_sig_dates:
-                v = df_gex.loc[dt, 'Single_Bottom_Val']
-                bg = '#9C27B0' if v >= sb_th_purple else '#283593' if v >= sb_th_navy else '#81D4FA' if v >= sb_th_sky else '#4CAF50' if v >= sb_th_green else '#FBC02D' if v >= sb_th_yellow else '#EF6C00' if v >= sb_th_orange else '#D50000'
-                lvl = "7단계" if v >= sb_th_purple else "6단계" if v >= sb_th_navy else "5단계" if v >= sb_th_sky else "4단계" if v >= sb_th_green else "3단계" if v >= sb_th_yellow else "2단계" if v >= sb_th_orange else "1단계"
-                sb_dates_row.append(f"<td style='background:{bg};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-                sb_levels_row.append(f"<td style='color:black;font-weight:bold;{TD_SIG}'>{lvl}</td>")
-
-            sb_table_html = f"""
-            <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-            <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 감마풋콜 단독 저점 신호 감지 날짜 (최근 100개)</span>
-            <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-                <tr>
-                    <th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;'>날짜</th>
-                    {"".join(sb_dates_row)}
-                </tr>
-                <tr>
-                    <th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;'>단계</th>
-                    {"".join(sb_levels_row)}
-                </tr>
-            </table>
-            </div>
-            """
-            st.session_state['summary_us_low_6_gamma_single'] = sb_table_html
-            st.markdown(sb_table_html, unsafe_allow_html=True)
-
-        # ── 단독 저점 차트 (fig_single_bottom) ──
-        fig_single_bottom = make_subplots(specs=[[{"secondary_y": True}]])
-        for cond_b, _c_hex, c_rgba, lbl_b in sb_conds:
-            fig_single_bottom.add_trace(
-                go.Bar(x=hd_gex, y=np.where(cond_b, qmax * 1.5, np.nan),
-                    name=lbl_b, marker_color=c_rgba,
-                    marker_line_width=0.5, marker_line_color='white',
-                    showlegend=False, hovertemplate=get_color_hover(c_rgba, cond_b)),
-                secondary_y=False
-            )
-        add_ma_lines_to_chart(fig_single_bottom, df_gex, 'QQQ', hd_gex, secondary_y=False)
-        fig_single_bottom.add_trace(
-            go.Scatter(x=hd_gex, y=df_gex['QQQ'], name=f'{target_asset} 가격', mode="lines+markers",
-                line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-                marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-                hovertemplate="QQQ: %{y:,.2f}<extra></extra>", showlegend=False),
-            secondary_y=False
-        )
-        fig_single_bottom.add_trace(
-            go.Scatter(x=hd_gex, y=df_gex['GEX_Bil'] / 10.0, name="감마익스포저 (십억)",
-                line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),
-                hovertemplate="GEX: %{y:.2f}B<extra></extra>", showlegend=False),
-            secondary_y=True
-        )
-        fig_single_bottom.add_trace(
-            go.Scatter(x=hd_gex, y=df_gex['PutCallRatio'], name="풋콜레이쇼",
-                line=dict(color='rgba(0, 0, 255, 0.7)', width=0.7),
-                hovertemplate="PCR: %{y:.2f}<extra></extra>", showlegend=False),
-            secondary_y=True
-        )
-        fig_single_bottom.update_layout(**COMMON_LAYOUT, height=480, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay')
-        fig_single_bottom.update_yaxes(range=[qmin*0.95, qmax*1.05], **crosshair_yaxis(), secondary_y=False)
-        fig_single_bottom.update_yaxes(range=[-0.75, 2.25], **crosshair_yaxis(), secondary_y=True)
-        fig_single_bottom.update_xaxes(type="category", **crosshair_xaxis())
-        if initial_x_range_gex:
-            fig_single_bottom.update_xaxes(range=initial_x_range_gex)
-        fig_single_bottom.add_hline(y=1.0, line_dash="dash", line_color="gray", line_width=0.7, secondary_y=True)
-        fig_single_bottom.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_single_bottom.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_single_bottom.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_single_bottom, use_container_width=True, config=COMMON_CONFIG, key="single_bottom_subplots_v400")
-    single_bottom_conditions = {
-        f"**[빨강] 1단계 ({sb_th_red:.2f}~{sb_th_orange:.2f})**": ((sb_q >= sb_th_red) & (sb_q < sb_th_orange), f"단독저점지수 {sb_th_red:.2f} ~ {sb_th_orange:.2f}"),
-        f"**[주황] 2단계 ({sb_th_orange:.2f}~{sb_th_yellow:.2f})**": ((sb_q >= sb_th_orange) & (sb_q < sb_th_yellow), f"단독저점지수 {sb_th_orange:.2f} ~ {sb_th_yellow:.2f}"),
-        f"**[노랑] 3단계 ({sb_th_yellow:.2f}~{sb_th_green:.2f})**": ((sb_q >= sb_th_yellow) & (sb_q < sb_th_green), f"단독저점지수 {sb_th_yellow:.2f} ~ {sb_th_green:.2f}"),
-        f"**[초록] 4단계 ({sb_th_green:.2f}~{sb_th_sky:.2f})**": ((sb_q >= sb_th_green) & (sb_q < sb_th_sky), f"단독저점지수 {sb_th_green:.2f} ~ {sb_th_sky:.2f}"),
-        f"**[하늘] 5단계 ({sb_th_sky:.2f}~{sb_th_navy:.2f})**": ((sb_q >= sb_th_sky) & (sb_q < sb_th_navy), f"단독저점지수 {sb_th_sky:.2f} ~ {sb_th_navy:.2f}"),
-        f"**[남색] 6단계 ({sb_th_navy:.2f}~{sb_th_purple:.2f})**": ((sb_q >= sb_th_navy) & (sb_q < sb_th_purple), f"단독저점지수 {sb_th_navy:.2f} ~ {sb_th_purple:.2f}"),
-        f"**[보라] 7단계 ({sb_th_purple:.2f} 이상)**": ((sb_q >= sb_th_purple), f"단독저점지수 >= {sb_th_purple:.2f}"),
-        f"**종합감지(1단계이상)**": ((sb_q >= sb_th_red), f"단독저점지수 >= {sb_th_red:.2f} (1단계 이상)"),
-        f"**강력돌파(5단계이상)**": ((sb_q >= sb_th_sky), f"단독저점지수 >= {sb_th_sky:.2f} (5~7단계)"),
-    }
-    single_stats_bottom_raw = calculate_indicator_stats(df_gex, 'QQQ', single_bottom_conditions, window=41, dd_threshold=0.05)
-    single_bottom_rows = []
-    for item in single_stats_bottom_raw:
-        single_bottom_rows.append({"감지 조건": item['name'], "조건 세부 내용": item['desc'], "발생 횟수": item['triggered'], "적중률 (Hit Rate)": item['hit_rate'], "포착률 (Recall)": item['recall'], "종합 점수": item['score']})
-    single_bottom_stats = pd.DataFrame(single_bottom_rows)
-    render_gamma_stats_table(single_bottom_stats, '감마풋콜 단독 저점 지표 성능 검증')
-
-    # ── 2. 감마풋콜 단독 고점 지표 & 7단계 감지 차트 ──
-    # 단독 고점 강도 지표 (PCR이 낮고 GEX가 높을수록 강력한 고점, 10~70MA 상회 필터 적용)
-    df_gex['Single_Top_Val'] = (1.0 - df_gex['PutCallRatio']) * 8.0 + (df_gex['GEX_Bil'] * 1.5)
-    _st_valid_mask = _gex_tp_valid & (~(sb_q >= sb_th_red))
-    st_q = df_gex['Single_Top_Val'].where(_st_valid_mask, -999.0)
-    # 7단계 임계값 매핑 (유효 고점 후보 구간 기준 정밀 산출)
-    st_th_red, st_th_orange, st_th_yellow, st_th_green, st_th_sky, st_th_navy, st_th_purple = get_7step_target_cutoffs_float(df_gex.loc[_st_valid_mask, 'Single_Top_Val'].dropna(), ascending=False, cums_override=[7, 22, 47, 72, 112, 152, 192])
-
-    st_conds = [
-        ((st_q >= st_th_red) & (st_q < st_th_orange), '#D50000', 'rgba(213, 0, 0, 1.0)', '1단계(빨강)'),
-        ((st_q >= st_th_orange) & (st_q < st_th_yellow), '#EF6C00', 'rgba(239, 108, 0, 1.0)', '2단계(주황)'),
-        ((st_q >= st_th_yellow) & (st_q < st_th_green), '#FBC02D', 'rgba(251, 192, 45, 1.0)', '3단계(노랑)'),
-        ((st_q >= st_th_green) & (st_q < st_th_sky), '#4CAF50', 'rgba(76, 175, 80, 1.0)', '4단계(초록)'),
-        ((st_q >= st_th_sky) & (st_q < st_th_navy), '#81D4FA', 'rgba(129, 212, 250, 1.0)', '5단계(하늘)'),
-        ((st_q >= st_th_navy) & (st_q < st_th_purple), '#283593', 'rgba(40, 53, 147, 1.0)', '6단계(남색)'),
-        ((st_q >= st_th_purple), '#9C27B0', 'rgba(156, 39, 176, 1.0)', '7단계(보라)'),
-    ]
-
-    # 단독 고점 색깔 감지 날짜 표 (최근 100개)
-    st_sig_dates = df_gex[st_q >= st_th_red].index.sort_values(ascending=False)[:100]
-    if len(st_sig_dates) > 0:
-        st_dates_row = []
-        st_levels_row = []
-        for dt in st_sig_dates:
-            v = df_gex.loc[dt, 'Single_Top_Val']
-            bg = '#9C27B0' if v >= st_th_purple else '#283593' if v >= st_th_navy else '#81D4FA' if v >= st_th_sky else '#4CAF50' if v >= st_th_green else '#FBC02D' if v >= st_th_yellow else '#EF6C00' if v >= st_th_orange else '#D50000'
-            lvl = "7단계" if v >= st_th_purple else "6단계" if v >= st_th_navy else "5단계" if v >= st_th_sky else "4단계" if v >= st_th_green else "3단계" if v >= st_th_yellow else "2단계" if v >= st_th_orange else "1단계"
-            st_dates_row.append(f"<td style='background:{bg};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            st_levels_row.append(f"<td style='color:black;font-weight:bold;{TD_SIG}'>{lvl}</td>")
-    
-        st_table_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 감마풋콜 단독 고점 신호 감지 날짜 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-                <tr>
-                <th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;'>날짜</th>
-                {"".join(st_dates_row)}
-            </tr>
-            <tr>
-                <th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;'>단계</th>
-                {"".join(st_levels_row)}
-            </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_high_6_gamma_single'] = st_table_html
-        st.markdown(st_table_html, unsafe_allow_html=True)
-
-    # ── 단독 고점 차트 (fig_single_top) ──
-    fig_single_top = make_subplots(specs=[[{"secondary_y": True}]])
-    for cond_t, _c_hex, c_rgba, lbl_t in st_conds:
-        fig_single_top.add_trace(
-            go.Bar(x=hd_gex, y=np.where(cond_t, qmax * 1.5, np.nan),
-                name=lbl_t, marker_color=c_rgba,
-                marker_line_width=0.5, marker_line_color='white',
-                showlegend=False, hovertemplate=get_color_hover(c_rgba, cond_t)),
-            secondary_y=False
-        )
-    add_ma_lines_to_chart(fig_single_top, df_gex, 'QQQ', hd_gex, secondary_y=False)
-    fig_single_top.add_trace(
-        go.Scatter(x=hd_gex, y=df_gex['QQQ'], name=f'{target_asset} 가격', mode="lines+markers",
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate="QQQ: %{y:,.2f}<extra></extra>", showlegend=False),
-        secondary_y=False
+    # ── 1. 감마·다크풀 단독 저점 차트 ──
+    _render_7stage_signal_table(
+        df, cat_sb["score_arr"], cat_sb["score_arr"],
+        "📊 감마(GEX)·다크풀(DIX)·VIX기간구조 단독 저점 신호 (최근 100개)",
+        row_label="단계", fmt_fn=lambda v: f"{int(round(v))}단계",
     )
-    fig_single_top.add_trace(
-        go.Scatter(x=hd_gex, y=df_gex['GEX_Bil'] / 10.0, name="감마익스포저 (십억)",
-            line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),
-            hovertemplate="GEX: %{y:.2f}B<extra></extra>", showlegend=False),
-        secondary_y=True
+    fig_sb = make_subplots(
+        rows=1, cols=1,
+        subplot_titles=("실제 감마(GEX) · 다크풀(DIX) · VIX/VIX3M 단독 저점 신호",),
+        specs=[[{"secondary_y": True}]],
     )
-    fig_single_top.add_trace(
-        go.Scatter(x=hd_gex, y=df_gex['PutCallRatio'], name="풋콜레이쇼",
-            line=dict(color='rgba(0, 0, 255, 0.7)', width=0.7),
-            hovertemplate="PCR: %{y:.2f}<extra></extra>", showlegend=False),
-        secondary_y=True
+    add_ma_lines_to_chart(fig_sb, df, asset_col, hd_gex, row=1, col=1, secondary_y=False)
+    fig_sb.add_trace(
+        go.Scatter(
+            x=hd_gex, y=df[asset_col], name=asset_col, mode="lines+markers",
+            line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+            marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+            showlegend=False, hovertemplate="QQQ: %{y:,.2f}<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=False,
     )
-    fig_single_top.update_layout(**COMMON_LAYOUT, height=480, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay')
-    fig_single_top.update_yaxes(range=[qmin*0.95, qmax*1.05], **crosshair_yaxis(), secondary_y=False)
-    fig_single_top.update_yaxes(range=[-0.75, 2.25], **crosshair_yaxis(), secondary_y=True)
-    fig_single_top.update_xaxes(type="category", **crosshair_xaxis())
-    if initial_x_range_gex:
-        fig_single_top.update_xaxes(range=initial_x_range_gex)
-    fig_single_top.add_hline(y=1.0, line_dash="dash", line_color="gray", line_width=0.7, secondary_y=True)
-    fig_single_top.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_single_top.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_single_top.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_single_top, use_container_width=True, config=COMMON_CONFIG, key="single_top_subplots_v400")
-    single_top_conditions = {
-        f"**[빨강] 1단계 ({st_th_red:.2f}~{st_th_orange:.2f})**": ((st_q >= st_th_red) & (st_q < st_th_orange), f"단독고점지수 {st_th_red:.2f} ~ {st_th_orange:.2f}"),
-        f"**[주황] 2단계 ({st_th_orange:.2f}~{st_th_yellow:.2f})**": ((st_q >= st_th_orange) & (st_q < st_th_yellow), f"단독고점지수 {st_th_orange:.2f} ~ {st_th_yellow:.2f}"),
-        f"**[노랑] 3단계 ({st_th_yellow:.2f}~{st_th_green:.2f})**": ((st_q >= st_th_yellow) & (st_q < st_th_green), f"단독고점지수 {st_th_yellow:.2f} ~ {st_th_green:.2f}"),
-        f"**[초록] 4단계 ({st_th_green:.2f}~{st_th_sky:.2f})**": ((st_q >= st_th_green) & (st_q < st_th_sky), f"단독고점지수 {st_th_green:.2f} ~ {st_th_sky:.2f}"),
-        f"**[하늘] 5단계 ({st_th_sky:.2f}~{st_th_navy:.2f})**": ((st_q >= st_th_sky) & (st_q < st_th_navy), f"단독고점지수 {st_th_sky:.2f} ~ {st_th_navy:.2f}"),
-        f"**[남색] 6단계 ({st_th_navy:.2f}~{st_th_purple:.2f})**": ((st_q >= st_th_navy) & (st_q < st_th_purple), f"단독고점지수 {st_th_navy:.2f} ~ {st_th_purple:.2f}"),
-        f"**[보라] 7단계 ({st_th_purple:.2f} 이상)**": ((st_q >= st_th_purple), f"단독고점지수 >= {st_th_purple:.2f}"),
-        f"**종합감지(1단계이상)**": ((st_q >= st_th_red), f"단독고점지수 >= {st_th_red:.2f} (1단계 이상)"),
-        f"**강력돌파(5단계이상)**": ((st_q >= st_th_sky), f"단독고점지수 >= {st_th_sky:.2f} (5~7단계)"),
-    }
-    single_stats_top_raw = calculate_top_stats(df_gex, 'QQQ', single_top_conditions, window=41, ru_threshold=0.10)
-    single_top_rows = []
-    for item in single_stats_top_raw:
-        single_top_rows.append({"감지 조건": item['name'], "조건 세부 내용": item['desc'], "발생 횟수": item['triggered'], "적중률 (Hit Rate)": item['hit_rate'], "포착률 (Recall)": item['recall'], "종합 점수": item['score']})
-    single_top_stats = pd.DataFrame(single_top_rows)
-    render_gamma_stats_table(single_top_stats, '감마풋콜 단독 고점 지표 성능 검증')
+    vix_term_10 = ((df["VIX_Term_Ratio"] - 0.90) * 10.0).round(3)
+    fig_sb.add_trace(go.Scatter(x=hd_gex, y=df["GEX_Z60"].round(3), name="GEX Z60", line=dict(color="rgba(255, 0, 0, 0.7)", width=0.7), showlegend=False, hovertemplate="GEX Z60: %{y:.2f}<extra></extra>"), row=1, col=1, secondary_y=True)
+    fig_sb.add_trace(go.Scatter(x=hd_gex, y=df["DIX_Z60"].round(3), name="DIX Z60", line=dict(color="rgba(255, 255, 0, 0.7)", width=0.7), showlegend=False, hovertemplate="DIX Z60: %{y:.2f}<extra></extra>"), row=1, col=1, secondary_y=True)
+    fig_sb.add_trace(go.Scatter(x=hd_gex, y=vix_term_10, name="VIX기간구조", line=dict(color="rgba(0, 128, 0, 0.7)", width=0.7), showlegend=False, hovertemplate="VIX기간구조(×10): %{y:.2f}<extra></extra>"), row=1, col=1, secondary_y=True)
+    fig_sb.add_hline(y=0.0, line_dash="dash", line_color="gray", line_width=0.7, secondary_y=True)
+    lo_sb, hi_sb = _slice_bounds([df["GEX_Z60"], df["DIX_Z60"], vix_term_10], start_i, floor_val=-2.5, ceil_val=2.5, pad_pct=0.08)
+    y2_sb = qe.compute_pinned_band_axis(lo_sb, hi_sb, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False)
+    _finalize_standard_chart(
+        fig_sb, df, hd_gex, asset_col, start_i, x_range, y_range,
+        y2_band=y2_sb, stage_conds=cat_sb["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+    )
+    st.plotly_chart(fig_sb, use_container_width=True, config=COMMON_CONFIG, key="single_bottom_subplots_v500")
+    render_stats_table(cat_sb["stats_list"], "실제 감마·다크풀 단독 저점 지표 성능 검증 (로그 스윙반전 기준)", target_type="저점")
 
-    # 접기(expander) 형태로 GEX 설명 노출 (기본값: False 닫힘)
-    with st.expander("💡 감마 익스포저(GEX) 및 풋콜레이쇼(PCR) 지표 설명 및 활용 가이드", expanded=False):
+    # ── 2. 감마·다크풀 단독 고점 차트 ──
+    _render_7stage_signal_table(
+        df, cat_st["score_arr"], cat_st["score_arr"],
+        "📊 감마(GEX)·다크풀(DIX)·VIX기간구조 단독 고점 신호 (최근 100개)",
+        row_label="단계", fmt_fn=lambda v: f"{int(round(v))}단계",
+    )
+    fig_st = make_subplots(
+        rows=1, cols=1,
+        subplot_titles=("실제 감마(GEX) · 다크풀(DIX) 고갈 · 변동성안일 단독 고점 신호",),
+        specs=[[{"secondary_y": True}]],
+    )
+    add_ma_lines_to_chart(fig_st, df, asset_col, hd_gex, row=1, col=1, secondary_y=False)
+    fig_st.add_trace(
+        go.Scatter(
+            x=hd_gex, y=df[asset_col], name=asset_col, mode="lines+markers",
+            line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+            marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+            showlegend=False, hovertemplate="QQQ: %{y:,.2f}<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig_st.add_trace(go.Scatter(x=hd_gex, y=df["GEX_Z126"].round(3), name="GEX Z126", line=dict(color="rgba(255, 0, 0, 0.7)", width=0.7), showlegend=False, hovertemplate="GEX Z126: %{y:.2f}<extra></extra>"), row=1, col=1, secondary_y=True)
+    fig_st.add_trace(go.Scatter(x=hd_gex, y=df["DIX_Z126"].round(3), name="DIX Z126", line=dict(color="rgba(255, 255, 0, 0.7)", width=0.7), showlegend=False, hovertemplate="DIX Z126: %{y:.2f}<extra></extra>"), row=1, col=1, secondary_y=True)
+    fig_st.add_hline(y=0.0, line_dash="dash", line_color="gray", line_width=0.7, secondary_y=True)
+    lo_st, hi_st = _slice_bounds([df["GEX_Z126"], df["DIX_Z126"]], start_i, floor_val=-2.5, ceil_val=2.5, pad_pct=0.08)
+    y2_st = qe.compute_pinned_band_axis(lo_st, hi_st, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False)
+    _finalize_standard_chart(
+        fig_st, df, hd_gex, asset_col, start_i, x_range, y_range,
+        y2_band=y2_st, stage_conds=cat_st["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+    )
+    st.plotly_chart(fig_st, use_container_width=True, config=COMMON_CONFIG, key="single_top_subplots_v500")
+    render_stats_table(cat_st["stats_list"], "실제 감마·다크풀 단독 고점 지표 성능 검증 (로그 스윙반전 기준)", target_type="고점")
+
+    with st.expander("💡 실제 감마 익스포저(GEX) 및 다크풀 지수(DIX) 안내 (가짜 PCR 제거)", expanded=False):
         st.markdown("""
-        - **감마 익스포저 (Gamma Exposure, GEX)**: 옵션 마켓메이커(딜러)들의 포지션 변동으로 인한 헤지 압력을 수치화한 지표입니다.
-          - **양의 감마 (Positive Gamma, GEX > 0)**: 시장 변동성을 낮춥니다. 주가 변동 시 마켓메이커들이 반대 매매로 대처하여 주가가 박스권에 머무는 성향이 있습니다.
-          - **음의 감마 (Negative Gamma, GEX < 0)**: 시장 변동성을 폭발적으로 확장시킵니다. 하락장에서 마켓메이커들의 헤지용 매도가 쏟아지기 때문에 폭락 속도를 더 빠르게 만드는 경향이 있습니다. 역사적 통계에 따라 GEX가 **-8.0B(하위 10% 수준) 이하**로 하락할 때 극심한 변동성/저점 국면이 나타날 수 있습니다.
-        - **풋콜레이쇼 (Put/Call Ratio, PCR)**: 시장 심리를 대변하며, 높은 수치는 시장의 과도한 공포를 나타냅니다.
+        - 기존 대시보드의 **가짜 합성 풋콜레이쇼(VIX·FGI 선형공식)**를 완전히 제거하고, **100% 실제 시장 데이터**로 교체했습니다.
+        - **감마 익스포저 (SqueezeMetrics GEX)**: 옵션 딜러 헤지 압력. 음(-)의 감마 급락 시 변동성 폭발과 저점 투매를 포착하고, 양(+)의 감마 핀 구간은 고점 안일 구간을 포착합니다.
+        - **다크풀 지수 (SqueezeMetrics DIX)**: 기관 장외(Dark Pool) 매수 비중. 저점에서는 기관 매집(`DIX` 급등)이, 고점에서는 기관 매수 고갈(`DIX` 하락)이 선행 나타납니다.
+        - **VIX 기간구조 (`VIX/VIX3M`, `VIX9D/VIX3M`)**: CBOE 실제 옵션 내재변동성 기간구조 역전(저점 패닉) 및 극단 콘탱고(고점 안일)를 결합합니다.
         """)
 
-    # ── 감마풋콜 혼합 저점/고점 차트 및 검증표 ──
-    ht_dates_row = []
-    ht_levels_row = []
-    # 혼합 저점 감지 날짜 표
-    if 'df_gex' in dir():
-        # 혼합 저점 7단계 분위수 임계값 (유효 저점 후보 구간 기준 정밀 산출)
-        hb_s = df_gex['Score_Bottom'].where(_gex_bm_valid, -999.0)
-        hb_th_red, hb_th_orange, hb_th_yellow, hb_th_green, hb_th_sky, hb_th_navy, hb_th_purple = get_7step_target_cutoffs_float(df_gex.loc[_gex_bm_valid, 'Score_Bottom'].dropna(), ascending=False, cums_override=[7, 22, 47, 72, 112, 152, 192])
+    # ── 3. 감마·다크풀 혼합 저점/고점 통합 차트 (2-Row Subplot) ──
+    _render_7stage_signal_table(df, cat_hb["score_arr"], cat_hb["score_arr"], "📊 감마·다크풀 혼합 저점 신호 (최근 100개)", row_label="단계", fmt_fn=lambda v: f"{int(round(v))}단계")
+    _render_7stage_signal_table(df, cat_ht["score_arr"], cat_ht["score_arr"], "📊 감마·다크풀 혼합 고점 신호 (최근 100개)", row_label="단계", fmt_fn=lambda v: f"{int(round(v))}단계")
 
-        # 혼합 고점 7단계 분위수 임계값 (유효 고점 후보 구간 기준 정밀 산출)
-        _ht_valid_mask = _gex_tp_valid & (~(hb_s >= hb_th_red))
-        ht_s = df_gex['Score_Top'].where(_ht_valid_mask, -999.0)
-        ht_th_red, ht_th_orange, ht_th_yellow, ht_th_green, ht_th_sky, ht_th_navy, ht_th_purple = get_7step_target_cutoffs_float(df_gex.loc[_ht_valid_mask, 'Score_Top'].dropna(), ascending=False, cums_override=[7, 22, 47, 72, 112, 152, 192])
+    fig_hyb = make_subplots(
+        rows=2, cols=1, shared_xaxes=True,
+        vertical_spacing=round(35.0 / 960.0, 4),
+        subplot_titles=(
+            "실제 감마·다크풀·로그볼린저 혼합 저점 지표 (7단계)",
+            "실제 감마·다크풀·금리압박·시장폭괴리 혼합 고점 지표 (7단계)",
+        ),
+        specs=[[{"secondary_y": True}], [{"secondary_y": True}]],
+    )
+    y2_hyb_bands = {}
+    for row_i, cat_cur, sc_name in [(1, cat_hb, "혼합저점지수"), (2, cat_ht, "혼합고점지수")]:
+        add_ma_lines_to_chart(fig_hyb, df, asset_col, hd_gex, row=row_i, col=1, secondary_y=False)
+        fig_hyb.add_trace(
+            go.Scatter(
+                x=hd_gex, y=df[asset_col], name=asset_col, mode="lines+markers",
+                line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+                marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+                showlegend=False, hovertemplate="QQQ: %{y:,.2f}<extra></extra>",
+            ),
+            row=row_i, col=1, secondary_y=False,
+        )
+        fig_hyb.add_trace(
+            go.Scatter(
+                x=hd_gex, y=cat_cur["raw_series"].round(3), name=sc_name,
+                line=dict(color="rgba(255, 0, 0, 0.7)", width=0.7),
+                showlegend=False, hovertemplate=f"{sc_name}: %{{y:.2f}}<extra></extra>",
+            ),
+            row=row_i, col=1, secondary_y=True,
+        )
+        lo_h, hi_h = _slice_bounds([cat_cur["raw_series"]], start_i, pad_pct=0.08)
+        y2_hyb_bands[row_i] = qe.compute_pinned_band_axis(lo_h, hi_h, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False)
 
-        # 혼합 저점 감지 날짜 표 (최근 100개)
-        hb_sig_dates = df_gex[hb_s >= hb_th_red].index.sort_values(ascending=False)[:100]
-        hb_dates_row = []
-        hb_levels_row = []
-        for dt in hb_sig_dates:
-            cnt = df_gex.loc[dt, 'Score_Bottom']
-            bg = '#9C27B0' if cnt >= hb_th_purple else '#283593' if cnt >= hb_th_navy else '#81D4FA' if cnt >= hb_th_sky else '#4CAF50' if cnt >= hb_th_green else '#FBC02D' if cnt >= hb_th_yellow else '#EF6C00' if cnt >= hb_th_orange else '#D50000'
-            lvl = "7단계" if cnt >= hb_th_purple else "6단계" if cnt >= hb_th_navy else "5단계" if cnt >= hb_th_sky else "4단계" if cnt >= hb_th_green else "3단계" if cnt >= hb_th_yellow else "2단계" if cnt >= hb_th_orange else "1단계"
-            hb_dates_row.append(f"<td style='background:{bg};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            hb_levels_row.append(f"<td style='color:black;font-weight:bold;{TD_SIG}'>{lvl}</td>")
-        hb_table_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 혼합 저점 신호 감지 날짜 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-        <tr>
-            <th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;'>날짜</th>
-            {"".join(hb_dates_row)}
-        </tr>
-        <tr>
-            <th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;'>단계</th>
-            {"".join(hb_levels_row)}
-        </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_7_gamma_hybrid'] = hb_table_html
-        st.markdown(hb_table_html, unsafe_allow_html=True)
+    layout_h = COMMON_LAYOUT.copy()
+    layout_h.pop("shapes", None)
+    fig_hyb.update_layout(**layout_h, height=960, margin=dict(l=0, r=65, t=24, b=42), showlegend=False, barmode="overlay", bargap=0)
+    for r_i in [1, 2]:
+        fig_hyb.update_yaxes(range=y_range, **crosshair_yaxis(), row=r_i, col=1, secondary_y=False)
+        fig_hyb.update_yaxes(**crosshair_yaxis(**y2_hyb_bands[r_i]), row=r_i, col=1, secondary_y=True)
+    if x_range:
+        fig_hyb.update_xaxes(range=x_range, type="category", **crosshair_xaxis())
+    else:
+        fig_hyb.update_xaxes(type="category", **crosshair_xaxis())
+    fig_hyb.update_xaxes(showline=True, linewidth=1, linecolor="black", mirror=True)
+    fig_hyb.update_yaxes(showline=True, linewidth=1, linecolor="black", mirror=True)
+    fig_hyb.update_annotations(font_size=10, yshift=6, yanchor="bottom")
+    qe.add_detection_bars_to_chart(fig_hyb, hd_gex, cat_hb["stage_conds"], get_color_hover, row=1, base_frac=0.20, top_frac=1.00)
+    qe.add_detection_bars_to_chart(fig_hyb, hd_gex, cat_ht["stage_conds"], get_color_hover, row=2, base_frac=0.20, top_frac=1.00)
+    qe.add_volume_bars_to_chart(fig_hyb, df, hd_gex, asset_col=asset_col, start_idx=start_i, max_frac=0.19)
+    st.plotly_chart(fig_hyb, use_container_width=True, config=COMMON_CONFIG, key="hybrid_combined_subplots_v500")
 
-        # 혼합 고점 감지 날짜 표 (최근 100개)
-        ht_sig_dates = df_gex[ht_s >= ht_th_red].index.sort_values(ascending=False)[:100]
-        for dt in ht_sig_dates:
-            cnt = df_gex.loc[dt, 'Score_Top']
-            bg = '#9C27B0' if cnt >= ht_th_purple else '#283593' if cnt >= ht_th_navy else '#81D4FA' if cnt >= ht_th_sky else '#4CAF50' if cnt >= ht_th_green else '#FBC02D' if cnt >= ht_th_yellow else '#EF6C00' if cnt >= ht_th_orange else '#D50000'
-            lvl = "7단계" if cnt >= ht_th_purple else "6단계" if cnt >= ht_th_navy else "5단계" if cnt >= ht_th_sky else "4단계" if cnt >= ht_th_green else "3단계" if cnt >= ht_th_yellow else "2단계" if cnt >= ht_th_orange else "1단계"
-            ht_dates_row.append(f"<td style='background:{bg};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            ht_levels_row.append(f"<td style='color:black;font-weight:bold;{TD_SIG}'>{lvl}</td>")
-        ht_table_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 혼합 고점 신호 감지 날짜 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-        <tr>
-            <th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;'>날짜</th>
-            {"".join(ht_dates_row)}
-        </tr>
-        <tr>
-            <th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;'>단계</th>
-            {"".join(ht_levels_row)}
-        </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_high_7_gamma_hybrid'] = ht_table_html
-        st.markdown(ht_table_html, unsafe_allow_html=True)
+    render_stats_table(cat_hb["stats_list"], "감마·다크풀 혼합 저점 지표 성능 검증 (로그 스윙반전 기준)", target_type="저점")
+    st.markdown("<div style='margin-top:6px;'></div>", unsafe_allow_html=True)
+    render_stats_table(cat_ht["stats_list"], "감마·다크풀 혼합 고점 지표 성능 검증 (로그 스윙반전 기준)", target_type="고점")
 
-    # 감마풋콜 혼합 차트 통합 생성
-    fig_hybrid_combined = make_subplots(
-    rows=2, cols=1, 
-    shared_xaxes=True, 
-    vertical_spacing=(round(35.0 / max(480, 2 * 480), 4) if 2 > 1 else 0.0), 
-    subplot_titles=["📊 \"감마풋콜기타 혼합 저점\" 지표 및 7단계(빨주노초하남보) 감지 시각화", "📊 \"감마풋콜기타 혼합 고점\" 지표 및 7단계(빨주노초하남보) 감지 시각화"],
-    specs=[[{"secondary_y": True}], [{"secondary_y": True}]]
+    rows_g = [
+        {"id": "저점 단독", "name": SUITE_QQQ_BOT[0][34]["name"], "formula": SUITE_QQQ_BOT[0][34]["formula"], "ths_7": [f"≥ {float(t):.2f}" for t in cat_sb["thresholds"]]},
+        {"id": "저점 혼합", "name": SUITE_QQQ_BOT[0][35]["name"], "formula": SUITE_QQQ_BOT[0][35]["formula"], "ths_7": [f"≥ {float(t):.2f}" for t in cat_hb["thresholds"]]},
+        {"id": "고점 단독", "name": SUITE_QQQ_TOP[0][34]["name"], "formula": SUITE_QQQ_TOP[0][34]["formula"], "ths_7": [f"≥ {float(t):.2f}" for t in cat_st["thresholds"]]},
+        {"id": "고점 혼합", "name": SUITE_QQQ_TOP[0][35]["name"], "formula": SUITE_QQQ_TOP[0][35]["formula"], "ths_7": [f"≥ {float(t):.2f}" for t in cat_ht["thresholds"]]},
+    ]
+    _render_indicator_spec_expander(
+        "감마·다크풀(GEX·DIX·VIX기간구조) 사용 지표 및 단계별 임계값 보기 (총 4개 지표)",
+        rows_g,
+        "저점: QQQ ≤ 10~70일 이평선 동시 하회 / 고점: QQQ ≥ 10~70일 이평선 동시 상회",
     )
-
-    # Row 1 (저점 7단계)
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((hb_s >= hb_th_red) & (hb_s < hb_th_orange), qmax * 1.5, np.nan),
-            name="저점 1단계 (빨강)", marker_color="rgba(213, 0, 0, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(213, 0, 0, 1.0)", (hb_s >= hb_th_red) & (hb_s < hb_th_orange))), row=1, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((hb_s >= hb_th_orange) & (hb_s < hb_th_yellow), qmax * 1.5, np.nan),
-            name="저점 2단계 (주황)", marker_color="rgba(239, 108, 0, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(239, 108, 0, 1.0)", (hb_s >= hb_th_orange) & (hb_s < hb_th_yellow))), row=1, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((hb_s >= hb_th_yellow) & (hb_s < hb_th_green), qmax * 1.5, np.nan),
-            name="저점 3단계 (노랑)", marker_color="rgba(251, 192, 45, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(251, 192, 45, 1.0)", (hb_s >= hb_th_yellow) & (hb_s < hb_th_green))), row=1, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((hb_s >= hb_th_green) & (hb_s < hb_th_sky), qmax * 1.5, np.nan),
-            name="저점 4단계 (초록)", marker_color="rgba(76, 175, 80, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(76, 175, 80, 1.0)", (hb_s >= hb_th_green) & (hb_s < hb_th_sky))), row=1, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((hb_s >= hb_th_sky) & (hb_s < hb_th_navy), qmax * 1.5, np.nan),
-            name="저점 5단계 (하늘)", marker_color="rgba(129, 212, 250, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(129, 212, 250, 1.0)", (hb_s >= hb_th_sky) & (hb_s < hb_th_navy))), row=1, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((hb_s >= hb_th_navy) & (hb_s < hb_th_purple), qmax * 1.5, np.nan),
-            name="저점 6단계 (남색)", marker_color="rgba(40, 53, 147, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(40, 53, 147, 1.0)", (hb_s >= hb_th_navy) & (hb_s < hb_th_purple))), row=1, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where(hb_s >= hb_th_purple, qmax * 1.5, np.nan),
-            name="저점 7단계 (보라)", marker_color="rgba(156, 39, 176, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(156, 39, 176, 1.0)", hb_s >= hb_th_purple)), row=1, col=1, secondary_y=False
-    )
-    add_ma_lines_to_chart(fig_hybrid_combined, df_gex, 'QQQ', hd_gex, row=1, col=1, secondary_y=False)
-    # QQQ 가격 (Row 1)
-    fig_hybrid_combined.add_trace(
-        go.Scatter(
-            x=hd_gex, y=df_gex['QQQ'],
-            name=f'{target_asset} 가격', mode="lines+markers",
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate="QQQ: %{y:,.2f}<extra></extra>", showlegend=False
-            ), row=1, col=1, secondary_y=False
-    )
-    # Row 2 (고점 7단계)
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((ht_s >= ht_th_red) & (ht_s < ht_th_orange), qmax * 1.5, np.nan),
-            name="고점 1단계 (빨강)", marker_color="rgba(213, 0, 0, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(213, 0, 0, 1.0)", (ht_s >= ht_th_red) & (ht_s < ht_th_orange))), row=2, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((ht_s >= ht_th_orange) & (ht_s < ht_th_yellow), qmax * 1.5, np.nan),
-            name="고점 2단계 (주황)", marker_color="rgba(239, 108, 0, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(239, 108, 0, 1.0)", (ht_s >= ht_th_orange) & (ht_s < ht_th_yellow))), row=2, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((ht_s >= ht_th_yellow) & (ht_s < ht_th_green), qmax * 1.5, np.nan),
-            name="고점 3단계 (노랑)", marker_color="rgba(251, 192, 45, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(251, 192, 45, 1.0)", (ht_s >= ht_th_yellow) & (ht_s < ht_th_green))), row=2, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((ht_s >= ht_th_green) & (ht_s < ht_th_sky), qmax * 1.5, np.nan),
-            name="고점 4단계 (초록)", marker_color="rgba(76, 175, 80, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(76, 175, 80, 1.0)", (ht_s >= ht_th_green) & (ht_s < ht_th_sky))), row=2, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((ht_s >= ht_th_sky) & (ht_s < ht_th_navy), qmax * 1.5, np.nan),
-            name="고점 5단계 (하늘)", marker_color="rgba(129, 212, 250, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(129, 212, 250, 1.0)", (ht_s >= ht_th_sky) & (ht_s < ht_th_navy))), row=2, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where((ht_s >= ht_th_navy) & (ht_s < ht_th_purple), qmax * 1.5, np.nan),
-            name="고점 6단계 (남색)", marker_color="rgba(40, 53, 147, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(40, 53, 147, 1.0)", (ht_s >= ht_th_navy) & (ht_s < ht_th_purple))), row=2, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.add_trace(
-        go.Bar(x=hd_gex, y=np.where(ht_s >= ht_th_purple, qmax * 1.5, np.nan),
-            name="고점 7단계 (보라)", marker_color="rgba(156, 39, 176, 1.0)",
-            marker_line_width=0.5, marker_line_color='white',
-            showlegend=False, hovertemplate=get_color_hover("rgba(156, 39, 176, 1.0)", ht_s >= ht_th_purple)), row=2, col=1, secondary_y=False
-    )
-    add_ma_lines_to_chart(fig_hybrid_combined, df_gex, 'QQQ', hd_gex, row=2, col=1, secondary_y=False)
-    # QQQ 가격 (Row 2)
-    fig_hybrid_combined.add_trace(
-        go.Scatter(
-            x=hd_gex, y=df_gex['QQQ'],
-            name=f'{target_asset} 가격', mode="lines+markers",
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate="QQQ: %{y:,.2f}<extra></extra>", showlegend=False
-        ), row=2, col=1, secondary_y=False
-    )
-    fig_hybrid_combined.update_layout(
-        **COMMON_LAYOUT,
-        height=960,
-        margin=dict(l=0, r=65, t=45, b=10),
-        showlegend=False,
-        barmode='overlay'
-    )
-    fig_hybrid_combined.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    fig_hybrid_combined.update_yaxes(range=[qmin*0.95, qmax*1.05], **crosshair_yaxis(), row=1, col=1, secondary_y=False)
-    fig_hybrid_combined.update_yaxes(**crosshair_yaxis(), row=1, col=1, secondary_y=True)
-    fig_hybrid_combined.update_yaxes(range=[qmin*0.95, qmax*1.05], **crosshair_yaxis(), row=2, col=1, secondary_y=False)
-    fig_hybrid_combined.update_yaxes(**crosshair_yaxis(), row=2, col=1, secondary_y=True)
-    fig_hybrid_combined.update_xaxes(type="category", **crosshair_xaxis())
-    if initial_x_range_gex:
-        fig_hybrid_combined.update_xaxes(range=initial_x_range_gex)
-    fig_hybrid_combined.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_hybrid_combined.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_hybrid_combined.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_hybrid_combined, use_container_width=True, config=COMMON_CONFIG, key="hybrid_combined_subplots_v400")
-
-    # 감마풋콜 혼합 지표 성능 검증 표 추가
-    hybrid_bottom_conditions = {
-        f"**[빨강] 혼합 저점 1단계 ({hb_th_red:.1f}~{hb_th_orange:.1f}점)**": ((hb_s >= hb_th_red) & (hb_s < hb_th_orange), f"Score_Bottom {hb_th_red:.1f} ~ {hb_th_orange:.1f}점"),
-        f"**[주황] 혼합 저점 2단계 ({hb_th_orange:.1f}~{hb_th_yellow:.1f}점)**": ((hb_s >= hb_th_orange) & (hb_s < hb_th_yellow), f"Score_Bottom {hb_th_orange:.1f} ~ {hb_th_yellow:.1f}점"),
-        f"**[노랑] 혼합 저점 3단계 ({hb_th_yellow:.1f}~{hb_th_green:.1f}점)**": ((hb_s >= hb_th_yellow) & (hb_s < hb_th_green), f"Score_Bottom {hb_th_yellow:.1f} ~ {hb_th_green:.1f}점"),
-        f"**[초록] 혼합 저점 4단계 ({hb_th_green:.1f}~{hb_th_sky:.1f}점)**": ((hb_s >= hb_th_green) & (hb_s < hb_th_sky), f"Score_Bottom {hb_th_green:.1f} ~ {hb_th_sky:.1f}점"),
-        f"**[하늘] 혼합 저점 5단계 ({hb_th_sky:.1f}~{hb_th_navy:.1f}점)**": ((hb_s >= hb_th_sky) & (hb_s < hb_th_navy), f"Score_Bottom {hb_th_sky:.1f} ~ {hb_th_navy:.1f}점"),
-        f"**[남색] 혼합 저점 6단계 ({hb_th_navy:.1f}~{hb_th_purple:.1f}점)**": ((hb_s >= hb_th_navy) & (hb_s < hb_th_purple), f"Score_Bottom {hb_th_navy:.1f} ~ {hb_th_purple:.1f}점"),
-        f"**[보라] 혼합 저점 7단계 ({hb_th_purple:.1f}점 이상)**": (hb_s >= hb_th_purple, f"Score_Bottom >= {hb_th_purple:.1f}점"),
-        f"**종합감지(1단계이상)**": (hb_s >= hb_th_red, f"Score_Bottom >= {hb_th_red:.1f}점 (1단계 이상)"),
-        f"**강력돌파(5단계이상)**": (hb_s >= hb_th_sky, f"Score_Bottom >= {hb_th_sky:.1f}점 (5~7단계)")
-    }
-    hybrid_stats_bottom = calculate_indicator_stats(df_gex, 'QQQ', hybrid_bottom_conditions, window=41, dd_threshold=0.05)
-    hybrid_top_conditions = {
-        f"**[빨강] 혼합 고점 1단계 ({ht_th_red:.1f}~{ht_th_orange:.1f}점)**": ((ht_s >= ht_th_red) & (ht_s < ht_th_orange), f"Score_Top {ht_th_red:.1f} ~ {ht_th_orange:.1f}점"),
-        f"**[주황] 혼합 고점 2단계 ({ht_th_orange:.1f}~{ht_th_yellow:.1f}점)**": ((ht_s >= ht_th_orange) & (ht_s < ht_th_yellow), f"Score_Top {ht_th_orange:.1f} ~ {ht_th_yellow:.1f}점"),
-        f"**[노랑] 혼합 고점 3단계 ({ht_th_yellow:.1f}~{ht_th_green:.1f}점)**": ((ht_s >= ht_th_yellow) & (ht_s < ht_th_green), f"Score_Top {ht_th_yellow:.1f} ~ {ht_th_green:.1f}점"),
-        f"**[초록] 혼합 고점 4단계 ({ht_th_green:.1f}~{ht_th_sky:.1f}점)**": ((ht_s >= ht_th_green) & (ht_s < ht_th_sky), f"Score_Top {ht_th_green:.1f} ~ {ht_th_sky:.1f}점"),
-        f"**[하늘] 혼합 고점 5단계 ({ht_th_sky:.1f}~{ht_th_navy:.1f}점)**": ((ht_s >= ht_th_sky) & (ht_s < ht_th_navy), f"Score_Top {ht_th_sky:.1f} ~ {ht_th_navy:.1f}점"),
-        f"**[남색] 혼합 고점 6단계 ({ht_th_navy:.1f}~{ht_th_purple:.1f}점)**": ((ht_s >= ht_th_navy) & (ht_s < ht_th_purple), f"Score_Top {ht_th_navy:.1f} ~ {ht_th_purple:.1f}점"),
-        f"**[보라] 혼합 고점 7단계 ({ht_th_purple:.1f}점 이상)**": (ht_s >= ht_th_purple, f"Score_Top >= {ht_th_purple:.1f}점"),
-        f"**종합감지(1단계이상)**": (ht_s >= ht_th_red, f"Score_Top >= {ht_th_red:.1f}점 (1단계 이상)"),
-        f"**강력돌파(5단계이상)**": (ht_s >= ht_th_sky, f"Score_Top >= {ht_th_sky:.1f}점 (5~7단계)")
-    }
-    hybrid_stats_top = calculate_top_stats(df_gex, 'QQQ', hybrid_top_conditions, window=41, ru_threshold=0.10)
-    hybrid_bottom_rows = []
-    for item in hybrid_stats_bottom:
-        hybrid_bottom_rows.append({"감지 조건": item['name'], "조건 세부 내용": item['desc'], "발생 횟수": item['triggered'], "적중률 (Hit Rate)": item['hit_rate'], "포착률 (Recall)": item['recall'], "종합 점수": item['score']})
-    hybrid_bottom_stats = pd.DataFrame(hybrid_bottom_rows)
-    render_gamma_stats_table(hybrid_bottom_stats, '감마풋콜 혼합 저점 지표 성능 검증')
-    st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
-    hybrid_top_rows = []
-    for item in hybrid_stats_top:
-        hybrid_top_rows.append({"감지 조건": item['name'], "조건 세부 내용": item['desc'], "발생 횟수": item['triggered'], "적중률 (Hit Rate)": item['hit_rate'], "포착률 (Recall)": item['recall'], "종합 점수": item['score']})
-    hybrid_top_stats = pd.DataFrame(hybrid_top_rows)
-    render_gamma_stats_table(hybrid_top_stats, '감마풋콜 혼합 고점 지표 성능 검증')
-    st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
-
 
 
 def render_monitoring():
@@ -6624,9 +4143,16 @@ def render_monitoring():
     sub_tabs = st.tabs(sub_tab_names)
 
 
-    # ── 소분류 0: 테스트 ──
+    # ── 소분류 0: 기관동향 (종목출입 업데이트 버튼 이동 배치) ──
     with sub_tabs[0]:
-        st.markdown("### 테스트 (TIC 및 버크셔 13F 모니터링)")
+        _c_inst_t, _c_inst_btn = st.columns([4, 1])
+        with _c_inst_t:
+            st.markdown("### 기관동향 (TIC 및 버크셔 13F 모니터링)")
+        with _c_inst_btn:
+            if st.button("종목출입 업데이트", key="monitoring_data_update_v400"):
+                with st.spinner("최신 종목 정보를 가져오는 중입니다..."):
+                    update_tickers()
+                st.rerun()
         import requests
         import urllib.request
         import json
@@ -9330,3781 +6856,60 @@ def render_monitoring():
 
 
 def render_top_us():
-    target_asset = "QQQ"
-    if 'df_pre' in locals():
-        df_top = df_pre.copy()
-    else:
-        df_top = df.copy()
-
-    top_ma_valid = df['qqq_top_ma_filter'].reindex(df.index).fillna(False) if 'qqq_top_ma_filter' in df.columns else (
-        (df['QQQ'] >= df['QQQ'].rolling(10).mean()) &
-        (df['QQQ'] >= df['QQQ'].rolling(20).mean()) &
-        (df['QQQ'] >= df['QQQ'].rolling(30).mean()) &
-        (df['QQQ'] >= df['QQQ'].rolling(40).mean()) &
-        (df['QQQ'] >= df['QQQ'].rolling(50).mean()) &
-        (df['QQQ'] >= df['QQQ'].rolling(60).mean()) &
-        (df['QQQ'] >= df['QQQ'].rolling(70).mean())
-    )
-
-    if '_not_bottom' not in locals():
-        _not_bottom = ~df.get('c_or_final', pd.Series(False, index=df.index)).fillna(False)
-    _nb_top = _not_bottom.reindex(df_top.index).fillna(True) & top_ma_valid.reindex(df_top.index).fillna(False)
-    _nb_top2 = _nb_top
-
-    # 56지표 및 4대통합 고점 분석용 파생 지표 완벽 준비 (2018~2019 룩백 보존)
-    if 'QQQ_Low252' not in df_top.columns:
-        df_top['QQQ_Low252'] = df_top['QQQ'].rolling(252, min_periods=1).min()
-    if 'QQQ_RU' not in df_top.columns:
-        df_top['QQQ_RU'] = (df_top['QQQ'] - df_top['QQQ_Low252']) / (df_top['QQQ_Low252'] + 1e-10)
-    if 'RSI_Div' not in df_top.columns:
-        df_top['QQQ_20H'] = df_top['QQQ'].rolling(20, min_periods=1).max()
-        if 'QQQ_RSI7' in df_top.columns:
-            df_top['RSI7_20H'] = df_top['QQQ_RSI7'].rolling(20, min_periods=1).max()
-            df_top['RSI_Div'] = (df_top['QQQ'] >= df_top['QQQ_20H'] * 0.99) & (df_top['QQQ_RSI7'] < df_top['RSI7_20H'] - 5)
-        elif 'RSI_7' in df_top.columns:
-            df_top['QQQ_RSI7'] = df_top['RSI_7']
-            df_top['RSI7_20H'] = df_top['QQQ_RSI7'].rolling(20, min_periods=1).max()
-            df_top['RSI_Div'] = (df_top['QQQ'] >= df_top['QQQ_20H'] * 0.99) & (df_top['QQQ_RSI7'] < df_top['RSI7_20H'] - 5)
-        else:
-            df_top['RSI_Div'] = False
-    if 'RU_Pct' not in df_top.columns:
-        df_top['RU_Pct'] = df_top['QQQ_RU'].rolling(252, min_periods=60).rank(pct=True)
-
     top_sub_tabs = st.tabs(['7대지표', '공탐변동', '슬로프합', '기울기합', '다중지표', '통합지표'])
-
-    df_test = df.copy()
-
-    def render_color_dates_html_test(score_series, df):
-        color_map_ui = {
-            1: ('rgba(213, 0, 0, 1.0)', 'white', '빨간색(1단계)'),
-            2: ('rgba(239, 108, 0, 1.0)', 'white', '주황색(2단계)'),
-            3: ('rgba(251, 192, 45, 1.0)', 'black', '노란색(3단계)'),
-            4: ('rgba(76, 175, 80, 1.0)', 'white', '초록색(4단계)'),
-            5: ('rgba(129, 212, 250, 1.0)', 'black', '하늘색(5단계)'),
-            6: ('rgba(40, 53, 147, 1.0)', 'white', '남색(6단계)'),
-            7: ('rgba(156, 39, 176, 1.0)', 'white', '보라색(7단계)')
-        }
-        date_color_map = {}
-        for d, s in score_series.items():
-            s = int(s)
-            if s >= 1:
-                bg, fg, name = color_map_ui.get(s, ('black', 'white', ''))
-                date_color_map[d] = (bg, fg)
-
-        all_detected_sorted = sorted(date_color_map.keys(), reverse=True)[:100]
-        if not all_detected_sorted:
-            return "<div style='font-size:0.75rem; color:#888;'>최근 감지 이력이 없습니다.</div>"
-
-        TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-        TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-        date_cells = "".join([f"<td style='background:{date_color_map[d][0]};color:white !important;font-weight:bold;{TD_SIG}'>{fmt_date_kor(d)}</td>" for d in all_detected_sorted])
-        vix_cells = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df.loc[d, 'VIX']:.2f}</td>" for d in all_detected_sorted])
-        fgi_cells = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df.loc[d, 'FearGreedIndex']:.1f}</td>" for d in all_detected_sorted])
-
-        if '(FGI-VIX)/5' in df.columns:
-            fv5_cells = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df.loc[d, '(FGI-VIX)/5']:.2f}</td>" for d in all_detected_sorted])
-        else:
-            fv5_cells = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>-</td>" for d in all_detected_sorted])
-
-        _html_val = (
-            f"<div style='margin-bottom:0.5rem;margin-top:0.3rem;'>"
-            f"<span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 색깔 감지 날짜 (최근 100개)</span>"
-            f"<div style='overflow-x:auto;margin-top:3px;'>"
-            f"<table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>"
-            f"<tbody>"
-            f"<tr><th style='{TH_SIG}'>날짜</th>{date_cells}</tr>"
-            f"<tr><th style='{TH_SIG}'>VIX</th>{vix_cells}</tr>"
-            f"<tr><th style='{TH_SIG}'>FGI</th>{fgi_cells}</tr>"
-            f"<tr><th style='{TH_SIG}'>FV5</th>{fv5_cells}</tr>"
-            f"</tbody>"
-            f"</table></div></div>"
-        )
-        return _html_val
-
-    color_map = {
-        1: 'rgba(213, 0, 0, 1.0)',
-        2: 'rgba(239, 108, 0, 1.0)',
-        3: 'rgba(251, 192, 45, 1.0)',
-        4: 'rgba(76, 175, 80, 1.0)',
-        5: 'rgba(129, 212, 250, 1.0)',
-        6: 'rgba(40, 53, 147, 1.0)',
-        7: 'rgba(156, 39, 176, 1.0)'
-    }
-    color_name_map = {1: '빨간색', 2: '주황색', 3: '노란색', 4: '초록색', 5: '하늘색', 6: '남색', 7: '보라색'}
-    hd = [fmt_date_kor(d) for d in df_test.index]
-    bg_height = float(df_test['QQQ'].max()) * 1.2
-
-    if active_period_days:
-        target_dt = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
-        try:
-            start_idx = df_test.index.get_indexer([target_dt], method='nearest')[0]
-        except:
-            start_idx = max(0, len(df_test) - active_period_days)
-    else:
-        start_idx = 0
-    end_idx = len(df_test) - 1
-
-    if start_idx < len(df_test):
-        qqq_slice = df_test['QQQ'].iloc[start_idx:end_idx+1]
-        qmin = float(qqq_slice.min())
-        qmax = float(qqq_slice.max())
-    else:
-        qmin = float(df_test['QQQ'].min())
-        qmax = float(df_test['QQQ'].max())
-
-    with top_sub_tabs[1]:
-        # QQQ 고점 공탐변동 (저점 공탐변동과 100% 동일한 VIX / FGI / (FGI-VIX)/5 구성)
-        qqq_filter = top_ma_valid
-        _not_bottom = (~df['qqq_bottom_Panic_flag']) if 'qqq_bottom_Panic_flag' in df.columns else pd.Series(True, index=df.index)
-        _cond_base = _not_bottom & qqq_filter
-
-        fv_r, fv_o, fv_y, fv_g, fv_s, fv_n, fv_p = get_7step_target_cutoffs_float(df.loc[_cond_base, '(FGI-VIX)/5'], ascending=False)
-
-        # 0~7단계 점수를 df['fv5_slope_detect_count']에 저장하여 7대지표 탭과 실시간 1:1 연동
-        _fv_sc = np.zeros(len(df), dtype=int)
-        _fv_sc = np.where((df['(FGI-VIX)/5'] >= fv_r) & _cond_base, 1, _fv_sc)
-        _fv_sc = np.where((df['(FGI-VIX)/5'] >= fv_o) & _cond_base, 2, _fv_sc)
-        _fv_sc = np.where((df['(FGI-VIX)/5'] >= fv_y) & _cond_base, 3, _fv_sc)
-        _fv_sc = np.where((df['(FGI-VIX)/5'] >= fv_g) & _cond_base, 4, _fv_sc)
-        _fv_sc = np.where((df['(FGI-VIX)/5'] >= fv_s) & _cond_base, 5, _fv_sc)
-        _fv_sc = np.where((df['(FGI-VIX)/5'] >= fv_n) & _cond_base, 6, _fv_sc)
-        _fv_sc = np.where((df['(FGI-VIX)/5'] >= fv_p) & _cond_base, 7, _fv_sc)
-        df['fv5_slope_detect_count'] = pd.Series(_fv_sc, index=df.index)
-
-        color_cond_map_top = [
-            ((df['(FGI-VIX)/5'] >= fv_p) & _cond_base, '#9C27B0', '#FFFFFF', 'rgba(156, 39, 176, 1.0)'),
-            ((df['(FGI-VIX)/5'] >= fv_n) & (df['(FGI-VIX)/5'] < fv_p) & _cond_base, '#283593', '#FFFFFF', 'rgba(40, 53, 147, 1.0)'),
-            ((df['(FGI-VIX)/5'] >= fv_s) & (df['(FGI-VIX)/5'] < fv_n) & _cond_base, '#81D4FA', '#000000', 'rgba(129, 212, 250, 1.0)'),
-            ((df['(FGI-VIX)/5'] >= fv_g) & (df['(FGI-VIX)/5'] < fv_s) & _cond_base, '#4CAF50', '#FFFFFF', 'rgba(76, 175, 80, 1.0)'),
-            ((df['(FGI-VIX)/5'] >= fv_y) & (df['(FGI-VIX)/5'] < fv_g) & _cond_base, '#FBC02D', '#000000', 'rgba(251, 192, 45, 1.0)'),
-            ((df['(FGI-VIX)/5'] >= fv_o) & (df['(FGI-VIX)/5'] < fv_y) & _cond_base, '#EF6C00', '#000000', 'rgba(239, 108, 0, 1.0)'),
-            ((df['(FGI-VIX)/5'] >= fv_r) & (df['(FGI-VIX)/5'] < fv_o) & _cond_base, '#D50000', '#FFFFFF', 'rgba(213, 0, 0, 1.0)'),
-        ]
-
-        date_color_map_top = {}
-        for cond, bg, fg, _ in reversed(color_cond_map_top):
-            for d in df[cond].index:
-                date_color_map_top[d] = (bg, fg)
-        all_detected_top_sorted = sorted(date_color_map_top.keys(), reverse=True)[:100]
-
-        TH_SIG_TOP = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-        TD_SIG_TOP = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-        date_cells_top = "".join([f"<td style='background:{date_color_map_top[d][0]};color:white;font-weight:bold;{TD_SIG_TOP}'>{fmt_date_kor(d)}</td>" for d in all_detected_top_sorted]) if all_detected_top_sorted else ""
-        vix_cells_top = "".join([f"<td style='color:{date_color_map_top[d][0]};font-weight:bold;{TD_SIG_TOP}'>{df.loc[d, 'VIX']:.2f}</td>" for d in all_detected_top_sorted]) if all_detected_top_sorted else ""
-        fgi_cells_top = "".join([f"<td style='color:{date_color_map_top[d][0]};font-weight:bold;{TD_SIG_TOP}'>{df.loc[d, 'FearGreedIndex']:.1f}</td>" for d in all_detected_top_sorted]) if all_detected_top_sorted else ""
-        fv5_cells_top = "".join([f"<td style='color:{date_color_map_top[d][0]};font-weight:bold;{TD_SIG_TOP}'>{df.loc[d, '(FGI-VIX)/5']:.2f}</td>" for d in all_detected_top_sorted]) if all_detected_top_sorted else ""
-
-        _u1 = (
-            f"<div style='margin-bottom:0.2rem;'>"
-            f"<span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 색깔 감지 날짜 (최근 100개)</span>"
-            f"<div style='overflow-x:auto;margin-top:3px;'>"
-            f"<table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>"
-            f"<tbody>"
-            f"<tr><th style='{TH_SIG_TOP}'>날짜</th>{date_cells_top}</tr>"
-            f"<tr><th style='{TH_SIG_TOP}'>VIX</th>{vix_cells_top}</tr>"
-            f"<tr><th style='{TH_SIG_TOP}'>FGI</th>{fgi_cells_top}</tr>"
-            f"<tr><th style='{TH_SIG_TOP}'>FV5</th>{fv5_cells_top}</tr>"
-            f"</tbody>"
-            f"</table></div></div>"
-        )
-        st.session_state['summary_us_high_1_panic'] = _u1
-        st.markdown(_u1, unsafe_allow_html=True)
-
-        hd_df = [fmt_date_kor(d) for d in df.index]
-
-        fig_dsi = make_subplots(specs=[[{"secondary_y": True}]])
-        add_ma_lines_to_chart(fig_dsi, df, 'QQQ', hd_df, secondary_y=False)
-        fig_dsi.add_trace(go.Scatter(x=hd_df, y=df['QQQ'], name=target_asset, mode='lines+markers', line=dict(color='rgba(0, 0, 0, 0.5)', width=3), marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)), showlegend=False, hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'), secondary_y=False)
-        fig_dsi.add_trace(go.Scatter(x=hd_df, y=df['VIX'], name='VIX', line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7), showlegend=False, hovertemplate='VIX: %{y:.2f}<extra></extra>'), secondary_y=True)
-        fig_dsi.add_trace(go.Scatter(x=hd_df, y=df['FearGreedIndex'], name='FGI', line=dict(color='rgba(235, 170, 0, 0.95)', width=0.7), showlegend=False, hovertemplate='FGI: %{y:.1f}<extra></extra>'), secondary_y=True)
-        fig_dsi.add_trace(go.Scatter(x=hd_df, y=df['(FGI-VIX)/5'], name='(FGI-VIX)/5', line=dict(color='rgba(0, 128, 0, 0.7)', width=0.7), showlegend=False, hovertemplate='(FGI-VIX)/5: %{y:.2f}<extra></extra>'), secondary_y=True)
-
-        max_qqq_top_p = float(df['QQQ'].max()) * 1.2
-        for cond_bar, _bg, _fg, bar_color in color_cond_map_top:
-            fig_dsi.add_trace(go.Bar(x=hd_df, y=np.where(cond_bar, max_qqq_top_p, np.nan), marker_color=bar_color, showlegend=False, marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), secondary_y=False)
-
-        if active_period_days:
-            target_date_dsi = datetime.date.today() - datetime.timedelta(days=active_period_days)
-            detected_dsi = [i for i, d in enumerate(df.index) if d >= pd.to_datetime(target_date_dsi)]
-            initial_x_dsi = [detected_dsi[0], len(hd_df) - 1] if detected_dsi else None
-            if detected_dsi:
-                qqq_1y_dsi = df['QQQ'].iloc[detected_dsi[0]:]
-                qmin_dsi, qmax_dsi = float(qqq_1y_dsi.min()), float(qqq_1y_dsi.max())
-            else:
-                qmin_dsi, qmax_dsi = float(df['QQQ'].min()), float(df['QQQ'].max())
-        else:
-            initial_x_dsi = None
-            qmin_dsi, qmax_dsi = float(df['QQQ'].min()), float(df['QQQ'].max())
-
-        fig_dsi.update_layout(
-            **COMMON_LAYOUT,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
-            showlegend=False,
-            barmode='overlay',
-            bargap=0
-        )
-        if initial_x_dsi:
-            fig_dsi.update_xaxes(range=initial_x_dsi, type='category', **crosshair_xaxis())
-        else:
-            fig_dsi.update_xaxes(type='category', **crosshair_xaxis())
-
-        fig_dsi.update_yaxes(range=[qmin_dsi * 0.95, qmax_dsi * 1.05], **crosshair_yaxis(), secondary_y=False)
-        fig_dsi.update_yaxes(**crosshair_yaxis(range=[-10, 120]), secondary_y=True)
-        fig_dsi.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_dsi, use_container_width=True, config=COMMON_CONFIG, key="tab_top1_dsi_chart_v480_qqq")
-
-        fgi_top_conditions_us = {
-            f"**[빨간색] 1단계 (FV5 {fv_r:.2f}~{fv_o:.2f})**": ((df['(FGI-VIX)/5'] >= fv_r) & (df['(FGI-VIX)/5'] < fv_o) & _cond_base, f"FV5 {fv_r:.2f} ~ {fv_o:.2f}"),
-            f"**[주황색] 2단계 (FV5 {fv_o:.2f}~{fv_y:.2f})**": ((df['(FGI-VIX)/5'] >= fv_o) & (df['(FGI-VIX)/5'] < fv_y) & _cond_base, f"FV5 {fv_o:.2f} ~ {fv_y:.2f}"),
-            f"**[노란색] 3단계 (FV5 {fv_y:.2f}~{fv_g:.2f})**": ((df['(FGI-VIX)/5'] >= fv_y) & (df['(FGI-VIX)/5'] < fv_g) & _cond_base, f"FV5 {fv_y:.2f} ~ {fv_g:.2f}"),
-            f"**[초록색] 4단계 (FV5 {fv_g:.2f}~{fv_s:.2f})**": ((df['(FGI-VIX)/5'] >= fv_g) & (df['(FGI-VIX)/5'] < fv_s) & _cond_base, f"FV5 {fv_g:.2f} ~ {fv_s:.2f}"),
-            f"**[하늘색] 5단계 (FV5 {fv_s:.2f}~{fv_n:.2f})**": ((df['(FGI-VIX)/5'] >= fv_s) & (df['(FGI-VIX)/5'] < fv_n) & _cond_base, f"FV5 {fv_s:.2f} ~ {fv_n:.2f}"),
-            f"**[남색] 6단계 (FV5 {fv_n:.2f}~{fv_p:.2f})**": ((df['(FGI-VIX)/5'] >= fv_n) & (df['(FGI-VIX)/5'] < fv_p) & _cond_base, f"FV5 {fv_n:.2f} ~ {fv_p:.2f}"),
-            f"**[보라색] 7단계 (FV5 >= {fv_p:.2f})**": ((df['(FGI-VIX)/5'] >= fv_p) & _cond_base, f"FV5 >= {fv_p:.2f}"),
-            f"**공탐변동 종합 감지 (FV5 >= {fv_r:.2f})**": ((df['(FGI-VIX)/5'] >= fv_r) & _cond_base, f"FV5 >= {fv_r:.2f} (1단계 이상 감지)"),
-            f"**강력돌파(5단계이상, FV5 >= {fv_s:.2f})**": ((df['(FGI-VIX)/5'] >= fv_s) & _cond_base, f"FV5 >= {fv_s:.2f} (5~7단계 감지)")
-        }
-        stats_top_fv5_multi = calculate_top_stats(df, target_asset, fgi_top_conditions_us, ru_threshold=0.10)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-        render_top_stats_table(stats_top_fv5_multi, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-
-
-    with top_sub_tabs[2]:
-        SLOPE_TOP_CHARTS = [
-        (2, 10, '슬로프10일합', 24.9),
-        (3, 20, '슬로프20일합', 31.9),
-        (4, 30, '슬로프30일합', 40.9),
-        (5, 40, '슬로프40일합', 43.9),
-        (6, 50, '슬로프50일합', 48.1),
-        (7, 60, '슬로프60일합', 58.5),
-        (8, 70, '슬로프70일합', 70.0),
-    ]
-
-        # 동시 감지 갯수 계산 및 저장 (저점일 및 10~70일선 하회 제외)
-        _not_bottom_slope = (~df.get('qqq_bottom_slope_flag', pd.Series(False, index=df.index)).fillna(False)) & top_ma_valid
-        _raw_top_sl = sum(((df[sfc] >= thresh) & _not_bottom_slope).astype(int) for _, _, sfc, thresh in SLOPE_TOP_CHARTS if sfc in df.columns)
-        top_slope_detect_count = pd.Series(np.where(
-            ((_raw_top_sl == 1) & (df['QQQ_RSI7'] >= 85.0)) |
-            ((_raw_top_sl == 2) & (df['QQQ_RSI7'] >= 75.7)) |
-            ((_raw_top_sl == 3) & (df['QQQ_RSI7'] >= 57.9)) |
-            (_raw_top_sl >= 4), _raw_top_sl, 0), index=df.index)
-        df['top_slope_detect_count'] = top_slope_detect_count
-# 상한 돌파 신호 감지표 (저점일 제외, 1~3단계 단기 과열 필터 적용)
-        all_top_sl = []
-        for _, days_t, sfc, thresh in SLOPE_TOP_CHARTS:
-            if sfc in df.columns:
-                _cond_sl = (df[sfc] >= thresh) & _not_bottom_slope
-                all_top_sl.extend(df[_cond_sl].index.tolist())
-        dc_top_sl = Counter(all_top_sl)
-        parent_dates_sl = [dt for dt in sorted(list(set(all_top_sl)), reverse=True) if df.loc[dt, 'top_slope_detect_count'] >= 1]
-
-        # 7단계 슬로프합 동시 감지 갯수 단계 (1~7개 고정)
-        sl_r, sl_o, sl_y, sl_g, sl_s, sl_n, sl_p = 1, 2, 3, 4, 5, 6, 7
-
-        if parent_dates_sl:
-            r100_sl = parent_dates_sl[:100]
-            dates_row_sl = []
-            counts_row_sl = []
-            for dt in r100_sl:
-                cnt = dc_top_sl.get(dt, 1)
-                bg = '#9C27B0' if cnt >= sl_p else '#283593' if cnt >= sl_n else '#81D4FA' if cnt >= sl_s else '#4CAF50' if cnt >= sl_g else '#FBC02D' if cnt >= sl_y else '#EF6C00' if cnt >= sl_o else '#D50000'
-                fg = "#FFF"
-                dates_row_sl.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-
-                detected_items = []
-                for _, days, sc_col, th in SLOPE_TOP_CHARTS:
-                    if sc_col in df.columns and dt in df.index and df.loc[dt, sc_col] >= th:
-                        val_diff_pct = (df.loc[dt, sc_col] - th) / th
-                        if 0.0 <= val_diff_pct <= 0.40:
-                            color = '#4CAF50'
-                        elif 0.40 < val_diff_pct <= 0.60:
-                            color = '#FBC02D'
-                        elif 0.60 < val_diff_pct <= 0.80:
-                            color = '#D50000'
-                        else:
-                            color = '#595959'
-                        detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-                    else:
-                        detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-
-                val_str = "<br>".join(detected_items)
-                counts_row_sl.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-
-            dates_str_val2 = "".join(dates_row_sl)
-            counts_str_val2 = "".join(counts_row_sl)
-            _u2 = (
-                f"<div style='margin-bottom:0.3rem;overflow-x:auto;'>"
-                f"<span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 고점 과열 감지 날짜 (최근 100개, 저점 감지일 제외)</span>"
-                f"<table style='border-collapse:collapse;margin-top:3px;text-align:center;'>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>{dates_str_val2}</tr>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>감지</th>{counts_str_val2}</tr>"
-                f"</table></div>"
-            )
-            st.session_state['summary_us_high_2_slope'] = _u2
-            st.markdown(_u2, unsafe_allow_html=True)
-
-        slope_options = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-        selected_slopes = ["슬로프통합"]
-
-        hd_top_sl = [fmt_date_kor(d) for d in df.index]
-
-        if not selected_slopes:
-            st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-        else:
-            num_charts = len(selected_slopes)
-            fig_top_sl = make_subplots(rows=num_charts, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, num_charts * 480), 4) if num_charts > 1 else 0.0),
-                subplot_titles=tuple(selected_slopes),
-                specs=[[{"secondary_y": True}]]*num_charts)
-
-            chart_info_map = {
-                10: ('슬로프10일합', 24.9),
-                20: ('슬로프20일합', 31.9),
-                30: ('슬로프30일합', 40.9),
-                40: ('슬로프40일합', 43.9),
-                50: ('슬로프50일합', 48.1),
-                60: ('슬로프60일합', 58.5),
-                70: ('슬로프70일합', 70.0),
-        }
-
-            for idx, choice in enumerate(selected_slopes):
-                row_i = idx + 1
-                sf = (idx == 0)
-
-                if choice == "슬로프통합":
-                    add_ma_lines_to_chart(fig_top_sl, df, 'QQQ', hd_top_sl, row=row_i, col=1, secondary_y=False)
-                    fig_top_sl.add_trace(go.Scatter(x=hd_top_sl,y=df['QQQ'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='qqq',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-
-                    detect_levels_sl = [
-                        ((df['top_slope_detect_count'] >= sl_r) & (df['top_slope_detect_count'] < sl_o), 'rgba(213, 0, 0, 1.0)'),
-                        ((df['top_slope_detect_count'] >= sl_o) & (df['top_slope_detect_count'] < sl_y), 'rgba(239, 108, 0, 1.0)'),
-                        ((df['top_slope_detect_count'] >= sl_y) & (df['top_slope_detect_count'] < sl_g), 'rgba(251, 192, 45, 1.0)'),
-                        ((df['top_slope_detect_count'] >= sl_g) & (df['top_slope_detect_count'] < sl_s), 'rgba(76, 175, 80, 1.0)'),
-                        ((df['top_slope_detect_count'] >= sl_s) & (df['top_slope_detect_count'] < sl_n), 'rgba(129, 212, 250, 1.0)'),
-                        ((df['top_slope_detect_count'] >= sl_n) & (df['top_slope_detect_count'] < sl_p), 'rgba(40, 53, 147, 1.0)'),
-                        ((df['top_slope_detect_count'] >= sl_p), 'rgba(156, 39, 176, 1.0)'),
-                    ]
-                    for cond_bar, bar_color in detect_levels_sl:
-                        fig_top_sl.add_trace(go.Bar(x=hd_top_sl,
-                            y=np.where(cond_bar, float(df['QQQ'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False,
-                            marker_line_width=0.5,
-                            marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-
-                else:
-                    days = int(choice.replace("일합", ""))
-                    sc, thresh = chart_info_map[days]
-
-                    add_ma_lines_to_chart(fig_top_sl, df, 'QQQ', hd_top_sl, row=row_i, col=1, secondary_y=False)
-                    fig_top_sl.add_trace(go.Scatter(x=hd_top_sl,y=df['QQQ'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='qqq',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                    fig_top_sl.add_trace(go.Scatter(x=hd_top_sl,y=df[sc],name=f'슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-                    fig_top_sl.add_trace(go.Scatter(x=hd_top_sl,y=[thresh]*len(hd_top_sl),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper_top',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-
-                    diff_pct = (df[sc] - thresh) / thresh
-                    top_cond_vals = [
-                        (((diff_pct >= 0.0) & (diff_pct <= 0.40)) & _not_bottom_slope, 'rgba(76, 175, 80, 1.0)'),
-                        (((diff_pct > 0.40) & (diff_pct <= 0.60)) & _not_bottom_slope, 'rgba(251, 192, 45, 1.0)'),
-                        (((diff_pct > 0.60) & (diff_pct <= 0.80)) & _not_bottom_slope, 'rgba(213, 0, 0, 1.0)'),
-                        ((diff_pct > 0.80) & _not_bottom_slope, 'rgba(0, 0, 0, 0.5)'),
-                    ]
-                    for tc, tfc in top_cond_vals:
-                        fig_top_sl.add_trace(go.Bar(x=hd_top_sl, y=np.where(tc, float(df['QQQ'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-
-            if active_period_days:
-                target_date_tsl = datetime.date.today() - datetime.timedelta(days=active_period_days)
-                detected_tsl = [i for i, d in enumerate(df.index) if d >= pd.to_datetime(target_date_tsl)]
-                initial_x_tsl = [detected_tsl[0], len(hd_top_sl) - 1] if detected_tsl else None
-                if detected_tsl:
-                    qqq_1y_tsl = df['QQQ'].iloc[detected_tsl[0]:]
-                    qmin_tsl, qmax_tsl = float(qqq_1y_tsl.min()), float(qqq_1y_tsl.max())
-                else:
-                    qmin_tsl, qmax_tsl = float(df['QQQ'].min()), float(df['QQQ'].max())
-            else:
-                initial_x_tsl = None
-                qmin_tsl, qmax_tsl = float(df['QQQ'].min()), float(df['QQQ'].max())
-
-            chart_height = max(480, num_charts * 480)
-            layout_params_tsl = COMMON_LAYOUT.copy()
-            layout_params_tsl.pop('shapes', None)
-
-            shapes = []
-            for idx in range(num_charts):
-                y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-        # rect shape removed
-
-            fig_top_sl.update_layout(**layout_params_tsl, height=chart_height, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes)
-
-            for idx, choice in enumerate(selected_slopes):
-                row_i = idx + 1
-                fig_top_sl.update_yaxes(range=[qmin_tsl*0.95,qmax_tsl*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-                if choice == "슬로프통합":
-                    fig_top_sl.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-                else:
-                    fig_top_sl.update_yaxes(range=[-180,250],tick0=-180,dtick=30,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-
-            if initial_x_tsl:
-                fig_top_sl.update_xaxes(range=initial_x_tsl, type='category', **crosshair_xaxis())
-            else:
-                fig_top_sl.update_xaxes(type='category', **crosshair_xaxis())
-            fig_top_sl.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-
-            fig_top_sl.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_sl.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_sl.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-            st.plotly_chart(fig_top_sl, use_container_width=True, config=COMMON_CONFIG, key="top_tab_slope_chart_v400")
-
-        # 슬로프합 고점 검증결과 표
-        slope_top_conditions = {
-            "**10일합 상한돌파**": ((df['슬로프10일합'] >= 24.9) & _not_bottom_slope, "슬로프10일합 ≥ 24.9"),
-            "**20일합 상한돌파**": ((df['슬로프20일합'] >= 31.9) & _not_bottom_slope, "슬로프20일합 ≥ 31.9"),
-            "**30일합 상한돌파**": ((df['슬로프30일합'] >= 40.9) & _not_bottom_slope, "슬로프30일합 ≥ 40.9"),
-            "**40일합 상한돌파**": ((df['슬로프40일합'] >= 43.9) & _not_bottom_slope, "슬로프40일합 ≥ 43.9"),
-            "**50일합 상한돌파**": ((df['슬로프50일합'] >= 48.1) & _not_bottom_slope, "슬로프50일합 ≥ 48.1"),
-            "**60일합 상한돌파**": ((df['슬로프60일합'] >= 58.5) & _not_bottom_slope, "슬로프60일합 ≥ 58.5"),
-            "**70일합 상한돌파**": ((df['슬로프70일합'] >= 70.0) & _not_bottom_slope, "슬로프70일합 ≥ 70.0"),
-            "**슬로프합 고점 종합**": (
-                ((df['슬로프10일합'] >= 24.9) | (df['슬로프20일합'] >= 31.9) | (df['슬로프30일합'] >= 40.9) | (df['슬로프40일합'] >= 43.9) | (df['슬로프50일합'] >= 48.1) | (df['슬로프60일합'] >= 58.5) | (df['슬로프70일합'] >= 70.0)) & _not_bottom_slope,
-                "1개 이상 상한선 돌파 (저점일 및 10~70MA 하회 제외)"
-            )
-    }
-        # 7단계 색깔 막대그래프 1:1 완전 연동 실시간 지표검증결과 (QQQ 고점 슬로프합 기준)
-        slope_multi_conditions_us = {
-            f"**[보라] 7단계 ({sl_p}개 이상)**": (df['top_slope_detect_count'] >= sl_p, f"동시 감지 {sl_p}개 이상"),
-            f"**[남색] 6단계 ({sl_n}~{sl_p-1}개)**": ((df['top_slope_detect_count'] >= sl_n) & (df['top_slope_detect_count'] < sl_p), f"동시 감지 {sl_n}~{sl_p-1}개"),
-            f"**[하늘] 5단계 ({sl_s}~{sl_n-1}개)**": ((df['top_slope_detect_count'] >= sl_s) & (df['top_slope_detect_count'] < sl_n), f"동시 감지 {sl_s}~{sl_n-1}개"),
-            f"**[초록] 4단계 ({sl_g}~{sl_s-1}개)**": ((df['top_slope_detect_count'] >= sl_g) & (df['top_slope_detect_count'] < sl_s), f"동시 감지 {sl_g}~{sl_s-1}개"),
-            f"**[노랑] 3단계 ({sl_y}~{sl_g-1}개)**": ((df['top_slope_detect_count'] >= sl_y) & (df['top_slope_detect_count'] < sl_g), f"동시 감지 {sl_y}개 & RSI7 >= 57.9"),
-            f"**[주황] 2단계 ({sl_o}~{sl_y-1}개)**": ((df['top_slope_detect_count'] >= sl_o) & (df['top_slope_detect_count'] < sl_y), f"동시 감지 {sl_o}개 & RSI7 >= 75.7"),
-            f"**[빨강] 1단계 ({sl_r}~{sl_o-1}개)**": ((df['top_slope_detect_count'] >= sl_r) & (df['top_slope_detect_count'] < sl_o), f"동시 감지 {sl_r}개 & RSI7 >= 85.0"),
-        "**종합감지(1단계이상)**": (df['top_slope_detect_count'] >= sl_r, f"동시 감지 {sl_r}개 이상"),
-            f"**강력돌파(5단계이상)**": (df['top_slope_detect_count'] >= sl_s, f"동시 감지 {sl_s}개 이상 (5~7단계)")
-    }
-        stats_top_sl_multi = calculate_top_stats(df, target_asset, slope_multi_conditions_us)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-        render_top_stats_table(stats_top_sl_multi, f"고점 지표검증결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-        stats_top_sl = calculate_top_stats(df, target_asset, slope_top_conditions)
-        render_top_stats_table(stats_top_sl, f"슬로프 10~70일합 고점 검증결과 통계 ({target_asset} 고점 대비)")
-
-    # ── 소분류 4: 다중지표 고점 ──
-    with top_sub_tabs[4]:
-        _not_bottom_multi = ~df.get('qqq_bottom_multi_flag', pd.Series(False, index=df.index)).fillna(False)
-        _nb_top = _not_bottom_multi.reindex(df_top.index).fillna(True) & top_ma_valid.reindex(df_top.index).fillna(False)
-
-        # QQQ_RU 백분위 추가 (저점 DD_Pct 대칭용, 2018~2019 룩백 보존)
-        if 'RU_Pct' not in df_top.columns:
-            df_top['RU_Pct'] = df_top['QQQ_RU'].rolling(252, min_periods=60).rank(pct=True)
-
-        # 신규 7개 고점 과열 보조지표 (RSI2, StochRSI, MACD_Hist_Z, ROC10, CCI_Proxy)
-        if 'QQQ_RSI2' not in df_top.columns:
-            _d_qqq = df_top['QQQ'].diff()
-            _g2 = _d_qqq.clip(lower=0).rolling(2, min_periods=1).mean()
-            _l2 = (-_d_qqq.clip(upper=0)).rolling(2, min_periods=1).mean()
-            df_top['QQQ_RSI2'] = 100.0 - (100.0 / (1.0 + _g2 / (_l2 + 1e-9)))
-        if 'QQQ_StochRSI' not in df_top.columns:
-            _rsi_min14 = df_top['QQQ_RSI'].rolling(14, min_periods=1).min()
-            _rsi_max14 = df_top['QQQ_RSI'].rolling(14, min_periods=1).max()
-            df_top['QQQ_StochRSI'] = (df_top['QQQ_RSI'] - _rsi_min14) / (_rsi_max14 - _rsi_min14 + 1e-9)
-        if 'QQQ_MACD_Hist_Z' not in df_top.columns:
-            _mh_m = df_top['MACD_Hist'].rolling(60, min_periods=10).mean()
-            _mh_s = df_top['MACD_Hist'].rolling(60, min_periods=10).std()
-            df_top['QQQ_MACD_Hist_Z'] = (df_top['MACD_Hist'] - _mh_m) / (_mh_s + 1e-9)
-        if 'QQQ_ROC10' not in df_top.columns:
-            df_top['QQQ_ROC10'] = df_top['QQQ'].pct_change(10) * 100.0
-        if 'QQQ_CCI_Proxy' not in df_top.columns:
-            _ma20_q = df_top['QQQ'].rolling(20, min_periods=1).mean()
-            _md20_q = (df_top['QQQ'] - _ma20_q).abs().rolling(20, min_periods=1).mean()
-            df_top['QQQ_CCI_Proxy'] = (df_top['QQQ'] - _ma20_q) / (0.015 * _md20_q + 1e-9) / 100.0
-
-        factor = 0.65
-
-        # 56개 고점 후보 조건들 (기존 49개 + 신규 고점 과열 보조지표 7개)
-        top_multi_conditions_list = [
-            # 지표개발 반전 19개
-            (df_top['QQQ_%B'] * (df_top['HYG_RSI'] / 100) >= 0.75 * factor) & _nb_top,
-            ((100 - df_top['FearGreedIndex']) * np.exp(-df_top['TNX_ROC'] * 2) / (df_top['VIX'] + 1e-10) >= 6.0 * factor) & _nb_top,
-            (((df_top['FearGreedIndex'] - 50) / 20 + (df_top['QQQ_RSI'] - 50) / 15 + (df_top['QQQ_%B'] - 0.5) / 0.25 - df_top['VIX_Z']) >= 4.0 * factor) & _nb_top,
-            ((df_top['QQQ_%B'] >= 0.99 * factor) & (df_top['FearGreedIndex'] >= 94 * factor) & (df_top['VIX'] <= 12 / factor)) & _nb_top,
-            ((df_top['QQQ_%B'] >= 1.05 * factor) & (df_top['FearGreedIndex'] >= 93 * factor)) & _nb_top,
-            ((df_top['슬로프10일합'] >= 16.5) & (df_top['VIX'] <= 12 / factor) & (df_top['FearGreedIndex'] >= 91 * factor)) & _nb_top,
-            ((df_top['슬로프40일합'] >= 31.0) & (df_top['FearGreedIndex'] >= 92 * factor) & (df_top['QQQ_%B'] >= 0.98 * factor)) & _nb_top,
-            ((df_top['HYG_RSI'] >= 82 * factor) & (df_top['VIX'] <= 11 / factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] >= 92 * factor) & (df_top['VIX'] <= 13 / factor) & (df_top['HYG_RSI'] >= 78 * factor)) & _nb_top,
-            ((df_top['슬로프5일합'] >= 12.5) & (df_top['QQQ_RSI'] >= 78 * factor) & (df_top['VIX'] <= 13 / factor)) & _nb_top,
-            ((df_top['QQQ_RSI7'] >= 85 * factor) & (df_top['FearGreedIndex'] >= 85 * factor)) & _nb_top,
-            ((df_top['QQQ_RSI7'] >= 82 * factor) & (df_top['FearGreedIndex'] >= 88 * factor)) & _nb_top,
-            ((df_top['QQQ_RSI7'] >= 80 * factor) & (df_top['FearGreedIndex'] >= 88 * factor)) & _nb_top,
-            ((df_top['QQQ_RSI7'] >= 78 * factor) & (df_top['FearGreedIndex'] >= 88 * factor)) & _nb_top,
-            ((df_top['VVIX_Z'] <= -2.5 * factor) & (df_top['FearGreedIndex'] >= 85 * factor)) & _nb_top,
-            ((df_top['VVIX_Z'] <= -2.0 * factor) & (df_top['FearGreedIndex'] >= 80 * factor)) & _nb_top,
-            ((df_top['VVIX_Pct'] <= 0.10 * factor) & (df_top['FearGreedIndex'] >= 90 * factor)) & _nb_top,
-            ((df_top['VVIX_Pct'] <= 0.10 * factor) & (df_top['QQQ_RSI7'] >= 78 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'].diff(7) >= 20 * factor) & (df_top['VIX_Pct'] <= 0.15 * factor)) & _nb_top,
-            # 적중집중 반전 10개
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 72 * factor) & (df_top['VVIX_Pct'] <= 0.30 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 60 * factor) & (df_top['VVIX_Pct'] <= 0.30 * factor)) & _nb_top,
-            (((df_top['QQQ_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 6.5 * factor) & (df_top['FearGreedIndex'] >= 82 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            (((1000 / (df_top['VIX'] * df_top['VVIX'] + 1e-5)) >= 1.0 * factor) & (df_top['FearGreedIndex'] >= 90 * factor) & (df_top['QQQ_RU'] >= 0.25 * factor)) & _nb_top,
-            (((1000 / (df_top['VIX'] * df_top['VVIX'] + 1e-5)) >= 1.0 * factor) & (df_top['FearGreedIndex'] >= 90 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 65 * factor) & (df_top['VVIX_Pct'] <= 0.30 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 50 * factor) & (df_top['VVIX_Pct'] <= 0.30 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 72 * factor) & (df_top['VVIX_Pct'] <= 0.20 * factor)) & _nb_top,
-            ((np.log(np.maximum(-df_top['VVIX_Z'] + 5.0, 1e-5)) * (1 - df_top['VIX_Pct']) >= 1.0 * factor) & (df_top['FearGreedIndex'] >= 88 * factor) & (df_top['QQQ_%B'] >= 0.85 * factor)) & _nb_top,
-            (((100 - df_top['FearGreedIndex']) * np.exp(-df_top['TNX_ROC'] * 3) <= 15 / factor) & (df_top['QQQ_RSI7'] >= 72 * factor) & (df_top['VIX_Pct'] <= 0.20 * factor)) & _nb_top,
-            # 균형집중 반전 10개
-            (((df_top['QQQ_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 5.5 * factor) & (df_top['FearGreedIndex'] >= 70 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            (((df_top['QQQ_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 4.5 * factor) & (df_top['FearGreedIndex'] >= 78 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['QQQ_%B'] >= 0.90 * factor) & (df_top['QQQ_RSI7'] >= 60 * factor) & (df_top['FearGreedIndex'] >= 70 * factor) & (df_top['VIX_Pct'] <= 0.40 * factor) & (df_top['VVIX_Pct'] <= 0.50 * factor)) & _nb_top,
-            (((df_top['QQQ_RSI7'] / 100) + df_top['RU_Pct'] * 3 >= 2.5 * factor) & (df_top['FGI_Pct'] >= 0.70 * factor)) & _nb_top,
-            (((df_top['QQQ_RSI7'] / 100) + df_top['RU_Pct'] * 4 >= 3.0 * factor) & (df_top['FGI_Pct'] >= 0.70 * factor)) & _nb_top,
-            ((df_top['QQQ_%B'] >= 0.85 * factor) & (df_top['QQQ_RSI7'] >= 65 * factor) & (df_top['FearGreedIndex'] >= 80 * factor) & (df_top['VIX_Pct'] <= 0.40 * factor) & (df_top['VVIX_Pct'] <= 0.50 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 60 * factor) & (df_top['VVIX_Pct'] <= 0.50 * factor) & (df_top['RU_Pct'] >= 0.70 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 70 * factor) & (df_top['VVIX_Pct'] <= 0.50 * factor) & (df_top['RU_Pct'] >= 0.40 * factor)) & _nb_top,
-            ((df_top['VIX_Z'] * df_top['VVIX_Z'] >= 0.8 * factor) & (df_top['FearGreedIndex'] >= 88 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['VIX_Z'] * df_top['VVIX_Z'] >= 1.0 * factor) & (df_top['FearGreedIndex'] >= 88 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            # 포착집중 반전 10개
-            (((df_top['QQQ_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 3.5 * factor) & (df_top['FearGreedIndex'] >= 60 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            (((df_top['QQQ_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 4.0 * factor) & (df_top['FearGreedIndex'] >= 55 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['QQQ_%B'] >= 0.75 * factor) & (df_top['QQQ_RSI7'] >= 50 * factor) & (df_top['FearGreedIndex'] >= 60 * factor) & (df_top['VIX_Pct'] <= 0.60 * factor) & (df_top['VVIX_Pct'] <= 0.60 * factor)) & _nb_top,
-            (((df_top['QQQ_RSI7'] / 100) + df_top['RU_Pct'] * 2 >= 2.0 * factor) & (df_top['FGI_Pct'] >= 0.65 * factor)) & _nb_top,
-            ((df_top['QQQ_%B'] >= 0.80 * factor) & (df_top['QQQ_RSI7'] >= 50 * factor) & (df_top['FearGreedIndex'] >= 55 * factor) & (df_top['VIX_Pct'] <= 0.60 * factor) & (df_top['VVIX_Pct'] <= 0.60 * factor)) & _nb_top,
-            (((df_top['QQQ_RSI7'] / 100) + df_top['RU_Pct'] * 2 >= 1.5 * factor) & (df_top['FGI_Pct'] >= 0.65 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 45 * factor) & (df_top['VVIX_Pct'] <= 0.70 * factor) & (df_top['RU_Pct'] >= 0.50 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['QQQ_%B'] >= 50 * factor) & (df_top['VVIX_Pct'] <= 0.70 * factor) & (df_top['RU_Pct'] >= 0.50 * factor)) & _nb_top,
-            ((df_top['VIX_Z'] * df_top['VVIX_Z'] >= 0.3 * factor) & (df_top['FearGreedIndex'] >= 82 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['VIX_Z'] * df_top['VVIX_Z'] >= 0.5 * factor) & (df_top['FearGreedIndex'] >= 82 * factor) & (df_top['QQQ_RU'] >= 0.30 * factor)) & _nb_top,
-            # 신규 과열 보조지표 7개 (총 56지표)
-            ((df_top['QQQ_RSI2'] >= 95.0) & (df_top['QQQ_%B'] >= 0.95) & (df_top['FearGreedIndex'] >= 70)) & _nb_top,
-            ((df_top['QQQ_StochRSI'] >= 0.98) & (df_top['QQQ_RSI7'] >= 78) & (df_top['VIX_Pct'] <= 0.25)) & _nb_top,
-            ((df_top['QQQ_MACD_Hist_Z'] >= 1.8) & (df_top['QQQ_%B'] >= 0.95) & (df_top['FearGreedIndex'] >= 72)) & _nb_top,
-            ((df_top['QQQ_ROC10'] >= 5.5) & (df_top['QQQ_RSI'] >= 70) & (df_top['FearGreedIndex'] >= 75)) & _nb_top,
-            ((df_top['QQQ_CCI_Proxy'] >= 1.8) & (df_top['VIX_Z'] <= -0.8) & (df_top['FearGreedIndex'] >= 75)) & _nb_top,
-            ((df_top['QQQ_%B'] >= 1.02) & (df_top['QQQ_RSI7'] >= 80) & (df_top['VVIX_Pct'] <= 0.25)) & _nb_top,
-            ((df_top['슬로프10일합'] >= 16.5) & (df_top['QQQ_RSI7'] >= 78) & (df_top['FearGreedIndex'] >= 72)) & _nb_top,
-        ]
-
-        df_top['top_multi_count'] = sum(cond.reindex(df_top.index).fillna(False).astype(int) for cond in top_multi_conditions_list)
-
-        if active_period_days:
-            target_date_tm = datetime.date.today() - datetime.timedelta(days=active_period_days)
-            detected_tm = [i for i, d in enumerate(df_top.index) if d >= pd.to_datetime(target_date_tm)]
-            initial_x_tm = [detected_tm[0], len(df_top.index) - 1] if detected_tm else None
-            if detected_tm:
-                qqq_1y_tm = df_top['QQQ'].iloc[detected_tm[0]:]
-                qqq_yr_tm = [float(qqq_1y_tm.min()) * 0.95, float(qqq_1y_tm.max()) * 1.05]
-            else:
-                qqq_yr_tm = [float(df_top['QQQ'].min()) * 0.95, float(df_top['QQQ'].max()) * 1.05]
-        else:
-            initial_x_tm = None
-            qqq_yr_tm = [float(df_top['QQQ'].min()) * 0.95, float(df_top['QQQ'].max()) * 1.05]
-
-        max_qqq_tm = float(df_top['QQQ'].max()) * 1.2
-
-        # 56개 지표 동시 감지 갯수 기반 정수 구간 임계값 산출 (저점 다중지표와 동일 방식, 고유 발생 빈도 보존)
-        tm_r, tm_o, tm_y, tm_g, tm_s, tm_n, tm_p = get_7step_quantiles_int(df_top['top_multi_count'], min_val=1)
-        _tm_arr = np.zeros(len(df_top), dtype=int)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_r, 1, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_o, 2, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_y, 3, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_g, 4, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_s, 5, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_n, 6, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_p, 7, _tm_arr)
-        tm_score = pd.Series(_tm_arr, index=df_top.index)
-        _tm_clr = {1:'#D50000', 2:'#EF6C00', 3:'#FBC02D', 4:'#4CAF50', 5:'#81D4FA', 6:'#283593', 7:'#9C27B0'}
-        _tm_bounds = {1:(tm_r, tm_o-1), 2:(tm_o, tm_y-1), 3:(tm_y, tm_g-1), 4:(tm_g, tm_s-1), 5:(tm_s, tm_n-1), 6:(tm_n, tm_p-1), 7:(tm_p, 999)}
-        def _tm_range_str(st_num):
-            _mn, _mx = _tm_bounds.get(st_num, (st_num, st_num))
-            return f"{_mn}개 이상" if st_num == 7 else (f"{_mn}개" if _mn == _mx else f"{_mn}~{_mx}개")
-        top_cond_map = [
-            ((df_top['top_multi_count'] >= tm_r) & (df_top['top_multi_count'] < tm_o), 'rgba(213, 0, 0, 1.0)',   '#D50000', f"56개 고점 지표 중 {_tm_range_str(1)} 동시 감지"),  # 빨간색
-            ((df_top['top_multi_count'] >= tm_o) & (df_top['top_multi_count'] < tm_y), 'rgba(239, 108, 0, 1.0)', '#EF6C00', f"56개 고점 지표 중 {_tm_range_str(2)} 동시 감지"),  # 주황색
-            ((df_top['top_multi_count'] >= tm_y) & (df_top['top_multi_count'] < tm_g), 'rgba(251, 192, 45, 1.0)','#FBC02D', f"56개 고점 지표 중 {_tm_range_str(3)} 동시 감지"),  # 노란색
-            ((df_top['top_multi_count'] >= tm_g) & (df_top['top_multi_count'] < tm_s), 'rgba(76, 175, 80, 1.0)', '#4CAF50', f"56개 고점 지표 중 {_tm_range_str(4)} 동시 감지"),  # 초록색
-            ((df_top['top_multi_count'] >= tm_s) & (df_top['top_multi_count'] < tm_n), 'rgba(129, 212, 250, 1.0)','#81D4FA',f"56개 고점 지표 중 {_tm_range_str(5)} 동시 감지"),  # 하늘색
-            ((df_top['top_multi_count'] >= tm_n) & (df_top['top_multi_count'] < tm_p), 'rgba(40, 53, 147, 1.0)', '#283593', f"56개 고점 지표 중 {_tm_range_str(6)} 동시 감지"),  # 남색
-            ((df_top['top_multi_count'] >= tm_p), 'rgba(156, 39, 176, 1.0)','#9C27B0', f"56개 고점 지표 중 {_tm_range_str(7)} 동시 감지"),  # 보라색
-        ]
-
-        # 감지 신호표 (1개 이상 감지된 날 기준)
-        df_sig_tm = df_top[tm_score >= 1].sort_index(ascending=False).head(100)
-        if not df_sig_tm.empty:
-            dates_row_tm = []
-            counts_row_tm = []
-            for dt, row in df_sig_tm.iterrows():
-                cnt = row['top_multi_count']
-                sc_tm = int(tm_score.loc[dt]) if dt in tm_score.index else 1
-                bg = _tm_clr.get(sc_tm, '#D50000')
-                fg = "#FFF"
-                dates_row_tm.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-                counts_row_tm.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{int(cnt)}</td>")
-
-            dates_str_tm = "".join(dates_row_tm)
-            counts_str_tm = "".join(counts_row_tm)
-            _html_summary_us_high_4_multi = (
-                f"<div style='margin-bottom:0.3rem;overflow-x:auto;'>"
-                f"<span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 56지표 고점 감지 신호 (최근 100개, 저점일 제외)</span>"
-                f"<table style='border-collapse:collapse;margin-top:3px;text-align:center;'>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>{dates_str_tm}</tr>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>갯수</th>{counts_str_tm}</tr>"
-                f"</table></div>"
-            )
-            st.session_state['summary_us_high_4_multi'] = _html_summary_us_high_4_multi
-            st.markdown(_html_summary_us_high_4_multi, unsafe_allow_html=True)
-
-        fig_top_multi = make_subplots(specs=[[{"secondary_y": True}]])
-        hd_top_multi = [fmt_date_kor(d) for d in df_top.index]
-
-        add_ma_lines_to_chart(fig_top_multi, df_top, 'QQQ', hd_top_multi, secondary_y=False)
-        fig_top_multi.add_trace(go.Scatter(x=hd_top_multi, y=df_top['QQQ'], name=f'{target_asset} 가격', mode='lines+markers',
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'), secondary_y=False)
-
-        # 그래프 막대: top_cond_map의 bar_color 사용 (표와 동일 계열)
-        for cond, bar_color, tbl_color, label in top_cond_map:
-            fig_top_multi.add_trace(go.Bar(x=hd_top_multi, y=np.where(cond, max_qqq_tm, np.nan), marker_color=bar_color, showlegend=False,  marker_line_width=0.5, marker_line_color='white'
-                , hovertemplate=get_color_hover(bar_color, cond)), secondary_y=False)
-
-        fig_top_multi.update_layout(
-            **COMMON_LAYOUT,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
-            showlegend=False,
-            barmode='overlay',
-            bargap=0
-        )
-        if initial_x_tm:
-            fig_top_multi.update_xaxes(range=initial_x_tm, type='category', **crosshair_xaxis())
-        else:
-            fig_top_multi.update_xaxes(type='category', **crosshair_xaxis())
-        fig_top_multi.update_yaxes(range=qqq_yr_tm, **crosshair_yaxis(), secondary_y=False, title_text="")
-        fig_top_multi.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-
-        fig_top_multi.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_top_multi.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_top_multi.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_top_multi, use_container_width=True, config=COMMON_CONFIG, key="top_tab_multi_chart_v400")
-
-        # 다중지표 고점 검증결과 (저점 다중지표 탭과 동일하게 7단계 구간 통계)
-        _tm_min_all = int(df_top.loc[tm_score >= 1, 'top_multi_count'].min()) if (tm_score >= 1).any() else 1
-        _tm_min_s5 = int(df_top.loc[tm_score >= 5, 'top_multi_count'].min()) if (tm_score >= 5).any() else 5
-        top_multi_verify = {
-            f"**[빨강] 1단계 ({_tm_range_str(1)})**": (top_cond_map[0][0], top_cond_map[0][3]),
-            f"**[주황] 2단계 ({_tm_range_str(2)})**": (top_cond_map[1][0], top_cond_map[1][3]),
-            f"**[노랑] 3단계 ({_tm_range_str(3)})**": (top_cond_map[2][0], top_cond_map[2][3]),
-            f"**[초록] 4단계 ({_tm_range_str(4)})**": (top_cond_map[3][0], top_cond_map[3][3]),
-            f"**[하늘] 5단계 ({_tm_range_str(5)})**": (top_cond_map[4][0], top_cond_map[4][3]),
-            f"**[남색] 6단계 ({_tm_range_str(6)})**": (top_cond_map[5][0], top_cond_map[5][3]),
-            f"**[보라] 7단계 ({_tm_range_str(7)})**": (top_cond_map[6][0], top_cond_map[6][3]),
-            f"**종합감지(1단계이상)**": (tm_score >= 1, f"56개 고점 지표 중 {_tm_min_all}개 이상 동시 감지 (1단계 이상)"),
-            f"**강력돌파(5단계이상)**": (tm_score >= 5, f"56개 고점 지표 중 {_tm_min_s5}개 이상 동시 감지 (5~7단계)"),
-    }
-        stats_top_multi = calculate_top_stats(df_top, target_asset, top_multi_verify)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-        render_top_stats_table(stats_top_multi, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-
-    # ── 소분류 5: 통합지표 고점 ──
-    with top_sub_tabs[5]:
-        _not_bottom_unified = ~df.get('c_or_final', pd.Series(False, index=df.index)).fillna(False)
-        _nb_top2 = _not_bottom_unified.reindex(df_top.index).fillna(True) & top_ma_valid.reindex(df_top.index).fillna(False)
-
-        # 후보1: 과열 에너지 공식 (80회 이하 최적화)
-        energy_top = (df_top['FearGreedIndex']/100) * df_top['QQQ_%B'] * (df_top['QQQ_RSI7']/100)
-        c_top_1 = ((energy_top >= 0.63) & (df_top['VIX_Pct'] <= 0.15)) & _nb_top2
-
-        # 후보2: RSI 다이버전스 + Rally-Up 복합 (80회 이하 최적화)
-        c_top_2 = ((df_top['RSI_Div']) & (df_top['QQQ_RU'] >= 0.50) & (df_top['SKEW'] >= 140) & (df_top['VIX_Pct'] <= 0.15)) & _nb_top2
-
-        # 후보3: MACD 전환 + %B 과매수 + VIX 안일 (80회 이하 최적화)
-        c_top_3 = ((df_top['MACD_Hist'].diff() < 0) & (df_top['MACD_Hist'] > 0) & (df_top['QQQ_%B'] >= 0.95) & (df_top['VIX_Pct'] <= 0.15)) & _nb_top2
-
-        # 후보4: SKEW 급등 + VIX 저위 + RSI7 과매수 (80회 이하 최적화)
-        c_top_4 = ((df_top['SKEW'] >= 140) & (df_top['VIX'] <= 14.5) & (df_top['QQQ_RSI7'] >= 90)) & _nb_top2
-
-        # 후보5: 통합 (OR)
-        c_top_all = c_top_1 | c_top_2 | c_top_3 | c_top_4
-
-        # 감지 신호표
-        triggered_dates_top = df_top[c_top_all].index.sort_values(ascending=False)
-        recent_100_top = triggered_dates_top[:100]
-        if len(recent_100_top) > 0:
-            dates_row_top = ""
-            for dt in recent_100_top:
-                cnt = int(c_top_1.loc[dt]) + int(c_top_2.loc[dt]) + int(c_top_3.loc[dt]) + int(c_top_4.loc[dt])
-                bg = '#9C27B0'
-                fg = '#FFF'
-                dates_row_top += f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>"
-
-            dates_str_tu = dates_row_top
-            _html_summary_us_high_5_unified = (
-                f"<div style='margin-bottom:0.3rem;overflow-x:auto;'>"
-                f"<span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 4대 통합 고점 감지 신호 (최근 100개, 저점일 제외)</span>"
-                f"<table style='border-collapse:collapse;margin-top:3px;text-align:center;'>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>{dates_str_tu}</tr>"
-                f"</table></div>"
-            )
-            st.session_state['summary_us_high_5_unified'] = _html_summary_us_high_5_unified
-            st.markdown(_html_summary_us_high_5_unified, unsafe_allow_html=True)
-            st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-
-        # 차트
-        df_top_plot = df_top.copy()
-        initial_x_tt = None
-        qqq_yr_tt = None
-        if not df_top_plot.empty:
-            if active_period_days:
-                target_date_tt = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
-                detected_indices = [i for i, d in enumerate(df_top_plot.index) if d >= target_date_tt]
-                if detected_indices:
-                    initial_x_tt = [detected_indices[0], len(df_top_plot) - 1]
-                    sub_q = df_top_plot['QQQ'].iloc[detected_indices[0]:]
-                    qqq_yr_tt = [float(sub_q.min()) * 0.95, float(sub_q.max()) * 1.05]
-            if qqq_yr_tt is None:
-                qqq_yr_tt = [float(df_top_plot['QQQ'].min()) * 0.95, float(df_top_plot['QQQ'].max()) * 1.05]
-
-            fig_top_final = make_subplots(specs=[[{"secondary_y": True}]])
-            hd_top_final = [fmt_date_kor(d) for d in df_top_plot.index]
-
-            add_ma_lines_to_chart(fig_top_final, df_top_plot, 'QQQ', hd_top_final, secondary_y=False)
-            fig_top_final.add_trace(go.Scatter(
-                x=hd_top_final, y=df_top_plot['QQQ'], name=f'{target_asset} 가격', mode='lines+markers',
-                line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-                marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-                hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-            ), secondary_y=False)
-
-            fig_top_final.add_trace(go.Bar(x=hd_top_final, y=np.where(c_top_all.reindex(df_top_plot.index), (qqq_yr_tt[1] if qqq_yr_tt else 600), np.nan), name='통합 고점 감지 (OR)',
-                marker_color='rgba(156, 39, 176, 1.0)',
-                marker_line_width=0.5, marker_line_color='white',
-                hovertemplate=get_color_hover('rgba(156, 39, 176, 1.0)', (c_top_all.reindex(df_top_plot.index).astype(int).values * (qqq_yr_tt[1] if qqq_yr_tt else 600) > 0))), secondary_y=False)
-
-            fig_top_final.update_layout(**COMMON_LAYOUT, height=480, margin=dict(l=0,r=65,t=10,b=10), showlegend=False)
-            fig_top_final.update_xaxes(type='category', categoryorder='array', categoryarray=hd_top_final, **crosshair_xaxis())
-            if initial_x_tt:
-                fig_top_final.update_xaxes(range=initial_x_tt)
-            fig_top_final.update_yaxes(title_text="", range=qqq_yr_tt, **crosshair_yaxis(), secondary_y=False)
-            fig_top_final.update_yaxes(range=[0, 1.2], showticklabels=False, showgrid=False, secondary_y=True)
-
-            fig_top_final.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_final.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_final.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-            st.plotly_chart(fig_top_final, use_container_width=True, config=COMMON_CONFIG, key="top_tab_final_chart_v400")
-
-            # 통합지표 고점 검증결과 표
-            top_final_conditions = {
-                "**최종 4대 통합 고점지표 (OR)**": (c_top_all, '4대 고점 조건 중 1개 이상 충족 (저점일 및 10~70MA 하회 제외)'),
-                "1. 과열 에너지 공식": (c_top_1, '과열에너지((FGI/100)*%B*(RSI7/100)) >= 0.63 & VIX_Pct <= 0.15'),
-                "2. RSI 다이버전스 + RU 복합": (c_top_2, '20일 신고가 RSI7 하락다이버전스 & RU >= 50% & SKEW >= 140 & VIX_Pct <= 0.15'),
-                "3. MACD 데드크로스 전환 + %B 과열": (c_top_3, 'MACD_Hist 양수 하락전환 & %B >= 0.95 & VIX_Pct <= 0.15'),
-                "4. SKEW 블랙스완 + VIX 안일 + RSI7 극과열": (c_top_4, 'SKEW >= 140 & VIX <= 14.5 & RSI7 >= 90'),
-        }
-            stats_top_final = calculate_top_stats(df_top, target_asset, top_final_conditions)
-            render_top_stats_table(stats_top_final, f"통합 고점지표 검증 결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-
-    # ── 소분류 3: 기울기합 고점 ──
-    with top_sub_tabs[3]:
-        SLOPE_TOP_CHARTS_TEST = [
-        (2, 10, '테스트_슬로프10일합', 17.1),
-        (3, 20, '테스트_슬로프20일합', 28.1),
-        (4, 30, '테스트_슬로프30일합', 29.5),
-        (5, 40, '테스트_슬로프40일합', 36.6),
-        (6, 50, '테스트_슬로프50일합', 43.3),
-        (7, 60, '테스트_슬로프60일합', 48.8),
-        (8, 70, '테스트_슬로프70일합', 64.2),
-    ]
-
-        # 동시 감지 갯수 계산 및 저장 (저점일 및 10~70일선 하회 제외, 1~3단계 단기 과열 필터 적용)
-        _not_bottom_angle = (~df.get('qqq_bottom_angle_flag', pd.Series(False, index=df.index)).fillna(False)) & top_ma_valid
-        _raw_top_ang = sum(((df[sfc] >= thresh) & _not_bottom_angle).astype(int) for _, _, sfc, thresh in SLOPE_TOP_CHARTS_TEST if sfc in df.columns)
-        top_angle_detect_count = pd.Series(np.where(
-            ((_raw_top_ang == 1) & (df['QQQ_RSI7'] >= 84.2)) |
-            ((_raw_top_ang == 2) & (df['QQQ_RSI7'] >= 76.6)) |
-            ((_raw_top_ang == 3) & (df['QQQ_RSI7'] >= 65.4)) |
-            (_raw_top_ang >= 4), _raw_top_ang, 0), index=df.index)
-        df['top_angle_detect_count'] = top_angle_detect_count
-# 상한 돌파 신호 감지표 (저점일 제외, 1~3단계 단기 과열 필터 적용)
-        all_top_ang = []
-        for _, days_t, sfc, thresh in SLOPE_TOP_CHARTS_TEST:
-            if sfc in df.columns:
-                _cond_ang = (df[sfc] >= thresh) & _not_bottom_angle
-                all_top_ang.extend(df[_cond_ang].index.tolist())
-        dc_top_ang = Counter(all_top_ang)
-        parent_dates_sl_test = [dt for dt in sorted(list(set(all_top_ang)), reverse=True) if df.loc[dt, 'top_angle_detect_count'] >= 1]
-
-        # 7단계 기울기합 동시 감지 갯수 단계 (1~7개 고정)
-        sl_r, sl_o, sl_y, sl_g, sl_s, sl_n, sl_p = 1, 2, 3, 4, 5, 6, 7
-
-        if parent_dates_sl_test:
-            r100_sl_test = parent_dates_sl_test[:100]
-            dates_row_sl_test = []
-            counts_row_sl_test = []
-            for dt in r100_sl_test:
-                cnt = dc_top_ang.get(dt, 1)
-                bg = '#9C27B0' if cnt >= sl_p else '#283593' if cnt >= sl_n else '#81D4FA' if cnt >= sl_s else '#4CAF50' if cnt >= sl_g else '#FBC02D' if cnt >= sl_y else '#EF6C00' if cnt >= sl_o else '#D50000'
-                fg = "#FFF"
-                dates_row_sl_test.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-
-                detected_items = []
-                for _, days, sc_col, th in SLOPE_TOP_CHARTS_TEST:
-                    if sc_col in df.columns and dt in df.index and df.loc[dt, sc_col] >= th:
-                        val_diff_pct = (df.loc[dt, sc_col] - th) / th
-                        if 0.0 <= val_diff_pct <= 0.40:
-                            color = '#4CAF50'
-                        elif 0.40 < val_diff_pct <= 0.60:
-                            color = '#FBC02D'
-                        elif 0.60 < val_diff_pct <= 0.80:
-                            color = '#D50000'
-                        else:
-                            color = '#595959'
-                        detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-                    else:
-                        detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-
-                val_str = "<br>".join(detected_items)
-                counts_row_sl_test.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-
-            dates_str_ush3 = "".join(dates_row_sl_test)
-            counts_str_ush3 = "".join(counts_row_sl_test)
-            _html_ush3 = (
-                f"<div style='margin-bottom:0.3rem;overflow-x:auto;'>"
-                f"<span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 고점 과열 감지 날짜 (최근 100개, 저점 감지일 제외)</span>"
-                f"<table style='border-collapse:collapse;margin-top:3px;text-align:center;'>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>{dates_str_ush3}</tr>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>감지</th>{counts_str_ush3}</tr>"
-                f"</table></div>"
-            )
-            st.session_state['summary_us_high_3_slope_angle'] = _html_ush3
-            st.markdown(_html_ush3, unsafe_allow_html=True)
-
-        hd_df_test = [fmt_date_kor(d) for d in df.index]
-
-        bottom_slope_options_test = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-        selected_slopes_test = ["슬로프통합"]
-
-        if not selected_slopes_test:
-            st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-        else:
-            num_charts_test = len(selected_slopes_test)
-            fig_top_sl_test = make_subplots(rows=num_charts_test, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, num_charts_test * 480), 4) if num_charts_test > 1 else 0.0),
-                subplot_titles=tuple(selected_slopes_test),
-                specs=[[{"secondary_y": True}]]*num_charts_test)
-
-            chart_info_map_test = {
-                10: ('테스트_슬로프10일합', 17.1),
-                20: ('테스트_슬로프20일합', 28.1),
-                30: ('테스트_슬로프30일합', 29.5),
-                40: ('테스트_슬로프40일합', 36.6),
-                50: ('테스트_슬로프50일합', 43.3),
-                60: ('테스트_슬로프60일합', 48.8),
-                70: ('테스트_슬로프70일합', 64.2),
-        }
-
-            for idx, choice in enumerate(selected_slopes_test):
-                row_i = idx + 1
-                sf = (idx == 0)
-
-                if choice == "슬로프통합":
-                    add_ma_lines_to_chart(fig_top_sl_test, df, 'QQQ', hd_df_test, row=row_i, col=1, secondary_y=False)
-                    fig_top_sl_test.add_trace(go.Scatter(x=hd_df_test,y=df['QQQ'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='qqq',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-
-                    detect_levels_test = [
-                        ((df['top_angle_detect_count'] >= sl_r) & (df['top_angle_detect_count'] < sl_o), 'rgba(213, 0, 0, 1.0)'),
-                        ((df['top_angle_detect_count'] >= sl_o) & (df['top_angle_detect_count'] < sl_y), 'rgba(239, 108, 0, 1.0)'),
-                        ((df['top_angle_detect_count'] >= sl_y) & (df['top_angle_detect_count'] < sl_g), 'rgba(251, 192, 45, 1.0)'),
-                        ((df['top_angle_detect_count'] >= sl_g) & (df['top_angle_detect_count'] < sl_s), 'rgba(76, 175, 80, 1.0)'),
-                        ((df['top_angle_detect_count'] >= sl_s) & (df['top_angle_detect_count'] < sl_n), 'rgba(129, 212, 250, 1.0)'),
-                        ((df['top_angle_detect_count'] >= sl_n) & (df['top_angle_detect_count'] < sl_p), 'rgba(40, 53, 147, 1.0)'),
-                        ((df['top_angle_detect_count'] >= sl_p), 'rgba(156, 39, 176, 1.0)'),
-                    ]
-                    for cond_bar, bar_color in detect_levels_test:
-                        fig_top_sl_test.add_trace(go.Bar(x=hd_df_test, y=np.where(cond_bar, float(df['QQQ'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False, marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-
-                else:
-                    days = int(choice.replace("일합", ""))
-                    sc, thresh = chart_info_map_test[days]
-
-                    add_ma_lines_to_chart(fig_top_sl_test, df, 'QQQ', hd_df_test, row=row_i, col=1, secondary_y=False)
-                    fig_top_sl_test.add_trace(go.Scatter(x=hd_df_test,y=df['QQQ'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='qqq',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                    fig_top_sl_test.add_trace(go.Scatter(x=hd_df_test,y=df[sc],name=f'테스트 슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'테스트슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-                    fig_top_sl_test.add_trace(go.Scatter(x=hd_df_test,y=[thresh]*len(hd_df_test),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-
-                    diff_pct = (df[sc] - thresh) / abs(thresh)
-                    top_cond_vals = [
-                        (((diff_pct >= 0.0) & (diff_pct <= 0.40)) & _not_bottom_angle, 'rgba(76, 175, 80, 1.0)'),
-                        (((diff_pct > 0.40) & (diff_pct <= 0.60)) & _not_bottom_angle, 'rgba(251, 192, 45, 1.0)'),
-                        (((diff_pct > 0.60) & (diff_pct <= 0.80)) & _not_bottom_angle, 'rgba(213, 0, 0, 1.0)'),
-                        ((diff_pct > 0.80) & _not_bottom_angle, 'rgba(0, 0, 0, 0.5)'),
-                    ]
-                    for tc, tfc in top_cond_vals:
-                        fig_top_sl_test.add_trace(go.Bar(x=hd_df_test, y=np.where(tc, float(df['QQQ'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-
-            if active_period_days:
-                target_date_tsl_test = datetime.date.today() - datetime.timedelta(days=active_period_days)
-                detected_tsl_test = [i for i, d in enumerate(df.index) if d >= pd.to_datetime(target_date_tsl_test)]
-                initial_x_tsl_test = [detected_tsl_test[0], len(hd_df_test) - 1] if detected_tsl_test else None
-                if detected_tsl_test:
-                    qqq_1y_tsl_test = df['QQQ'].iloc[detected_tsl_test[0]:]
-                    qmin_tsl_test, qmax_tsl_test = float(qqq_1y_tsl_test.min()), float(qqq_1y_tsl_test.max())
-                else:
-                    qmin_tsl_test, qmax_tsl_test = float(df['QQQ'].min()), float(df['QQQ'].max())
-            else:
-                initial_x_tsl_test = None
-                qmin_tsl_test, qmax_tsl_test = float(df['QQQ'].min()), float(df['QQQ'].max())
-
-            chart_height_test = max(480, num_charts_test * 480)
-            layout_params_tsl_test = COMMON_LAYOUT.copy()
-            layout_params_tsl_test.pop('shapes', None)
-
-            shapes_test = []
-            for idx in range(num_charts_test):
-                y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-        # rect shape removed
-
-            fig_top_sl_test.update_layout(**layout_params_tsl_test, height=chart_height_test, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes_test)
-
-            for idx, choice in enumerate(selected_slopes_test):
-                row_i = idx + 1
-                fig_top_sl_test.update_yaxes(range=[qmin_tsl_test*0.95,qmax_tsl_test*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-                if choice == "슬로프통합":
-                    fig_top_sl_test.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-                else:
-                    fig_top_sl_test.update_yaxes(range=[-180,250],tick0=-180,dtick=30,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-
-            if initial_x_tsl_test:
-                fig_top_sl_test.update_xaxes(range=initial_x_tsl_test, type='category', **crosshair_xaxis())
-            else:
-                fig_top_sl_test.update_xaxes(type='category', **crosshair_xaxis())
-            fig_top_sl_test.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-
-            fig_top_sl_test.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_sl_test.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_sl_test.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-            st.plotly_chart(fig_top_sl_test, use_container_width=True, config=COMMON_CONFIG, key="top_tab_slope_test_chart_v400")
-
-        # 슬로프합 고점 검증결과 표
-        slope_top_conditions_test = {
-            "**10일합 상한돌파**": ((df['테스트_슬로프10일합'] >= 17.1) & _not_bottom_angle, "테스트_슬로프10일합 ≥ 17.1"),
-            "**20일합 상한돌파**": ((df['테스트_슬로프20일합'] >= 28.1) & _not_bottom_angle, "테스트_슬로프20일합 ≥ 28.1"),
-            "**30일합 상한돌파**": ((df['테스트_슬로프30일합'] >= 29.5) & _not_bottom_angle, "테스트_슬로프30일합 ≥ 29.5"),
-            "**40일합 상한돌파**": ((df['테스트_슬로프40일합'] >= 36.6) & _not_bottom_angle, "테스트_슬로프40일합 ≥ 36.6"),
-            "**50일합 상한돌파**": ((df['테스트_슬로프50일합'] >= 43.3) & _not_bottom_angle, "테스트_슬로프50일합 ≥ 43.3"),
-            "**60일합 상한돌파**": ((df['테스트_슬로프60일합'] >= 48.8) & _not_bottom_angle, "테스트_슬로프60일합 ≥ 48.8"),
-            "**70일합 상한돌파**": ((df['테스트_슬로프70일합'] >= 64.2) & _not_bottom_angle, "테스트_슬로프70일합 ≥ 64.2"),
-            "**슬로프합 고점 종합**": (
-            ((df['테스트_슬로프10일합'] >= 17.1) | (df['테스트_슬로프20일합'] >= 28.1) | (df['테스트_슬로프30일합'] >= 29.5) | (df['테스트_슬로프40일합'] >= 36.6) | (df['테스트_슬로프50일합'] >= 43.3) | (df['테스트_슬로프60일합'] >= 48.8) | (df['테스트_슬로프70일합'] >= 64.2)) & _not_bottom_angle,
-                "1개 이상 상한선 돌파 (저점일 및 10~70MA 하회 제외)"
-            ),
-            "**슬로프합 고점 강력**": (
-                (((df['테스트_슬로프10일합'] >= 17.1).astype(int) + 
-                  (df['테스트_슬로프20일합'] >= 28.1).astype(int) + 
-                  (df['테스트_슬로프30일합'] >= 29.5).astype(int) + 
-                  (df['테스트_슬로프40일합'] >= 36.6).astype(int) + 
-                  (df['테스트_슬로프50일합'] >= 43.3).astype(int) + 
-                  (df['테스트_슬로프60일합'] >= 48.8).astype(int) + 
-                  (df['테스트_슬로프70일합'] >= 64.2).astype(int)) >= 4) & _not_bottom_angle,
-                "4개 이상 상한선 동시 돌파 (저점일 및 10~70MA 하회 제외)"
-            )
-    }
-        # 7단계 색깔 막대그래프 1:1 완전 연동 실시간 지표검증결과 (QQQ 고점 기울기합 기준)
-        slope_multi_conditions_us_test = {
-            f"**[보라] 7단계 ({sl_p}개 이상)**": (df['top_angle_detect_count'] >= sl_p, f"동시 감지 {sl_p}개 이상"),
-            f"**[남색] 6단계 ({sl_n}~{sl_p-1}개)**": ((df['top_angle_detect_count'] >= sl_n) & (df['top_angle_detect_count'] < sl_p), f"동시 감지 {sl_n}~{sl_p-1}개"),
-            f"**[하늘] 5단계 ({sl_s}~{sl_n-1}개)**": ((df['top_angle_detect_count'] >= sl_s) & (df['top_angle_detect_count'] < sl_n), f"동시 감지 {sl_s}~{sl_n-1}개"),
-            f"**[초록] 4단계 ({sl_g}~{sl_s-1}개)**": ((df['top_angle_detect_count'] >= sl_g) & (df['top_angle_detect_count'] < sl_s), f"동시 감지 {sl_g}~{sl_s-1}개"),
-            f"**[노랑] 3단계 ({sl_y}~{sl_g-1}개)**": ((df['top_angle_detect_count'] >= sl_y) & (df['top_angle_detect_count'] < sl_g), f"동시 감지 {sl_y}개 & RSI7 >= 65.4"),
-            f"**[주황] 2단계 ({sl_o}~{sl_y-1}개)**": ((df['top_angle_detect_count'] >= sl_o) & (df['top_angle_detect_count'] < sl_y), f"동시 감지 {sl_o}개 & RSI7 >= 76.6"),
-            f"**[빨강] 1단계 ({sl_r}~{sl_o-1}개)**": ((df['top_angle_detect_count'] >= sl_r) & (df['top_angle_detect_count'] < sl_o), f"동시 감지 {sl_r}개 & RSI7 >= 84.2"),
-        "**종합감지(1단계이상)**": (df['top_angle_detect_count'] >= sl_r, f"동시 감지 {sl_r}개 이상"),
-            f"**강력돌파(5단계이상)**": (df['top_angle_detect_count'] >= sl_s, f"동시 감지 {sl_s}개 이상 (5~7단계)")
-    }
-        stats_top_sl_multi_test = calculate_top_stats(df, target_asset, slope_multi_conditions_us_test)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-        render_top_stats_table(stats_top_sl_multi_test, f"고점 지표검증결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-        stats_top_sl_test = calculate_top_stats(df, target_asset, slope_top_conditions_test)
-        render_top_stats_table(stats_top_sl_test, f"기울기합 고점 검증결과 통계 ({target_asset} 고점 대비)")
-
-
-    # ── 7대지표 탭 (QQQ 고점 7대지표, 기존 7개 탭 연동) ──
     with top_sub_tabs[0]:
-        # ── QQQ 고점 7대지표 (QQQ 저점 7대지표와 100% 동일한 구조: 1번 갯수별 신호 / 2번 점수합산 49점 만점 신호) ──
-        score_top_panic = np.where(top_ma_valid, df['fv5_slope_detect_count'].fillna(0).astype(int).clip(0, 7), 0)
-        is_top_panic = (score_top_panic >= 1)
+        _render_unified_7cat_score_tab(df, "QQQ", "top", SUITE_QQQ_TOP, "tab_test_top_score_chart_v500_qqq")
+    with top_sub_tabs[1]:
+        _render_unified_panic_tab(df, "QQQ", "top", SUITE_QQQ_TOP, "tab_top1_dsi_chart_v500_qqq", show_crash_events=False)
+    with top_sub_tabs[2]:
+        _render_unified_slope_or_angle_tab(df, "QQQ", "top", SUITE_QQQ_TOP, "2_slope", "top_tab_slope_chart_v500_qqq")
+    with top_sub_tabs[3]:
+        _render_unified_slope_or_angle_tab(df, "QQQ", "top", SUITE_QQQ_TOP, "3_angle", "top_tab_slope_test_chart_v500_qqq")
+    with top_sub_tabs[4]:
+        _render_unified_multi_tab(df, "QQQ", "top", SUITE_QQQ_TOP, "top_tab_multi_chart_v500_qqq")
+    with top_sub_tabs[5]:
+        _render_unified_combo_tab(df, "QQQ", "top", SUITE_QQQ_TOP, "top_tab_final_chart_v500_qqq")
 
-        score_top_slope = np.where(top_ma_valid, df['top_slope_detect_count'].fillna(0).astype(int).clip(0, 7), 0)
-        is_top_slope = (score_top_slope >= 1)
-
-        score_top_angle = np.where(top_ma_valid, df['top_angle_detect_count'].fillna(0).astype(int).clip(0, 7), 0)
-        is_top_angle = (score_top_angle >= 1)
-
-        _tmc = df_top['top_multi_count'].reindex(df.index).fillna(0).astype(int)
-        _sc_tm = np.zeros(len(df), dtype=int)
-        _sc_tm = np.where(_tmc >= tm_r, 1, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_o, 2, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_y, 3, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_g, 4, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_s, 5, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_n, 6, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_p, 7, _sc_tm)
-        score_top_multi = np.where(top_ma_valid, _sc_tm, 0)
-        is_top_multi = (score_top_multi >= 1)
-
-        is_top_unified = ((c_top_all.reindex(df.index).fillna(False).astype(bool)) if 'c_top_all' in locals() else pd.Series(False, index=df.index)) & top_ma_valid
-        score_top_unified = np.where(is_top_unified, 7, 0)
-
-        is_top_gamma_single = (df['GammaPutCall_Top_Signal'].fillna(False).astype(bool) if 'GammaPutCall_Top_Signal' in df.columns else pd.Series(False, index=df.index)) & top_ma_valid
-        score_top_gamma_single = np.where(top_ma_valid, df['GammaPutCall_Top_Score'].fillna(0).astype(int), 0) if 'GammaPutCall_Top_Score' in df.columns else np.where(is_top_gamma_single, 7, 0)
-
-        is_top_gamma_hybrid = (df['Hybrid_Top_Signal'].fillna(False).astype(bool) if 'Hybrid_Top_Signal' in df.columns else pd.Series(False, index=df.index)) & top_ma_valid
-        score_top_gamma_hybrid = np.where(top_ma_valid, df['Hybrid_Top_Score'].fillna(0).astype(int), 0) if 'Hybrid_Top_Score' in df.columns else np.where(is_top_gamma_hybrid, 7, 0)
-
-        count_u2 = (
-            is_top_panic.astype(int) +
-            is_top_slope.astype(int) +
-            is_top_angle.astype(int) +
-            is_top_multi.astype(int) +
-            is_top_unified.astype(int) +
-            is_top_gamma_single.astype(int) +
-            is_top_gamma_hybrid.astype(int)
-        ) * top_ma_valid.astype(int)
-        df['top_total_detected_count'] = count_u2
-
-        total_score_u2 = (
-            score_top_panic +
-            score_top_slope +
-            score_top_angle +
-            score_top_multi +
-            score_top_unified +
-            score_top_gamma_single +
-            score_top_gamma_hybrid
-        ) * top_ma_valid.astype(int)
-        df['top_total_score_sum'] = total_score_u2
-
-        TH_SIG_T7 = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-        TD_SIG_T7 = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-        # ══════════════════════════════════════════════════════════
-        # 1. 1번 차트 : 7개 미국고점 지표 감지 갯수별 시각화 (빨주노초하남보)
-        # ══════════════════════════════════════════════════════════
-        st.markdown("<h4 style='color:#1F4E79;margin-bottom:4px;'>📊 1. 미국고점 7대 지표 감지 갯수별 신호 (빨·주·노·초·하·남·보)</h4>", unsafe_allow_html=True)
-
-        count_color_map_top = [
-            (df['top_total_detected_count'] == 1, '#D50000', 'rgba(213, 0, 0, 1.0)', '1개 감지 (빨강)'),
-            (df['top_total_detected_count'] == 2, '#EF6C00', 'rgba(239, 108, 0, 1.0)', '2개 감지 (주황)'),
-            (df['top_total_detected_count'] == 3, '#FBC02D', 'rgba(251, 192, 45, 1.0)', '3개 감지 (노랑)'),
-            (df['top_total_detected_count'] == 4, '#4CAF50', 'rgba(76, 175, 80, 1.0)', '4개 감지 (초록)'),
-            (df['top_total_detected_count'] == 5, '#81D4FA', 'rgba(129, 212, 250, 1.0)', '5개 감지 (하늘)'),
-            (df['top_total_detected_count'] == 6, '#283593', 'rgba(40, 53, 147, 1.0)', '6개 감지 (남색)'),
-            (df['top_total_detected_count'] >= 7, '#9C27B0', 'rgba(156, 39, 176, 1.0)', '7개 감지 (보라)'),
-        ]
-
-        sig_dates_t1 = df[df['top_total_detected_count'] >= 1].index.sort_values(ascending=False)[:100]
-        if len(sig_dates_t1) > 0:
-            dates_row_t1 = []
-            counts_row_t1 = []
-            cnt_color_dict_t = {1: '#D50000', 2: '#EF6C00', 3: '#FBC02D', 4: '#4CAF50', 5: '#81D4FA', 6: '#283593', 7: '#9C27B0'}
-            for dt in sig_dates_t1:
-                cnt_v = int(df.loc[dt, 'top_total_detected_count'])
-                bg_col = cnt_color_dict_t.get(cnt_v, '#9C27B0')
-                dates_row_t1.append(f"<td style='background:{bg_col};color:white;font-weight:bold;{TD_SIG_T7}'>{fmt_date_kor(dt)}</td>")
-                counts_row_t1.append(f"<td style='color:{bg_col};font-weight:bold;{TD_SIG_T7}'>{cnt_v}개</td>")
-
-            table_html_t1 = f"""
-            <div style='margin-bottom:0.2rem;'>
-            <span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 7대 고점 지표 동시 감지 갯수 신호 (최근 100개)</span>
-            <div style='overflow-x:auto;margin-top:3px;'>
-            <table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>
-            <tbody>
-            <tr><th style='{TH_SIG_T7}'>날짜</th>{"".join(dates_row_t1)}</tr>
-            <tr><th style='{TH_SIG_T7}'>갯수</th>{"".join(counts_row_t1)}</tr>
-            </tbody>
-            </table></div></div>
-            """
-            st.markdown(table_html_t1, unsafe_allow_html=True)
-
-        fig_c = make_subplots(specs=[[{"secondary_y": True}]])
-        add_ma_lines_to_chart(fig_c, df_test, 'QQQ', hd, secondary_y=False)
-        fig_c.add_trace(go.Scatter(
-            x=hd, y=df_test['QQQ'], name=target_asset, mode='lines+markers',
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-        ), secondary_y=False)
-
-        for cond_c, hex_c, rgba_c, lbl in count_color_map_top:
-            fig_c.add_trace(go.Bar(
-                x=hd, y=np.where(cond_c, bg_height, np.nan),
-                name=lbl, marker_color=rgba_c, showlegend=False,
-                marker_line_width=0.5, marker_line_color='white',
-                hovertemplate=get_color_hover(rgba_c, cond_c)
-            ), secondary_y=False)
-
-        fig_c.update_layout(
-            **COMMON_LAYOUT,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
-            showlegend=False,
-            barmode='overlay',
-            bargap=0
-        )
-        fig_c.update_xaxes(type='category', range=[start_idx, end_idx], **crosshair_xaxis())
-        fig_c.update_yaxes(range=[qmin * 0.95, qmax * 1.05], **crosshair_yaxis(), secondary_y=False)
-        fig_c.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-        fig_c.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_c.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_c.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_c, use_container_width=True, config=COMMON_CONFIG, key="tab_test_top_count_chart_v480_qqq")
-
-        conds_dict_c = {
-            "**[빨강] 1단계 (1개 지표 감지)**": (df['top_total_detected_count'] == 1, "7대 지표 중 1개 감지"),
-            "**[주황] 2단계 (2개 동시 감지)**": (df['top_total_detected_count'] == 2, "7대 지표 중 2개 동시 감지"),
-            "**[노랑] 3단계 (3개 동시 감지)**": (df['top_total_detected_count'] == 3, "7대 지표 중 3개 동시 감지"),
-            "**[초록] 4단계 (4개 동시 감지)**": (df['top_total_detected_count'] == 4, "7대 지표 중 4개 동시 감지"),
-            "**[하늘] 5단계 (5개 동시 감지)**": (df['top_total_detected_count'] == 5, "7대 지표 중 5개 동시 감지"),
-            "**[남색] 6단계 (6개 동시 감지)**": (df['top_total_detected_count'] == 6, "7대 지표 중 6개 동시 감지"),
-            "**[보라] 7단계 (7개 모두 감지)**": (df['top_total_detected_count'] >= 7, "7대 지표 7개 모두 동시 감지"),
-            "**갯수 종합 감지 (1개 이상)**": (df['top_total_detected_count'] >= 1, "7대 지표 중 1개 이상 감지"),
-            "**갯수 강력 감지 (5개 이상)**": (df['top_total_detected_count'] >= 5, "7대 지표 중 5개 이상 동시 감지"),
-        }
-        stats_df_c = calculate_top_stats(df, target_asset, conds_dict_c)
-        render_stats_table(stats_df_c, f"1번 차트: 7대 고점 지표 갯수별 검증결과 ({target_asset} 고점 대비 실시간 자동 업데이트)", target_type="고점")
-
-        st.markdown("<hr style='margin:16px 0;border:0;border-top:1px solid #ddd;'>", unsafe_allow_html=True)
-
-        # ══════════════════════════════════════════════════════════
-        # 2. 2번 차트 : 7개 지표 색깔별 점수합산 신호 (1~49점 -> 빨주노초하남보)
-        # ══════════════════════════════════════════════════════════
-        st.markdown("<h4 style='color:#1F4E79;margin-bottom:4px;'>📊 2. 미국고점 7대 지표 색깔별 점수합산 신호 (총합 49점 만점 ➔ 빨·주·노·초·하·남·보)</h4>", unsafe_allow_html=True)
-
-        th_r, th_o, th_y, th_g, th_s, th_n, th_p = get_7step_quantiles_int(df['top_total_score_sum'], min_val=1)
-        score_color_map_top = [
-            ((df['top_total_score_sum'] >= th_r) & (df['top_total_score_sum'] < th_o), '#D50000', 'rgba(213, 0, 0, 1.0)', f'1단계: {th_r}~{th_o-1}점 (빨강)'),
-            ((df['top_total_score_sum'] >= th_o) & (df['top_total_score_sum'] < th_y), '#EF6C00', 'rgba(239, 108, 0, 1.0)', f'2단계: {th_o}~{th_y-1}점 (주황)'),
-            ((df['top_total_score_sum'] >= th_y) & (df['top_total_score_sum'] < th_g), '#FBC02D', 'rgba(251, 192, 45, 1.0)', f'3단계: {th_y}~{th_g-1}점 (노랑)'),
-            ((df['top_total_score_sum'] >= th_g) & (df['top_total_score_sum'] < th_s), '#4CAF50', 'rgba(76, 175, 80, 1.0)', f'4단계: {th_g}~{th_s-1}점 (초록)'),
-            ((df['top_total_score_sum'] >= th_s) & (df['top_total_score_sum'] < th_n), '#81D4FA', 'rgba(129, 212, 250, 1.0)', f'5단계: {th_s}~{th_n-1}점 (하늘)'),
-            ((df['top_total_score_sum'] >= th_n) & (df['top_total_score_sum'] < th_p), '#283593', 'rgba(40, 53, 147, 1.0)', f'6단계: {th_n}~{th_p-1}점 (남색)'),
-            ((df['top_total_score_sum'] >= th_p), '#9C27B0', 'rgba(156, 39, 176, 1.0)', f'7단계: {th_p}점 이상 (보라)'),
-        ]
-
-        sig_dates_t2 = df[df['top_total_score_sum'] >= th_r].index.sort_values(ascending=False)[:100]
-        if len(sig_dates_t2) > 0:
-            dates_row_t2 = []
-            scores_row_t2 = []
-            for dt in sig_dates_t2:
-                sc_v = int(df.loc[dt, 'top_total_score_sum'])
-                if sc_v >= th_p: bg_col = '#9C27B0'
-                elif sc_v >= th_n: bg_col = '#283593'
-                elif sc_v >= th_s: bg_col = '#81D4FA'
-                elif sc_v >= th_g: bg_col = '#4CAF50'
-                elif sc_v >= th_y: bg_col = '#FBC02D'
-                elif sc_v >= th_o: bg_col = '#EF6C00'
-                else: bg_col = '#D50000'
-                dates_row_t2.append(f"<td style='background:{bg_col};color:white;font-weight:bold;{TD_SIG_T7}'>{fmt_date_kor(dt)}</td>")
-                scores_row_t2.append(f"<td style='color:{bg_col};font-weight:bold;{TD_SIG_T7}'>{sc_v}점</td>")
-
-            table_html_t2 = f"""
-            <div style='margin-bottom:0.2rem;'>
-            <span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 7대 고점 지표 합산 점수(1~49점) 신호 (최근 100개)</span>
-            <div style='overflow-x:auto;margin-top:3px;'>
-            <table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>
-            <tbody>
-            <tr><th style='{TH_SIG_T7}'>날짜</th>{"".join(dates_row_t2)}</tr>
-            <tr><th style='{TH_SIG_T7}'>점수</th>{"".join(scores_row_t2)}</tr>
-            </tbody>
-            </table></div></div>
-            """
-            st.markdown(table_html_t2, unsafe_allow_html=True)
-
-        fig_s = make_subplots(specs=[[{"secondary_y": True}]])
-        add_ma_lines_to_chart(fig_s, df_test, 'QQQ', hd, secondary_y=False)
-        fig_s.add_trace(go.Scatter(
-            x=hd, y=df_test['QQQ'], name=target_asset, mode='lines+markers',
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-        ), secondary_y=False)
-
-        for cond_s, hex_s, rgba_s, lbl_s in score_color_map_top:
-            fig_s.add_trace(go.Bar(
-                x=hd, y=np.where(cond_s, bg_height, np.nan),
-                name=lbl_s, marker_color=rgba_s, showlegend=False,
-                marker_line_width=0.5, marker_line_color='white',
-                hovertemplate=get_color_hover(rgba_s, cond_s)
-            ), secondary_y=False)
-
-        fig_s.update_layout(
-            **COMMON_LAYOUT,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
-            showlegend=False,
-            barmode='overlay',
-            bargap=0
-        )
-        fig_s.update_xaxes(type='category', range=[start_idx, end_idx], **crosshair_xaxis())
-        fig_s.update_yaxes(range=[qmin * 0.95, qmax * 1.05], **crosshair_yaxis(), secondary_y=False)
-        fig_s.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-        fig_s.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_s.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_s.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_s, use_container_width=True, config=COMMON_CONFIG, key="tab_test_top_score_chart_v480_qqq")
-
-        conds_dict_s = {
-            f"**[빨강] 1단계 ({th_r}~{th_o-1}점)**": ((df['top_total_score_sum'] >= th_r) & (df['top_total_score_sum'] < th_o), f"합산 점수 {th_r}~{th_o-1}점 (단독 감지)"),
-            f"**[주황] 2단계 ({th_o}~{th_y-1}점)**": ((df['top_total_score_sum'] >= th_o) & (df['top_total_score_sum'] < th_y), f"합산 점수 {th_o}~{th_y-1}점 (단독 감지)"),
-            f"**[노랑] 3단계 ({th_y}~{th_g-1}점)**": ((df['top_total_score_sum'] >= th_y) & (df['top_total_score_sum'] < th_g), f"합산 점수 {th_y}~{th_g-1}점 (단독 감지)"),
-            f"**[초록] 4단계 ({th_g}~{th_s-1}점)**": ((df['top_total_score_sum'] >= th_g) & (df['top_total_score_sum'] < th_s), f"합산 점수 {th_g}~{th_s-1}점 (단독 감지)"),
-            f"**[하늘] 5단계 ({th_s}~{th_n-1}점)**": ((df['top_total_score_sum'] >= th_s) & (df['top_total_score_sum'] < th_n), f"합산 점수 {th_s}~{th_n-1}점 (단독 감지)"),
-            f"**[남색] 6단계 ({th_n}~{th_p-1}점)**": ((df['top_total_score_sum'] >= th_n) & (df['top_total_score_sum'] < th_p), f"합산 점수 {th_n}~{th_p-1}점 (단독 감지)"),
-            f"**[보라] 7단계 ({th_p}점 이상)**": ((df['top_total_score_sum'] >= th_p), f"합산 점수 {th_p}점 이상 (단독 감지)"),
-            f"**점수합 종합 감지 ({th_r}점 이상)**": ((df['top_total_score_sum'] >= th_r), f"합산 점수 {th_r}점 이상 (1단계 이상)"),
-            f"**점수합 강력 감지 ({th_s}점 이상)**": ((df['top_total_score_sum'] >= th_s), f"합산 점수 {th_s}점 이상 (5~7단계)"),
-        }
-        stats_df_s = calculate_top_stats(df, target_asset, conds_dict_s)
-        render_stats_table(stats_df_s, f"2번 차트: 7대 고점 지표 점수합 검증결과 ({target_asset} 고점 대비 실시간 자동 업데이트)", target_type="고점")
-
-# [KR_DISABLED] def render_top_kr(): pass
-
-
-# ══════════════════════════════════════════════════════════════════════
-# SOXX 대시보드 전용 함수군 (100% 순수 SOXX 전용 지표 및 차트)
-# ══════════════════════════════════════════════════════════════════════
 
 def render_bottom_test_soxx():
-    target_asset = "SOXX"
-    five_years_ago = pd.to_datetime('2020-01-01')
-    df_test = df_soxx[df_soxx.index >= five_years_ago].copy()
-    bottom_ma_valid = df_soxx['soxx_bottom_ma_filter'].reindex(df_test.index).fillna(False) if 'soxx_bottom_ma_filter' in df_soxx.columns else pd.Series(True, index=df_test.index)
-
-    # 1. 공탐변동 저점 점수 (0~7)
-    fv5 = df_test['(FGI-VIX)/5']
-    _fv5_p, _fv5_n, _fv5_s, _fv5_g, _fv5_y, _fv5_o, _fv5_r = get_7step_target_cutoffs_float(fv5[bottom_ma_valid].dropna(), ascending=True)
-    score_panic = np.zeros(len(df_test))
-    score_panic = np.where(fv5 <= _fv5_r, 1, score_panic)
-    score_panic = np.where(fv5 <= _fv5_o, 2, score_panic)
-    score_panic = np.where(fv5 <= _fv5_y, 3, score_panic)
-    score_panic = np.where(fv5 <= _fv5_g, 4, score_panic)
-    score_panic = np.where(fv5 <= _fv5_s, 5, score_panic)
-    score_panic = np.where(fv5 <= _fv5_n, 6, score_panic)
-    score_panic = np.where(fv5 <= _fv5_p, 7, score_panic)
-    score_panic = np.where(bottom_ma_valid, score_panic, 0)
-    is_panic = (score_panic > 0)
-
-    # 2. 슬로프합 저점 점수 (0~7)
-    if 'slope_detect_count_new' in df_test.columns:
-        score_slope = df_test['slope_detect_count_new'].fillna(0).astype(int).values
-    else:
-        score_slope = (
-            ((df_test['신규슬로프10일합'] <= -13.3) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프20일합'] <= -13.6) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프30일합'] <= -13.6) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프40일합'] <= -14.6) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프50일합'] <= -18.1) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프60일합'] <= -23.2) & bottom_ma_valid).astype(int) +
-            ((df_test['신규슬로프70일합'] <= -24.1) & bottom_ma_valid).astype(int)
-        ).values
-    is_slope = (score_slope > 0)
-
-    # 3. 기울기합 저점 점수 (0~7)
-    if 'slope_detect_count_test' in df_test.columns:
-        score_angle = df_test['slope_detect_count_test'].fillna(0).astype(int).values
-    else:
-        score_angle = (
-            ((df_test['테스트_슬로프10일합'] <= -11.9) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프20일합'] <= -14.2) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프30일합'] <= -14.2) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프40일합'] <= -14.4) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프50일합'] <= -16.6) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프60일합'] <= -17.0) & bottom_ma_valid).astype(int) +
-            ((df_test['테스트_슬로프70일합'] <= -27.8) & bottom_ma_valid).astype(int)
-        ).values
-    is_angle = (score_angle > 0)
-
-    # 4. 다중지표 저점 점수 (49개 조건 복합 계산)
-    all_multi_conditions = [
-        (df_test['SOXX_%B'] * (df_test['HYG_RSI'] / 100) <= 0.010),
-        (df_test['FearGreedIndex'] * np.exp(df_test['TNX_ROC'] * 2) / (df_test['VIX'] + 1e-10) <= 0.35),
-        (((df_test['FearGreedIndex'] - 50) / 20 + (df_test['SOXX_RSI'] - 50) / 15 + (df_test['SOXX_%B'] - 0.5) / 0.25 - df_test['VIX_Z']) <= -5.0),
-        ((df_test['SOXX_%B'] <= 0.01) & (df_test['FearGreedIndex'] <= 6) & (df_test['VIX'] >= 25)),
-        ((df_test['SOXX_%B'] <= -0.05) & (df_test['FearGreedIndex'] <= 7)),
-        ((df_test['신규슬로프10일합'] <= -20.9) & (df_test['VIX'] >= 30) & (df_test['FearGreedIndex'] <= 9)),
-        ((df_test['신규슬로프40일합'] <= -21.0) & (df_test['FearGreedIndex'] <= 8) & (df_test['SOXX_%B'] <= 0.02)),
-        ((df_test['HYG_RSI'] <= 18) & (df_test['VIX'] >= 32)),
-        ((df_test['FearGreedIndex'] <= 8) & (df_test['VIX'] >= 28) & (df_test['HYG_RSI'] <= 22)),
-        ((df_test['신규슬로프5일합'] <= -15.0 if '신규슬로프5일합' in df_test.columns else df_test['신규슬로프10일합'] <= -15.0) & (df_test['SOXX_RSI'] <= 22) & (df_test['VIX'] >= 28)),
-        ((df_test['SOXX_RSI7'] <= 15) & (df_test['FearGreedIndex'] <= 15)),
-        ((df_test['SOXX_RSI7'] <= 18) & (df_test['FearGreedIndex'] <= 12)),
-        ((df_test['SOXX_RSI7'] <= 20) & (df_test['FearGreedIndex'] <= 12)),
-        ((df_test['SOXX_RSI7'] <= 22) & (df_test['FearGreedIndex'] <= 12)),
-        ((df_test['VVIX_Z'] >= 3.0) & (df_test['FearGreedIndex'] <= 15)),
-        ((df_test['VVIX_Z'] >= 2.5) & (df_test['FearGreedIndex'] <= 20)),
-        ((df_test['VVIX_Pct'] >= 0.90) & (df_test['FearGreedIndex'] <= 10)),
-        ((df_test['VVIX_Pct'] >= 0.90) & (df_test['SOXX_RSI7'] <= 22)),
-        ((df_test['FearGreedIndex'].diff(7) <= -20) & (df_test['VIX_Pct'] >= 0.85)),
-        (((30 - df_test['FearGreedIndex']) * (1 - df_test['SOXX_%B']) >= 18) & (df_test['VVIX_Pct'] >= 0.70)),
-        (((25 - df_test['FearGreedIndex']) * (1 - df_test['SOXX_%B']) >= 12) & (df_test['VVIX_Pct'] >= 0.70)),
-        (((df_test['VVIX'] / (df_test['SOXX_RSI7'] + 1e-5)) >= 5.0) & (df_test['FearGreedIndex'] <= 18) & (df_test['SOXX_DD'] >= 0.05)),
-        (((df_test['VIX'] * df_test['VVIX'] / 1000) >= 2.5) & (df_test['FearGreedIndex'] <= 10) & (df_test['SOXX_DD'] >= 0.04)),
-        (((df_test['VIX'] * df_test['VVIX'] / 1000) >= 2.5) & (df_test['FearGreedIndex'] <= 10) & (df_test['SOXX_DD'] >= 0.05)),
-        (((25 - df_test['FearGreedIndex']) * (1 - df_test['SOXX_%B']) >= 15) & (df_test['VVIX_Pct'] >= 0.70)),
-        (((20 - df_test['FearGreedIndex']) * (1 - df_test['SOXX_%B']) >= 10) & (df_test['VVIX_Pct'] >= 0.70)),
-        (((30 - df_test['FearGreedIndex']) * (1 - df_test['SOXX_%B']) >= 18) & (df_test['VVIX_Pct'] >= 0.80)),
-        ((np.log(np.maximum(df_test['VVIX_Z'] + 5.0, 1e-5)) * df_test['VIX_Pct'] >= 1.0) & (df_test['FearGreedIndex'] <= 12) & (df_test['SOXX_%B'] <= 0.15)),
-        ((df_test['FearGreedIndex'] * np.exp(df_test['TNX_ROC'] * 3) <= 15) & (df_test['SOXX_RSI7'] <= 28) & (df_test['VIX_Pct'] >= 0.80)),
-        (((df_test['VVIX'] / (df_test['SOXX_RSI7'] + 1e-5)) >= 4.5) & (df_test['FearGreedIndex'] <= 30) & (df_test['SOXX_DD'] >= 0.05)),
-        (((df_test['VVIX'] / (df_test['SOXX_RSI7'] + 1e-5)) >= 3.5) & (df_test['FearGreedIndex'] <= 22) & (df_test['SOXX_DD'] >= 0.05)),
-        ((df_test['SOXX_%B'] <= 0.10) & (df_test['SOXX_RSI7'] <= 40) & (df_test['FearGreedIndex'] <= 30) & (df_test['VIX_Pct'] >= 0.60) & (df_test['VVIX_Pct'] >= 0.50)),
-        ((100 / (df_test['SOXX_RSI7'] + 1e-5) + df_test['DD_Pct'] * 3 >= 7.0) & (df_test['FGI_Pct'] <= 0.30)),
-        ((100 / (df_test['SOXX_RSI7'] + 1e-5) + df_test['DD_Pct'] * 4 >= 8.0) & (df_test['FGI_Pct'] <= 0.30)),
-        ((df_test['SOXX_%B'] <= 0.15) & (df_test['SOXX_RSI7'] <= 35) & (df_test['FearGreedIndex'] <= 20) & (df_test['VIX_Pct'] >= 0.60) & (df_test['VVIX_Pct'] >= 0.50)),
-        (((25 - df_test['FearGreedIndex']) * (1.5 - df_test['SOXX_%B'] * 1.5) >= 18) & (df_test['VVIX_Pct'] >= 0.50) & (df_test['DD_Pct'] >= 0.70)),
-        (((30 - df_test['FearGreedIndex']) * (1.5 - df_test['SOXX_%B'] * 1.5) >= 25) & (df_test['VVIX_Pct'] >= 0.50) & (df_test['DD_Pct'] >= 0.40)),
-        ((df_test['VIX_Z'] * df_test['VVIX_Z'] >= 1.2) & (df_test['FearGreedIndex'] <= 12) & (df_test['SOXX_DD'] >= 0.05)),
-        ((df_test['VIX_Z'] * df_test['VVIX_Z'] >= 1.5) & (df_test['FearGreedIndex'] <= 12) & (df_test['SOXX_DD'] >= 0.05)),
-        (((df_test['VVIX'] / (df_test['SOXX_RSI7'] + 1e-5)) >= 2.5) & (df_test['FearGreedIndex'] <= 40) & (df_test['SOXX_DD'] >= 0.05)),
-        (((df_test['VVIX'] / (df_test['SOXX_RSI7'] + 1e-5)) >= 3.0) & (df_test['FearGreedIndex'] <= 45) & (df_test['SOXX_DD'] >= 0.05)),
-        ((df_test['SOXX_%B'] <= 0.25) & (df_test['SOXX_RSI7'] <= 50) & (df_test['FearGreedIndex'] <= 40) & (df_test['VIX_Pct'] >= 0.40) & (df_test['VVIX_Pct'] >= 0.40)),
-        ((140 / (df_test['SOXX_RSI7'] + 1e-5) + df_test['DD_Pct'] * 2 >= 6.0) & (df_test['FGI_Pct'] <= 0.35)),
-        ((df_test['SOXX_%B'] <= 0.20) & (df_test['SOXX_RSI7'] <= 50) & (df_test['FearGreedIndex'] <= 45) & (df_test['VIX_Pct'] >= 0.40) & (df_test['VVIX_Pct'] >= 0.40)),
-        ((100 / (df_test['SOXX_RSI7'] + 1e-5) + df_test['DD_Pct'] * 2 >= 5.0) & (df_test['FGI_Pct'] <= 0.35)),
-        (((40 - df_test['FearGreedIndex']) * (1.5 - df_test['SOXX_%B'] * 1.5) >= 25) & (df_test['VVIX_Pct'] >= 0.30) & (df_test['DD_Pct'] >= 0.50)),
-        (((35 - df_test['FearGreedIndex']) * (1.5 - df_test['SOXX_%B'] * 1.5) >= 20) & (df_test['VVIX_Pct'] >= 0.30) & (df_test['DD_Pct'] >= 0.50)),
-        ((df_test['VIX_Z'] * df_test['VVIX_Z'] >= 0.5) & (df_test['FearGreedIndex'] <= 18) & (df_test['SOXX_DD'] >= 0.05)),
-        ((df_test['VIX_Z'] * df_test['VVIX_Z'] >= 0.8) & (df_test['FearGreedIndex'] <= 18) & (df_test['SOXX_DD'] >= 0.05))
-    ]
-    mc = sum((cond & bottom_ma_valid).fillna(False).astype(int) for cond in all_multi_conditions)
-    df_test['multi_count'] = mc
-    _m_r, _m_o, _m_y, _m_g, _m_s, _m_n, _m_p = get_7step_quantiles_int(mc, min_val=1)
-    score_multi = np.zeros(len(df_test))
-    score_multi = np.where(mc >= _m_r, 1, score_multi)
-    score_multi = np.where(mc >= _m_o, 2, score_multi)
-    score_multi = np.where(mc >= _m_y, 3, score_multi)
-    score_multi = np.where(mc >= _m_g, 4, score_multi)
-    score_multi = np.where(mc >= _m_s, 5, score_multi)
-    score_multi = np.where(mc >= _m_n, 6, score_multi)
-    score_multi = np.where(mc >= _m_p, 7, score_multi)
-    score_multi = np.where(bottom_ma_valid, score_multi, 0)
-    is_multi = (score_multi > 0)
-
-    # 5. 통합지표 (0~7)
-    c_or_final = df_test['c_or_final'] if 'c_or_final' in df_test.columns else (is_panic | is_slope | is_angle | is_multi)
-    is_unified = c_or_final.fillna(False).astype(bool) & bottom_ma_valid
-    score_unified = np.where(is_unified, 7, 0)
-
-    # 6. 감마 하이브리드 (0~7단계 점수 연동)
-    is_gamma_hybrid = (df_test['Hybrid_Bottom_Signal'].fillna(False).astype(bool) if 'Hybrid_Bottom_Signal' in df_test.columns else ((df_test['SOXX_RSI7'] <= 25) & (df_test['FearGreedIndex'] <= 20))) & bottom_ma_valid
-    score_gamma_hybrid = np.where(bottom_ma_valid, df_test['Hybrid_Bottom_Score'].fillna(0).astype(int), 0) if 'Hybrid_Bottom_Score' in df_test.columns else np.where(is_gamma_hybrid, 7, 0)
-
-    # 7. 감마 싱글 (0~7단계 점수 연동)
-    is_gamma_single = (df_test['GammaPutCall_Bottom_Signal'].fillna(False).astype(bool) if 'GammaPutCall_Bottom_Signal' in df_test.columns else (df_test['SOXX_RSI7'] <= 20)) & bottom_ma_valid
-    score_gamma_single = np.where(bottom_ma_valid, df_test['GammaPutCall_Bottom_Score'].fillna(0).astype(int), 0) if 'GammaPutCall_Bottom_Score' in df_test.columns else np.where(is_gamma_single, 7, 0)
-
-    # ── 1번 차트 데이터: 동시 감지된 7대 지표 갯수 (0~7개) ──
-    total_detected_count = (
-        is_panic.astype(int) +
-        is_slope.astype(int) +
-        is_angle.astype(int) +
-        is_multi.astype(int) +
-        is_unified.astype(int) +
-        is_gamma_hybrid.astype(int) +
-        is_gamma_single.astype(int)
-    ) * bottom_ma_valid.astype(int)
-    df_test['total_detected_count'] = total_detected_count
-
-    # ── 2번 차트 데이터: 7개 지표 점수 총합 (0~49점) ──
-    total_score_sum = (
-        score_panic +
-        score_slope +
-        score_angle +
-        score_multi +
-        score_unified +
-        score_gamma_hybrid +
-        score_gamma_single
-    ) * bottom_ma_valid.astype(int)
-    df_test['total_score_sum'] = total_score_sum
-
-    hd_test = [fmt_date_kor(d) for d in df_test.index]
-    max_soxx_test = float(df_test['SOXX'].max()) * 1.2
-
-    # 기간 라디오 연동 및 인덱스 범위 계산
-    if active_period_days:
-        target_date_test = datetime.date.today() - datetime.timedelta(days=active_period_days)
-        try:
-            start_idx_test = df_test.index.get_indexer([pd.to_datetime(target_date_test)], method='nearest')[0]
-        except:
-            start_idx_test = max(0, len(df_test) - active_period_days)
-    else:
-        start_idx_test = 0
-    end_idx_test = len(df_test) - 1
-
-    if start_idx_test < len(df_test):
-        soxx_slice_test = df_test['SOXX'].iloc[start_idx_test:end_idx_test+1]
-        s_min_t, s_max_t = float(soxx_slice_test.min()), float(soxx_slice_test.max())
-    else:
-        s_min_t, s_max_t = float(df_test['SOXX'].min()), float(df_test['SOXX'].max())
-    soxx_y_range_test = [s_min_t * 0.95, s_max_t * 1.05]
-
-    TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-    TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-    # ══════════════════════════════════════════════════════════
-    # 1. 1번 차트 : 7개 SOXX 저점 지표 감지 갯수별 시각화 (빨주노초하남보)
-    # ══════════════════════════════════════════════════════════
-    st.markdown("<h4 style='color:#1F4E79;margin-bottom:4px;'>📊 1. SOXX 저점 7대 지표 감지 갯수별 신호 (빨·주·노·초·하·남·보)</h4>", unsafe_allow_html=True)
-
-    count_color_map = [
-        (df_test['total_detected_count'] == 1, '#D50000', 'rgba(213, 0, 0, 1.0)', '1개 감지 (빨강)'),
-        (df_test['total_detected_count'] == 2, '#EF6C00', 'rgba(239, 108, 0, 1.0)', '2개 감지 (주황)'),
-        (df_test['total_detected_count'] == 3, '#FBC02D', 'rgba(251, 192, 45, 1.0)', '3개 감지 (노랑)'),
-        (df_test['total_detected_count'] == 4, '#4CAF50', 'rgba(76, 175, 80, 1.0)', '4개 감지 (초록)'),
-        (df_test['total_detected_count'] == 5, '#81D4FA', 'rgba(129, 212, 250, 1.0)', '5개 감지 (하늘)'),
-        (df_test['total_detected_count'] == 6, '#283593', 'rgba(40, 53, 147, 1.0)', '6개 감지 (남색)'),
-        (df_test['total_detected_count'] >= 7, '#9C27B0', 'rgba(156, 39, 176, 1.0)', '7개 감지 (보라)'),
-    ]
-
-    # 1번 차트 상단 색깔 감지표 (최근 100개)
-    sig_dates_1 = df_test[df_test['total_detected_count'] >= 1].index.sort_values(ascending=False)[:100]
-    if len(sig_dates_1) > 0:
-        dates_row_1 = []
-        counts_row_1 = []
-        cnt_color_dict = {1: '#D50000', 2: '#EF6C00', 3: '#FBC02D', 4: '#4CAF50', 5: '#81D4FA', 6: '#283593', 7: '#9C27B0'}
-        for dt in sig_dates_1:
-            cnt_v = int(df_test.loc[dt, 'total_detected_count'])
-            bg_col = cnt_color_dict.get(cnt_v, '#9C27B0')
-            txt_col = bg_col
-            dates_row_1.append(f"<td style='background:{bg_col};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            counts_row_1.append(f"<td style='color:{txt_col};font-weight:bold;{TD_SIG}'>{cnt_v}개</td>")
-
-        table_html_1 = f"""
-        <div style='margin-bottom:0.2rem;'>
-        <span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 7대 저점 지표 동시 감지 갯수 신호 (최근 100개)</span>
-        <div style='overflow-x:auto;margin-top:3px;'>
-        <table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>
-        <tbody>
-        <tr><th style='{TH_SIG}'>날짜</th>{"".join(dates_row_1)}</tr>
-        <tr><th style='{TH_SIG}'>갯수</th>{"".join(counts_row_1)}</tr>
-        </tbody>
-        </table></div></div>
-        """
-        st.markdown(table_html_1, unsafe_allow_html=True)
-
-    fig_test_1 = make_subplots(specs=[[{"secondary_y": True}]])
-    add_ma_lines_to_chart(fig_test_1, df_test, 'SOXX', hd_test, secondary_y=False)
-    # SOXX 주축 라인
-    fig_test_1.add_trace(go.Scatter(
-        x=hd_test, y=df_test['SOXX'], name=target_asset, mode='lines+markers',
-        line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-        marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-        hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-    ), secondary_y=False)
-
-    # 감지막대그래프
-    for cond_c, hex_c, rgba_c, lbl in count_color_map:
-        fig_test_1.add_trace(go.Bar(
-            x=hd_test, y=np.where(cond_c, max_soxx_test, np.nan),
-            name=lbl, marker_color=rgba_c, showlegend=False,
-            marker_line_width=0.5, marker_line_color='white',
-            hovertemplate=get_color_hover(rgba_c, cond_c)
-        ), secondary_y=False)
-
-    fig_test_1.update_layout(
-        **COMMON_LAYOUT,
-        height=480,
-        margin=dict(l=0, r=65, t=45, b=10),
-        showlegend=False,
-        barmode='overlay',
-        bargap=0
-    )
-    fig_test_1.update_xaxes(type='category', range=[start_idx_test, end_idx_test], **crosshair_xaxis())
-    fig_test_1.update_yaxes(range=soxx_y_range_test, **crosshair_yaxis(), secondary_y=False)
-    fig_test_1.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-    fig_test_1.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_test_1.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_test_1.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_test_1, use_container_width=True, config=COMMON_CONFIG, key="tab_test_bottom_count_chart_v400_soxx")
-
-    # 1번 차트 하단 지표검증결과 통계표
-    test_1_conditions = {
-        "**[빨간색] 1단계 (1개 감지)**": (df_test['total_detected_count'] == 1, "7대 저점 지표 중 1개 단독 감지"),
-        "**[주황색] 2단계 (2개 감지)**": (df_test['total_detected_count'] == 2, "7대 저점 지표 중 2개 동시 감지"),
-        "**[노란색] 3단계 (3개 감지)**": (df_test['total_detected_count'] == 3, "7대 저점 지표 중 3개 동시 감지"),
-        "**[초록색] 4단계 (4개 감지)**": (df_test['total_detected_count'] == 4, "7대 저점 지표 중 4개 동시 감지"),
-        "**[하늘색] 5단계 (5개 감지)**": (df_test['total_detected_count'] == 5, "7대 저점 지표 중 5개 동시 감지"),
-        "**[남색] 6단계 (6개 감지)**":   (df_test['total_detected_count'] == 6, "7대 저점 지표 중 6개 동시 감지"),
-        "**[보라색] 7단계 (7개 전체)**": (df_test['total_detected_count'] >= 7, "7대 저점 지표 7개 전체 동시 감지"),
-        "**7대 지표 종합 감지 (1개 이상)**": (df_test['total_detected_count'] >= 1, "7대 저점 지표 중 1개 이상 동시 감지"),
-        "**7대 지표 강력 감지 (4개 이상)**": (df_test['total_detected_count'] >= 4, "7대 저점 지표 중 4개 이상 동시 감지 (4~7단계)")
-    }
-    stats_test_1 = calculate_indicator_stats(df_test, target_asset, test_1_conditions)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_test_1, f"1번 차트: 7대 저점 지표 갯수별 검증결과 ({target_asset} 저점 대비 실시간 자동 업데이트)")
-
-    st.markdown("<br><hr style='border:1px solid #333;'><br>", unsafe_allow_html=True)
-
-    # ══════════════════════════════════════════════════════════
-    # 2. 2번 차트 : 각 감지색깔 점수합(1점~49점) 7구간 시각화 (빨주노초하남보)
-    # ══════════════════════════════════════════════════════════
-    st.markdown("<h4 style='color:#1F4E79;margin-bottom:4px;'>📊 2. SOXX 저점 7대 지표 색깔별 점수합산 신호 (총합 49점 만점 ➔ 빨·주·노·초·하·남·보)</h4>", unsafe_allow_html=True)
-
-    # 7단계 점수합 정수 분위수 임계값 (단일 감지: 보라 5~10개, 남 11~30개, 하 31~50개, 초 51~80개, 노 81~110개, 주 111~150개, 빨 151~200개)
-    t2_r, t2_o, t2_y, t2_g, t2_s, t2_n, t2_p = get_7step_quantiles_int(df_test['total_score_sum'], min_val=1)
-    score_color_map = [
-        ((df_test['total_score_sum'] >= t2_r) & (df_test['total_score_sum'] < t2_o), '#D50000', 'rgba(213, 0, 0, 1.0)', f'1단계(빨강: {t2_r}〜{t2_o-1}점)'),
-        ((df_test['total_score_sum'] >= t2_o) & (df_test['total_score_sum'] < t2_y), '#EF6C00', 'rgba(239, 108, 0, 1.0)', f'2단계(주황: {t2_o}〜{t2_y-1}점)'),
-        ((df_test['total_score_sum'] >= t2_y) & (df_test['total_score_sum'] < t2_g), '#FBC02D', 'rgba(251, 192, 45, 1.0)', f'3단계(노랑: {t2_y}〜{t2_g-1}점)'),
-        ((df_test['total_score_sum'] >= t2_g) & (df_test['total_score_sum'] < t2_s), '#4CAF50', 'rgba(76, 175, 80, 1.0)', f'4단계(초록: {t2_g}〜{t2_s-1}점)'),
-        ((df_test['total_score_sum'] >= t2_s) & (df_test['total_score_sum'] < t2_n), '#81D4FA', 'rgba(129, 212, 250, 1.0)', f'5단계(하늘: {t2_s}〜{t2_n-1}점)'),
-        ((df_test['total_score_sum'] >= t2_n) & (df_test['total_score_sum'] < t2_p), '#283593', 'rgba(40, 53, 147, 1.0)', f'6단계(남색: {t2_n}〜{t2_p-1}점)'),
-        ((df_test['total_score_sum'] >= t2_p), '#9C27B0', 'rgba(156, 39, 176, 1.0)', f'7단계(보라: {t2_p}점 이상)'),
-    ]
-
-    # 2번 차트 상단 색깔 감지표 (최근 100개)
-    sig_dates_2 = df_test[df_test['total_score_sum'] >= t2_r].index.sort_values(ascending=False)[:100]
-    if len(sig_dates_2) > 0:
-        dates_row_2 = []
-        scores_row_2 = []
-        for dt in sig_dates_2:
-            sc_v = int(df_test.loc[dt, 'total_score_sum'])
-            bg_col = '#9C27B0' if sc_v >= t2_p else '#283593' if sc_v >= t2_n else '#81D4FA' if sc_v >= t2_s else '#4CAF50' if sc_v >= t2_g else '#FBC02D' if sc_v >= t2_y else '#EF6C00' if sc_v >= t2_o else '#D50000'
-            txt_col = bg_col
-            dates_row_2.append(f"<td style='background:{bg_col};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            scores_row_2.append(f"<td style='color:{txt_col};font-weight:bold;{TD_SIG}'>{sc_v}점</td>")
-
-        table_html_2 = f"""
-        <div style='margin-bottom:0.2rem;'>
-        <span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 7대 저점 지표 합산 점수(1~49점) 신호 (최근 100개)</span>
-        <div style='overflow-x:auto;margin-top:3px;'>
-        <table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>
-        <tbody>
-        <tr><th style='{TH_SIG}'>날짜</th>{"".join(dates_row_2)}</tr>
-        <tr><th style='{TH_SIG}'>점수</th>{"".join(scores_row_2)}</tr>
-        </tbody>
-        </table></div></div>
-        """
-        st.markdown(table_html_2, unsafe_allow_html=True)
-
-    fig_test_2 = make_subplots(specs=[[{"secondary_y": True}]])
-    add_ma_lines_to_chart(fig_test_2, df_test, 'SOXX', hd_test, secondary_y=False)
-    # SOXX 주축 라인
-    fig_test_2.add_trace(go.Scatter(
-        x=hd_test, y=df_test['SOXX'], name=target_asset, mode='lines+markers',
-        line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-        marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-        hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-    ), secondary_y=False)
-
-    # 감지막대그래프
-    for cond_s, hex_s, rgba_s, lbl in score_color_map:
-        fig_test_2.add_trace(go.Bar(
-            x=hd_test, y=np.where(cond_s, max_soxx_test, np.nan),
-            name=lbl, marker_color=rgba_s, showlegend=False,
-            marker_line_width=0.5, marker_line_color='white',
-            hovertemplate=get_color_hover(rgba_s, cond_s)
-        ), secondary_y=False)
-
-    fig_test_2.update_layout(
-        **COMMON_LAYOUT,
-        height=480,
-        margin=dict(l=0, r=65, t=45, b=10),
-        showlegend=False,
-        barmode='overlay',
-        bargap=0
-    )
-    fig_test_2.update_xaxes(type='category', range=[start_idx_test, end_idx_test], **crosshair_xaxis())
-    fig_test_2.update_yaxes(range=soxx_y_range_test, **crosshair_yaxis(), secondary_y=False)
-    fig_test_2.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-    fig_test_2.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_test_2.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_test_2.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_test_2, use_container_width=True, config=COMMON_CONFIG, key="tab_test_bottom_score_chart_v400_soxx")
-
-    # 2번 차트 하단 지표검증결과 통계표
-    test_2_conditions = {
-        f"**[빨강] 1단계 ({t2_r}〜{t2_o-1}점)**": ((df_test['total_score_sum'] >= t2_r) & (df_test['total_score_sum'] < t2_o), f"합산 점수 {t2_r}〜{t2_o-1}점 (단독 감지)"),
-        f"**[주황] 2단계 ({t2_o}〜{t2_y-1}점)**": ((df_test['total_score_sum'] >= t2_o) & (df_test['total_score_sum'] < t2_y), f"합산 점수 {t2_o}〜{t2_y-1}점 (단독 감지)"),
-        f"**[노랑] 3단계 ({t2_y}〜{t2_g-1}점)**": ((df_test['total_score_sum'] >= t2_y) & (df_test['total_score_sum'] < t2_g), f"합산 점수 {t2_y}〜{t2_g-1}점 (단독 감지)"),
-        f"**[초록] 4단계 ({t2_g}〜{t2_s-1}점)**": ((df_test['total_score_sum'] >= t2_g) & (df_test['total_score_sum'] < t2_s), f"합산 점수 {t2_g}〜{t2_s-1}점 (단독 감지)"),
-        f"**[하늘] 5단계 ({t2_s}〜{t2_n-1}점)**": ((df_test['total_score_sum'] >= t2_s) & (df_test['total_score_sum'] < t2_n), f"합산 점수 {t2_s}〜{t2_n-1}점 (단독 감지)"),
-        f"**[남색] 6단계 ({t2_n}〜{t2_p-1}점)**": ((df_test['total_score_sum'] >= t2_n) & (df_test['total_score_sum'] < t2_p), f"합산 점수 {t2_n}〜{t2_p-1}점 (단독 감지)"),
-        f"**[보라] 7단계 ({t2_p}점 이상)**": (df_test['total_score_sum'] >= t2_p, f"합산 점수 {t2_p}점 이상 (단독 감지)"),
-        f"**점수합 종합 감지 ({t2_r}점 이상)**": (df_test['total_score_sum'] >= t2_r, f"합산 점수 {t2_r}점 이상 (1단계 이상)"),
-        f"**점수합 강력 감지 ({t2_s}점 이상)**": (df_test['total_score_sum'] >= t2_s, f"합산 점수 {t2_s}점 이상 (5〜7단계)")
-    }
-    stats_test_2 = calculate_indicator_stats(df_test, target_asset, test_2_conditions)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_test_2, f"2번 차트: 7대 저점 지표 점수합 검증결과 ({target_asset} 저점 대비 실시간 자동 업데이트)")
+    _render_unified_7cat_score_tab(df_soxx, "SOXX", "bottom", SUITE_SOXX_BOT, "tab_test_bottom_score_chart_v500_soxx")
 
 
 def render_bottom_panic_soxx():
-    target_asset = "SOXX"
-    five_years_ago = pd.to_datetime('2020-01-01')
-    df1 = df_soxx[df_soxx.index >= five_years_ago]
-    bottom_ma_valid = df_soxx['soxx_bottom_ma_filter'].reindex(df1.index).fillna(False) if 'soxx_bottom_ma_filter' in df_soxx.columns else pd.Series(True, index=df1.index)
-
-    fv_p, fv_n, fv_s, fv_g, fv_y, fv_o, fv_r = get_7step_target_cutoffs_float(df1.loc[bottom_ma_valid, '(FGI-VIX)/5'], ascending=True)
-    color_cond_map = [
-        ((df1['(FGI-VIX)/5'] <= fv_p) & bottom_ma_valid, '#9C27B0', '#FFFFFF', 'rgba(156, 39, 176, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_p) & (df1['(FGI-VIX)/5'] <= fv_n) & bottom_ma_valid, '#283593', '#FFFFFF', 'rgba(40, 53, 147, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_n) & (df1['(FGI-VIX)/5'] <= fv_s) & bottom_ma_valid, '#81D4FA', '#000000', 'rgba(129, 212, 250, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_s) & (df1['(FGI-VIX)/5'] <= fv_g) & bottom_ma_valid, '#4CAF50', '#FFFFFF', 'rgba(76, 175, 80, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_g) & (df1['(FGI-VIX)/5'] <= fv_y) & bottom_ma_valid, '#FBC02D', '#000000', 'rgba(251, 192, 45, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_y) & (df1['(FGI-VIX)/5'] <= fv_o) & bottom_ma_valid, '#EF6C00', '#000000', 'rgba(239, 108, 0, 1.0)'),
-        ((df1['(FGI-VIX)/5'] > fv_o) & (df1['(FGI-VIX)/5'] <= fv_r) & bottom_ma_valid, '#D50000', '#FFFFFF', 'rgba(213, 0, 0, 1.0)'),
-    ]
-
-    date_color_map = {}
-    for cond, bg, fg, _ in reversed(color_cond_map):
-        for d in df1[cond].index:
-            date_color_map[d] = (bg, fg)
-    all_detected_sorted = sorted(date_color_map.keys(), reverse=True)[:100]
-
-    TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;"
-    TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;"
-
-    date_cells = "".join([f"<td style='background:{date_color_map[d][0]};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(d)}</td>" for d in all_detected_sorted]) if all_detected_sorted else ""
-    vix_cells = "".join([f"<td style='color:{date_color_map[d][0]};font-weight:bold;{TD_SIG}'>{df1.loc[d, 'VIX']:.2f}</td>" for d in all_detected_sorted]) if all_detected_sorted else ""
-    fgi_cells = "".join([f"<td style='color:{date_color_map[d][0]};font-weight:bold;{TD_SIG}'>{df1.loc[d, 'FearGreedIndex']:.1f}</td>" for d in all_detected_sorted]) if all_detected_sorted else ""
-    fv5_cells = "".join([f"<td style='color:{date_color_map[d][0]};font-weight:bold;{TD_SIG}'>{df1.loc[d, '(FGI-VIX)/5']:.2f}</td>" for d in all_detected_sorted]) if all_detected_sorted else ""
-
-    _html_val = (
-        f"<div style='margin-bottom:0.2rem;'>"
-        f"<span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 색깔 감지 날짜 (최근 100개)</span>"
-        f"<div style='overflow-x:auto;margin-top:3px;'>"
-        f"<table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>"
-        f"<tbody>"
-        f"<tr><th style='{TH_SIG}'>날짜</th>{date_cells}</tr>"
-        f"<tr><th style='{TH_SIG}'>VIX</th>{vix_cells}</tr>"
-        f"<tr><th style='{TH_SIG}'>FGI</th>{fgi_cells}</tr>"
-        f"<tr><th style='{TH_SIG}'>FV5</th>{fv5_cells}</tr>"
-        f"</tbody>"
-        f"</table></div></div>"
-    )
-    st.session_state['summary_soxx_low_1_panic'] = _html_val
-    st.markdown(_html_val, unsafe_allow_html=True)
-
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    for ev in static_historical_events:
-        s_d, e_d = parse_period(ev['period'])
-        fig.add_vrect(x0=s_d, x1=e_d, fillcolor="gray", opacity=0.8, layer="below", line_width=0,
-                      annotation_text=ev['title'], annotation_position="top left", annotation_font_size=9, annotation_font_color="white")
-
-    hd1 = [fmt_date_kor(d) for d in df1.index]
-
-    add_ma_lines_to_chart(fig, df1, 'SOXX', hd1, secondary_y=False)
-    fig.add_trace(go.Scatter(x=hd1, y=df1['SOXX'], name=target_asset, mode='lines+markers', line=dict(color='rgba(0, 0, 0, 0.5)', width=3), marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)), hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'), secondary_y=False)
-    fig.add_trace(go.Scatter(x=hd1, y=df1['VIX'], name='VIX', line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7), hovertemplate='VIX: %{y:.2f}<extra></extra>'), secondary_y=True)
-    fig.add_trace(go.Scatter(x=hd1, y=df1['FearGreedIndex'], name='FGI', line=dict(color='rgba(235, 170, 0, 0.95)', width=0.7), hovertemplate='FGI: %{y:.1f}<extra></extra>'), secondary_y=True)
-    fig.add_trace(go.Scatter(x=hd1, y=df1['(FGI-VIX)/5'], name='(FGI-VIX)/5', line=dict(color='rgba(0, 128, 0, 0.7)', width=0.7), hovertemplate='(FGI-VIX)/5: %{y:.2f}<extra></extra>'), secondary_y=True)
-
-    # 색깔 감지 그래프 윤곽선 추가: 두께 0.25, 색깔 흰색
-    max_soxx = float(df1['SOXX'].max()) * 1.2
-    for cond, _bg, _fg, fc in color_cond_map:
-        fig.add_trace(go.Bar(x=hd1, y=np.where(cond, max_soxx, np.nan), 
-            marker_color=fc, showlegend=False, 
-            marker_line_width=0.5,
-            marker_line_color='white', hovertemplate=get_color_hover(fc, cond)), secondary_y=False)
-
-    if active_period_days:
-        target_date = datetime.date.today() - datetime.timedelta(days=active_period_days)
-        detected_indices = [i for i, d in enumerate(df1.index) if d >= pd.to_datetime(target_date)]
-        initial_x_range = [detected_indices[0], len(hd1) - 1] if detected_indices else None
-        if detected_indices:
-            soxx_1y = df1['SOXX'].iloc[detected_indices[0]:]
-            q_min, q_max = float(soxx_1y.min()), float(soxx_1y.max())
-            soxx_y_range = [q_min * 0.95, q_max * 1.05]
-        else:
-            soxx_y_range = [float(df1['SOXX'].min()) * 0.95, float(df1['SOXX'].max()) * 1.05]
-    else:
-        initial_x_range = None
-        q_min, q_max = float(df1['SOXX'].min()), float(df1['SOXX'].max())
-        soxx_y_range = [q_min * 0.95, q_max * 1.05]
-
-    fig.update_layout(
-        **COMMON_LAYOUT, 
-        height=480,
-        margin=dict(l=0, r=65, t=45, b=10),
-        showlegend=False,
-        barmode='overlay',
-        bargap=0
-    )
-    if initial_x_range:
-        fig.update_xaxes(range=initial_x_range, type='category', **crosshair_xaxis())
-    else:
-        fig.update_xaxes(type='category', **crosshair_xaxis())
-
-    fig.update_yaxes(range=soxx_y_range, **crosshair_yaxis(), secondary_y=False)
-    fig.update_yaxes(**crosshair_yaxis(range=[-10,120]), secondary_y=True)
-
-    fig.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key="tab1_us_fgi_chart_v400_soxx")
-
-    # 실시간 지표검증결과 자동 계산 (SOXX 기준)
-    _bm_all = df_soxx['soxx_bottom_ma_filter'].fillna(False) if 'soxx_bottom_ma_filter' in df_soxx.columns else pd.Series(True, index=df_soxx.index)
-    fgi_conditions = {
-        f"**[빨간색] 1단계 (FV5 {fv_o:.2f}~{fv_r:.2f})**": ((df_soxx['(FGI-VIX)/5'] > fv_o) & (df_soxx['(FGI-VIX)/5'] <= fv_r) & _bm_all, f"FV5 {fv_o:.2f} ~ {fv_r:.2f}"),
-        f"**[주황색] 2단계 (FV5 {fv_y:.2f}~{fv_o:.2f})**": ((df_soxx['(FGI-VIX)/5'] > fv_y) & (df_soxx['(FGI-VIX)/5'] <= fv_o) & _bm_all, f"FV5 {fv_y:.2f} ~ {fv_o:.2f}"),
-        f"**[노란색] 3단계 (FV5 {fv_g:.2f}~{fv_y:.2f})**": ((df_soxx['(FGI-VIX)/5'] > fv_g) & (df_soxx['(FGI-VIX)/5'] <= fv_y) & _bm_all, f"FV5 {fv_g:.2f} ~ {fv_y:.2f}"),
-        f"**[초록색] 4단계 (FV5 {fv_s:.2f}~{fv_g:.2f})**": ((df_soxx['(FGI-VIX)/5'] > fv_s) & (df_soxx['(FGI-VIX)/5'] <= fv_g) & _bm_all, f"FV5 {fv_s:.2f} ~ {fv_g:.2f}"),
-        f"**[하늘색] 5단계 (FV5 {fv_n:.2f}~{fv_s:.2f})**": ((df_soxx['(FGI-VIX)/5'] > fv_n) & (df_soxx['(FGI-VIX)/5'] <= fv_s) & _bm_all, f"FV5 {fv_n:.2f} ~ {fv_s:.2f}"),
-        f"**[남색] 6단계 (FV5 {fv_p:.2f}~{fv_n:.2f})**": ((df_soxx['(FGI-VIX)/5'] > fv_p) & (df_soxx['(FGI-VIX)/5'] <= fv_n) & _bm_all, f"FV5 {fv_p:.2f} ~ {fv_n:.2f}"),
-        f"**[보라색] 7단계 (FV5 <= {fv_p:.2f})**": ((df_soxx['(FGI-VIX)/5'] <= fv_p) & _bm_all, f"FV5 <= {fv_p:.2f}"),
-        f"**공탐변동 종합 감지 (FV5 <= {fv_r:.2f})**": (
-            (df_soxx['(FGI-VIX)/5'] <= fv_r) & _bm_all,
-            f"FV5 <= {fv_r:.2f} (1단계 이상 감지)"
-        ),
-        f"**강력돌파(5단계이상, FV5 <= {fv_s:.2f})**": (
-            (df_soxx['(FGI-VIX)/5'] <= fv_s) & _bm_all,
-            f"FV5 <= {fv_s:.2f} (5~7단계 감지)"
-        )
-    }
-    stats = calculate_indicator_stats(df_soxx, target_asset, fgi_conditions)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
-    st.markdown("#### 📌 역사적 대폭락/하락장 주요 사건 및 하락률")
-
-    # 역사적 고충격 사건 기본 리스트 로드 후 SOXX 실제 고점 대비 최대하락률(MDD)로 변환
-    static_events = [dict(ev) for ev in load_historical_events_cache()]
-    _soxx_full_s = df_soxx_raw['SOXX'].dropna() if ('df_soxx_raw' in globals() and 'SOXX' in df_soxx_raw.columns) else df_soxx['SOXX'].dropna()
-    for _sev in static_events:
-        try:
-            _sd, _ed = parse_period(_sev['period'])
-            _w_s = _soxx_full_s.loc[(_soxx_full_s.index >= pd.to_datetime(_sd) - pd.Timedelta(days=20)) & (_soxx_full_s.index <= pd.to_datetime(_ed) + pd.Timedelta(days=20))]
-            if len(_w_s) >= 2:
-                _roll_max = _w_s.cummax()
-                _dd_min = float(((_w_s - _roll_max) / _roll_max).min()) * 100.0
-                if _dd_min < -1.0:
-                    _sev['fall_rate'] = f"{int(round(_dd_min))}%"
-        except Exception:
-            pass
-
-    # 연월 파싱용 헬퍼 함수
-    def parse_to_val(ym_str):
-        try:
-            y, m = map(int, ym_str.split(' ~ ')[0].split('.'))
-            return y * 12 + m
-        except:
-            return 0
-
-    def parse_to_end_val(ym_str):
-        try:
-            parts = ym_str.split(' ~ ')
-            if parts[1].strip() == "진행중":
-                import datetime as dt_module
-                n = dt_module.date.today()
-                return n.year * 12 + n.month
-            y, m = map(int, parts[1].split('.'))
-            return y * 12 + m
-        except:
-            return 0
-
-    # 최근 신규 하락장 자동 탐지 (기존 static 사건에 포함되지 않는 경우만 추가)
-    detected_evs = detect_recent_drawdowns(df_soxx, target_asset, 0.10)
-    final_events = list(static_events)
-
-    for dev in detected_evs:
-        d_start = parse_to_val(dev['period'])
-        d_end = parse_to_end_val(dev['period'])
-
-        # 기존 static 사건과의 기간 중복 여부 확인
-        is_duplicate = False
-        for s_ev in static_events:
-            s_start = parse_to_val(s_ev['period'])
-            s_end = parse_to_end_val(s_ev['period'])
-            if max(d_start, s_start) <= min(d_end, s_end) + 1:
-                is_duplicate = True
-                break
-
-        if not is_duplicate:
-            cached_ev = get_or_update_event_cache(dev['period'], dev['fall_rate'], HISTORICAL_EVENTS_JSON)
-            dev['title'] = cached_ev.get('title', "신규 하락조정장")
-            final_events.append(dev)
-
-    # 시작 날짜 최신순 (내림차순) 정렬
-    combined_events = sorted(final_events, key=lambda x: parse_to_val(x['period']), reverse=True)
-
-    rows_html = ""
-    for idx, ev in enumerate(combined_events):
-        duration = calculate_duration(ev['period'])
-        rows_html += f"<tr><td style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>{ev['period']}</td><td style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>{duration}</td><td style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>{ev['title']}</td><td style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;color:#FF6B9D;font-weight:bold;'>{ev['fall_rate']}</td></tr>"
-    st.markdown(f"<div style='margin-right: 0px;'><table style='width:100%;border-collapse:collapse;text-align:center;'><thead style='background:#1F4E79;color:white;'><tr><th style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>날짜</th><th style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>하락기간</th><th style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>사건 내용</th><th style='border:1px solid #555;padding:4px;text-align:center;white-space:nowrap;'>하락률</th></tr></thead><tbody>{rows_html}</tbody></table></div>", unsafe_allow_html=True)
-
-
+    _render_unified_panic_tab(df_soxx, "SOXX", "bottom", SUITE_SOXX_BOT, "tab1_us_fgi_chart_v500_soxx", show_crash_events=True)
 
 
 def render_bottom_slope_soxx():
-    target_asset = "SOXX"
-    SLOPE_BOTTOM_CHARTS_NEW = [
-        (2, 10, '신규슬로프10일합', -13.3),
-        (3, 20, '신규슬로프20일합', -13.6),
-        (4, 30, '신규슬로프30일합', -13.6),
-        (5, 40, '신규슬로프40일합', -14.6),
-        (6, 50, '신규슬로프50일합', -18.1),
-        (7, 60, '신규슬로프60일합', -23.2),
-        (8, 70, '신규슬로프70일합', -24.1),
-    ]
-    bottom_ma_valid = df_soxx['soxx_bottom_ma_filter'].fillna(False) if 'soxx_bottom_ma_filter' in df_soxx.columns else pd.Series(True, index=df_soxx.index)
-
-    # 동시 감지 갯수 계산 및 저장
-    slope_detect_count_new = sum(((df_soxx[sfc] <= thresh) & bottom_ma_valid).astype(int) for _, _, sfc, thresh in SLOPE_BOTTOM_CHARTS_NEW)
-    df_soxx['slope_detect_count_new'] = slope_detect_count_new
-    df_soxx['soxx_bottom_slope_flag'] = (df_soxx['slope_detect_count_new'] >= 1)
-
-    # 상한 돌파 신호 감지표 (하한 돌파 저점 신호 수집)
-    all_top_sl_new = []
-    for _, days_t, sfc, thresh in SLOPE_BOTTOM_CHARTS_NEW:
-        _cond_sl = (df_soxx[sfc] <= thresh) & bottom_ma_valid
-        all_top_sl_new.extend(df_soxx[_cond_sl].index.tolist())
-    dc_top_sl_new = Counter(all_top_sl_new)
-    parent_dates_sl_new = sorted(list(set(all_top_sl_new)), reverse=True)
-
-    # 7단계 슬로프합 (1~7개 동시 감지)
-    sl_r, sl_o, sl_y, sl_g, sl_s, sl_n, sl_p = 1, 2, 3, 4, 5, 6, 7
-
-    if parent_dates_sl_new:
-        r100_sl_new = parent_dates_sl_new[:100]
-        dates_row_sl_new = []
-        counts_row_sl_new = []
-        for dt in r100_sl_new:
-            cnt = dc_top_sl_new.get(dt, 1)
-            bg = '#9C27B0' if cnt >= sl_p else '#283593' if cnt >= sl_n else '#81D4FA' if cnt >= sl_s else '#4CAF50' if cnt >= sl_g else '#FBC02D' if cnt >= sl_y else '#EF6C00' if cnt >= sl_o else '#D50000'
-            fg = "#FFF"
-            dates_row_sl_new.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-
-            detected_items = []
-            for _, days, sc_col, th in SLOPE_BOTTOM_CHARTS_NEW:
-                if dt in df_soxx.index and df_soxx.loc[dt, sc_col] <= th:
-                    val_diff_pct = (th - df_soxx.loc[dt, sc_col]) / abs(th)
-                    if 0.0 <= val_diff_pct <= 0.40:
-                        color = '#4CAF50'
-                    elif 0.40 < val_diff_pct <= 0.60:
-                        color = '#FBC02D'
-                    elif 0.60 < val_diff_pct <= 0.80:
-                        color = '#D50000'
-                    else:
-                        color = '#595959'
-                    detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-                else:
-                    detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-
-            val_str = "<br>".join(detected_items)
-            counts_row_sl_new.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-
-        _slope_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 종합 최근 이탈 신호 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-             <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-                {"".join(dates_row_sl_new)}
-             </tr>
-             <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>이탈</th>
-                {"".join(counts_row_sl_new)}
-             </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_2_slope'] = _slope_html
-        st.markdown(_slope_html, unsafe_allow_html=True)
-
-
-    hd_df = [fmt_date_kor(d) for d in df_soxx.index]
-    bottom_slope_options_new = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-    selected_bottom_slopes_new = ["슬로프통합"]
-
-    if not selected_bottom_slopes_new:
-        st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-    else:
-        num_charts_new = len(selected_bottom_slopes_new)
-        fig_dsi_new = make_subplots(rows=num_charts_new, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, num_charts_new * 480), 4) if num_charts_new > 1 else 0.0),
-            subplot_titles=tuple(selected_bottom_slopes_new),
-            specs=[[{"secondary_y": True}]]*num_charts_new)
-
-        chart_info_map_new = {
-            10: ('신규슬로프10일합', -13.3),
-            20: ('신규슬로프20일합', -13.6),
-            30: ('신규슬로프30일합', -13.6),
-            40: ('신규슬로프40일합', -14.6),
-            50: ('신규슬로프50일합', -18.1),
-            60: ('신규슬로프60일합', -23.2),
-            70: ('신규슬로프70일합', -24.1),
-    }
-
-        for idx, choice in enumerate(selected_bottom_slopes_new):
-            row_i = idx + 1
-            sf = (idx == 0)
-
-            if choice == "슬로프통합":
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=df_soxx['SOXX'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='soxx',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                add_ma_lines_to_chart(fig_dsi_new, df_soxx, 'SOXX', hd_df, row=row_i, col=1, secondary_y=False)
-
-                detect_levels_new = [
-                    ((df_soxx['slope_detect_count_new'] >= sl_r) & (df_soxx['slope_detect_count_new'] < sl_o), 'rgba(213, 0, 0, 1.0)'),
-                    ((df_soxx['slope_detect_count_new'] >= sl_o) & (df_soxx['slope_detect_count_new'] < sl_y), 'rgba(239, 108, 0, 1.0)'),
-                    ((df_soxx['slope_detect_count_new'] >= sl_y) & (df_soxx['slope_detect_count_new'] < sl_g), 'rgba(251, 192, 45, 1.0)'),
-                    ((df_soxx['slope_detect_count_new'] >= sl_g) & (df_soxx['slope_detect_count_new'] < sl_s), 'rgba(76, 175, 80, 1.0)'),
-                    ((df_soxx['slope_detect_count_new'] >= sl_s) & (df_soxx['slope_detect_count_new'] < sl_n), 'rgba(129, 212, 250, 1.0)'),
-                    ((df_soxx['slope_detect_count_new'] >= sl_n) & (df_soxx['slope_detect_count_new'] < sl_p), 'rgba(40, 53, 147, 1.0)'),
-                    ((df_soxx['slope_detect_count_new'] >= sl_p), 'rgba(156, 39, 176, 1.0)'),
-                ]
-                for cond_bar, bar_color in detect_levels_new:
-                    fig_dsi_new.add_trace(go.Bar(x=hd_df,
-                        y=np.where(cond_bar, float(df_soxx['SOXX'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False,
-                        marker_line_width=0.5,
-                        marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-
-            else:
-                days = int(choice.replace("일합", ""))
-                sc, thresh = chart_info_map_new[days]
-
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=df_soxx['SOXX'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='soxx',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                add_ma_lines_to_chart(fig_dsi_new, df_soxx, 'SOXX', hd_df, row=row_i, col=1, secondary_y=False)
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=df_soxx[sc],name=f'신규슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'신규슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=[-thresh]*len(hd_df),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-                fig_dsi_new.add_trace(go.Scatter(x=hd_df,y=[thresh]*len(hd_df),name='하한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='lower',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-
-                # 초과 비율(%)에 따른 막대 그래프 렌더링 (0% 초과부터 표시)
-                diff_pct = (thresh - df_soxx[sc]) / abs(thresh)
-                bottom_cond_vals_new = [
-                    ((diff_pct >= 0.0) & (diff_pct <= 0.40) & bottom_ma_valid, 'rgba(76, 175, 80, 1.0)'),   # 0~40%: 초록
-                    ((diff_pct > 0.40) & (diff_pct <= 0.60) & bottom_ma_valid, 'rgba(251, 192, 45, 1.0)'),    # 40~60%: 노랑
-                    ((diff_pct > 0.60) & (diff_pct <= 0.80) & bottom_ma_valid, 'rgba(213, 0, 0, 1.0)'),    # 60~80%: 빨강
-                    ((diff_pct > 0.80) & bottom_ma_valid, 'rgba(0, 0, 0, 0.5)'),                             # 80% 초과: 검정
-                ]
-                for tc, tfc in bottom_cond_vals_new:
-                    fig_dsi_new.add_trace(go.Bar(x=hd_df, y=np.where(tc, float(df_soxx['SOXX'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-
-        if active_period_days:
-            target_date_dsi = datetime.date.today() - datetime.timedelta(days=active_period_days)
-            detected_indices_dsi = [i for i, d in enumerate(df_soxx.index) if d >= pd.to_datetime(target_date_dsi)]
-            initial_x_range_dsi_new = [detected_indices_dsi[0], len(hd_df) - 1] if detected_indices_dsi else None
-            if detected_indices_dsi:
-                soxx_1y_dsi = df_soxx['SOXX'].iloc[detected_indices_dsi[0]:]
-                qmin_dsi, qmax_dsi = float(soxx_1y_dsi.min()), float(soxx_1y_dsi.max())
-            else:
-                qmin_dsi, qmax_dsi = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-        else:
-            initial_x_range_dsi_new = None
-            qmin_dsi, qmax_dsi = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-
-        chart_height_new = max(480, num_charts_new * 480)
-        layout_params_new = COMMON_LAYOUT.copy()
-        layout_params_new.pop('shapes', None)
-
-        shapes_new = []
-        for idx in range(num_charts_new):
-            y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-        # rect shape removed
-
-        fig_dsi_new.update_layout(**layout_params_new, height=chart_height_new, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes_new)
-
-        for idx, choice in enumerate(selected_bottom_slopes_new):
-            row_i = idx + 1
-            fig_dsi_new.update_yaxes(range=[qmin_dsi*0.95,qmax_dsi*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-            if choice == "슬로프통합":
-                fig_dsi_new.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-            else:
-                fig_dsi_new.update_yaxes(range=[-120,180],tick0=-120,dtick=20,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-
-        if initial_x_range_dsi_new:
-            fig_dsi_new.update_xaxes(range=initial_x_range_dsi_new, type='category', **crosshair_xaxis())
-        else:
-            fig_dsi_new.update_xaxes(type='category', **crosshair_xaxis())
-        fig_dsi_new.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-
-        fig_dsi_new.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi_new.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi_new.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_dsi_new, use_container_width=True, config=COMMON_CONFIG, key="tab2_us_slope_new_chart_v400_soxx")
-
-    # 7단계 색깔 막대그래프 1:1 완전 연동 실시간 지표검증결과 (SOXX 신규 슬로프합 기준)
-    slope_rainbow_conditions_us = {
-        f"**[보라] 7단계 ({sl_p}개 이상)**": (df_soxx['slope_detect_count_new'] >= sl_p, f"동시 감지 {sl_p}개 이상"),
-        f"**[남색] 6단계 ({sl_n}~{sl_p-1}개)**": ((df_soxx['slope_detect_count_new'] >= sl_n) & (df_soxx['slope_detect_count_new'] < sl_p), f"동시 감지 {sl_n}~{sl_p-1}개"),
-        f"**[하늘] 5단계 ({sl_s}~{sl_n-1}개)**": ((df_soxx['slope_detect_count_new'] >= sl_s) & (df_soxx['slope_detect_count_new'] < sl_n), f"동시 감지 {sl_s}~{sl_n-1}개"),
-        f"**[초록] 4단계 ({sl_g}~{sl_s-1}개)**": ((df_soxx['slope_detect_count_new'] >= sl_g) & (df_soxx['slope_detect_count_new'] < sl_s), f"동시 감지 {sl_g}~{sl_s-1}개"),
-        f"**[노랑] 3단계 ({sl_y}~{sl_g-1}개)**": ((df_soxx['slope_detect_count_new'] >= sl_y) & (df_soxx['slope_detect_count_new'] < sl_g), f"동시 감지 {sl_y}~{sl_g-1}개"),
-        f"**[주황] 2단계 ({sl_o}~{sl_y-1}개)**": ((df_soxx['slope_detect_count_new'] >= sl_o) & (df_soxx['slope_detect_count_new'] < sl_y), f"동시 감지 {sl_o}~{sl_y-1}개"),
-        f"**[빨강] 1단계 ({sl_r}~{sl_o-1}개)**": ((df_soxx['slope_detect_count_new'] >= sl_r) & (df_soxx['slope_detect_count_new'] < sl_o), f"동시 감지 {sl_r}~{sl_o-1}개"),
-        "**종합감지(1단계이상)**": (df_soxx['slope_detect_count_new'] >= sl_r, f"동시 감지 {sl_r}개 이상"),
-        f"**강력돌파(5단계이상)**": (df_soxx['slope_detect_count_new'] >= sl_s, f"동시 감지 {sl_s}개 이상 (5~7단계)")
-    }
-    stats_slope_rainbow_us = calculate_indicator_stats(df_soxx, target_asset, slope_rainbow_conditions_us)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_slope_rainbow_us, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-    slope_conditions_soxx = {
-        f"**{days}일합 하한이탈**": ((df_soxx[sfc] <= thresh) & bottom_ma_valid, f"{sfc} <= {thresh}") for days, sfc, thresh in [(10, '신규슬로프10일합', -13.3), (20, '신규슬로프20일합', -13.6), (30, '신규슬로프30일합', -13.6), (40, '신규슬로프40일합', -14.6), (50, '신규슬로프50일합', -18.1), (60, '신규슬로프60일합', -23.2), (70, '신규슬로프70일합', -24.1)]
-    }
-    slope_conditions_soxx["**슬로프합 종합 감지**"] = (
-        ((df_soxx['신규슬로프10일합'] <= -13.3) | (df_soxx['신규슬로프20일합'] <= -13.6) | (df_soxx['신규슬로프30일합'] <= -13.6) | (df_soxx['신규슬로프40일합'] <= -14.6) | (df_soxx['신규슬로프50일합'] <= -18.1) | (df_soxx['신규슬로프60일합'] <= -23.2) | (df_soxx['신규슬로프70일합'] <= -24.1)) & bottom_ma_valid, "1개 이상 하한선 이탈"
-        )
-    stats_slope_soxx = calculate_indicator_stats(df_soxx, target_asset, slope_conditions_soxx)
-    render_stats_table(stats_slope_soxx, f"슬로프 10~70일합 저점 검증결과 통계 ({target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
-
-
+    _render_unified_slope_or_angle_tab(df_soxx, "SOXX", "bottom", SUITE_SOXX_BOT, "2_slope", "tab2_us_slope_new_chart_v500_soxx")
 
 
 def render_bottom_multi_soxx():
-    target_asset = "SOXX"
-    df_multi = df_soxx.copy()
-    bottom_ma_valid = df_soxx['soxx_bottom_ma_filter'].reindex(df_multi.index).fillna(False) if 'soxx_bottom_ma_filter' in df_soxx.columns else pd.Series(True, index=df_multi.index)
-
-    # 49개의 후보 지표 조건들을 하나의 리스트로 통합
-    all_conditions = [
-        # 지표개발 19개
-        (df_multi['SOXX_%B'] * (df_multi['HYG_RSI'] / 100) <= 0.010),
-        (df_multi['FearGreedIndex'] * np.exp(df_multi['TNX_ROC'] * 2) / (df_multi['VIX'] + 1e-10) <= 0.35),
-        (((df_multi['FearGreedIndex'] - 50) / 20 + (df_multi['SOXX_RSI'] - 50) / 15 + (df_multi['SOXX_%B'] - 0.5) / 0.25 - df_multi['VIX_Z']) <= -5.0),
-        ((df_multi['SOXX_%B'] <= 0.01) & (df_multi['FearGreedIndex'] <= 6) & (df_multi['VIX'] >= 25)),
-        ((df_multi['SOXX_%B'] <= -0.05) & (df_multi['FearGreedIndex'] <= 7)),
-        ((df_multi['슬로프10일합'] <= -20.9) & (df_multi['VIX'] >= 30) & (df_multi['FearGreedIndex'] <= 9)),
-        ((df_multi['슬로프40일합'] <= -21.0) & (df_multi['FearGreedIndex'] <= 8) & (df_multi['SOXX_%B'] <= 0.02)),
-        ((df_multi['HYG_RSI'] <= 18) & (df_multi['VIX'] >= 32)),
-        ((df_multi['FearGreedIndex'] <= 8) & (df_multi['VIX'] >= 28) & (df_multi['HYG_RSI'] <= 22)),
-        ((df_multi['슬로프5일합'] <= -15.0) & (df_multi['SOXX_RSI'] <= 22) & (df_multi['VIX'] >= 28)),
-        ((df_multi['SOXX_RSI7'] <= 15) & (df_multi['FearGreedIndex'] <= 15)),
-        ((df_multi['SOXX_RSI7'] <= 18) & (df_multi['FearGreedIndex'] <= 12)),
-        ((df_multi['SOXX_RSI7'] <= 20) & (df_multi['FearGreedIndex'] <= 12)),
-        ((df_multi['SOXX_RSI7'] <= 22) & (df_multi['FearGreedIndex'] <= 12)),
-        ((df_multi['VVIX_Z'] >= 3.0) & (df_multi['FearGreedIndex'] <= 15)),
-        ((df_multi['VVIX_Z'] >= 2.5) & (df_multi['FearGreedIndex'] <= 20)),
-        ((df_multi['VVIX_Pct'] >= 0.90) & (df_multi['FearGreedIndex'] <= 10)),
-        ((df_multi['VVIX_Pct'] >= 0.90) & (df_multi['SOXX_RSI7'] <= 22)),
-        ((df_multi['FearGreedIndex'].diff(7) <= -20) & (df_multi['VIX_Pct'] >= 0.85)),
-        # 적중집중 10개
-        (((30 - df_multi['FearGreedIndex']) * (1 - df_multi['SOXX_%B']) >= 18) & (df_multi['VVIX_Pct'] >= 0.70)),
-        (((25 - df_multi['FearGreedIndex']) * (1 - df_multi['SOXX_%B']) >= 12) & (df_multi['VVIX_Pct'] >= 0.70)),
-        (((df_multi['VVIX'] / (df_multi['SOXX_RSI7'] + 1e-5)) >= 5.0) & (df_multi['FearGreedIndex'] <= 18) & (df_multi['SOXX_DD'] >= 0.05)),
-        (((df_multi['VIX'] * df_multi['VVIX'] / 1000) >= 2.5) & (df_multi['FearGreedIndex'] <= 10) & (df_multi['SOXX_DD'] >= 0.04)),
-        (((df_multi['VIX'] * df_multi['VVIX'] / 1000) >= 2.5) & (df_multi['FearGreedIndex'] <= 10) & (df_multi['SOXX_DD'] >= 0.05)),
-        (((25 - df_multi['FearGreedIndex']) * (1 - df_multi['SOXX_%B']) >= 15) & (df_multi['VVIX_Pct'] >= 0.70)),
-        (((20 - df_multi['FearGreedIndex']) * (1 - df_multi['SOXX_%B']) >= 10) & (df_multi['VVIX_Pct'] >= 0.70)),
-        (((30 - df_multi['FearGreedIndex']) * (1 - df_multi['SOXX_%B']) >= 18) & (df_multi['VVIX_Pct'] >= 0.80)),
-        ((np.log(np.maximum(df_multi['VVIX_Z'] + 5.0, 1e-5)) * df_multi['VIX_Pct'] >= 1.0) & (df_multi['FearGreedIndex'] <= 12) & (df_multi['SOXX_%B'] <= 0.15)),
-        ((df_multi['FearGreedIndex'] * np.exp(df_multi['TNX_ROC'] * 3) <= 15) & (df_multi['SOXX_RSI7'] <= 28) & (df_multi['VIX_Pct'] >= 0.80)),
-        # 균형집중 10개
-        (((df_multi['VVIX'] / (df_multi['SOXX_RSI7'] + 1e-5)) >= 4.5) & (df_multi['FearGreedIndex'] <= 30) & (df_multi['SOXX_DD'] >= 0.05)),
-        (((df_multi['VVIX'] / (df_multi['SOXX_RSI7'] + 1e-5)) >= 3.5) & (df_multi['FearGreedIndex'] <= 22) & (df_multi['SOXX_DD'] >= 0.05)),
-        ((df_multi['SOXX_%B'] <= 0.10) & (df_multi['SOXX_RSI7'] <= 40) & (df_multi['FearGreedIndex'] <= 30) & (df_multi['VIX_Pct'] >= 0.60) & (df_multi['VVIX_Pct'] >= 0.50)),
-        ((100 / (df_multi['SOXX_RSI7'] + 1e-5) + df_multi['DD_Pct'] * 3 >= 7.0) & (df_multi['FGI_Pct'] <= 0.30)),
-        ((100 / (df_multi['SOXX_RSI7'] + 1e-5) + df_multi['DD_Pct'] * 4 >= 8.0) & (df_multi['FGI_Pct'] <= 0.30)),
-        ((df_multi['SOXX_%B'] <= 0.15) & (df_multi['SOXX_RSI7'] <= 35) & (df_multi['FearGreedIndex'] <= 20) & (df_multi['VIX_Pct'] >= 0.60) & (df_multi['VVIX_Pct'] >= 0.50)),
-        (((25 - df_multi['FearGreedIndex']) * (1.5 - df_multi['SOXX_%B'] * 1.5) >= 18) & (df_multi['VVIX_Pct'] >= 0.50) & (df_multi['DD_Pct'] >= 0.70)),
-        (((30 - df_multi['FearGreedIndex']) * (1.5 - df_multi['SOXX_%B'] * 1.5) >= 25) & (df_multi['VVIX_Pct'] >= 0.50) & (df_multi['DD_Pct'] >= 0.40)),
-        ((df_multi['VIX_Z'] * df_multi['VVIX_Z'] >= 1.2) & (df_multi['FearGreedIndex'] <= 12) & (df_multi['SOXX_DD'] >= 0.05)),
-        ((df_multi['VIX_Z'] * df_multi['VVIX_Z'] >= 1.5) & (df_multi['FearGreedIndex'] <= 12) & (df_multi['SOXX_DD'] >= 0.05)),
-        # 포착집중 10개
-        (((df_multi['VVIX'] / (df_multi['SOXX_RSI7'] + 1e-5)) >= 2.5) & (df_multi['FearGreedIndex'] <= 40) & (df_multi['SOXX_DD'] >= 0.05)),
-        (((df_multi['VVIX'] / (df_multi['SOXX_RSI7'] + 1e-5)) >= 3.0) & (df_multi['FearGreedIndex'] <= 45) & (df_multi['SOXX_DD'] >= 0.05)),
-        ((df_multi['SOXX_%B'] <= 0.25) & (df_multi['SOXX_RSI7'] <= 50) & (df_multi['FearGreedIndex'] <= 40) & (df_multi['VIX_Pct'] >= 0.40) & (df_multi['VVIX_Pct'] >= 0.40)),
-        ((140 / (df_multi['SOXX_RSI7'] + 1e-5) + df_multi['DD_Pct'] * 2 >= 6.0) & (df_multi['FGI_Pct'] <= 0.35)),
-        ((df_multi['SOXX_%B'] <= 0.20) & (df_multi['SOXX_RSI7'] <= 50) & (df_multi['FearGreedIndex'] <= 45) & (df_multi['VIX_Pct'] >= 0.40) & (df_multi['VVIX_Pct'] >= 0.40)),
-        ((100 / (df_multi['SOXX_RSI7'] + 1e-5) + df_multi['DD_Pct'] * 2 >= 5.0) & (df_multi['FGI_Pct'] <= 0.35)),
-        (((40 - df_multi['FearGreedIndex']) * (1.5 - df_multi['SOXX_%B'] * 1.5) >= 25) & (df_multi['VVIX_Pct'] >= 0.30) & (df_multi['DD_Pct'] >= 0.50)),
-        (((35 - df_multi['FearGreedIndex']) * (1.5 - df_multi['SOXX_%B'] * 1.5) >= 20) & (df_multi['VVIX_Pct'] >= 0.30) & (df_multi['DD_Pct'] >= 0.50)),
-        ((df_multi['VIX_Z'] * df_multi['VVIX_Z'] >= 0.5) & (df_multi['FearGreedIndex'] <= 18) & (df_multi['SOXX_DD'] >= 0.05)),
-        ((df_multi['VIX_Z'] * df_multi['VVIX_Z'] >= 0.8) & (df_multi['FearGreedIndex'] <= 18) & (df_multi['SOXX_DD'] >= 0.05))
-    ]
-
-    # 합산(개수 세기)
-    df_multi['multi_count'] = sum((cond & bottom_ma_valid).fillna(False).astype(int) for cond in all_conditions)
-    df_soxx['soxx_bottom_multi_flag'] = (df_multi['multi_count'] >= get_7step_quantiles_int(df_multi['multi_count'], min_val=1)[0])
-
-    # 날짜 범위 설정 (기간 필터링)
-    if active_period_days:
-        target_date_multi = datetime.date.today() - datetime.timedelta(days=active_period_days)
-        detected_indices = [i for i, d in enumerate(df_multi.index) if d >= pd.to_datetime(target_date_multi)]
-        initial_x_range_multi = [detected_indices[0], len(df_multi.index) - 1] if detected_indices else None
-        if detected_indices:
-            soxx_1y = df_multi['SOXX'].iloc[detected_indices[0]:]
-            q_min, q_max = float(soxx_1y.min()), float(soxx_1y.max())
-            soxx_y_range = [q_min * 0.95, q_max * 1.05]
-        else:
-            soxx_y_range = [float(df_multi['SOXX'].min()) * 0.95, float(df_multi['SOXX'].max()) * 1.05]
-    else:
-        initial_x_range_multi = None
-        q_min, q_max = float(df_multi['SOXX'].min()), float(df_multi['SOXX'].max())
-        soxx_y_range = [q_min * 0.95, q_max * 1.05]
-
-    max_soxx_multi = float(df_multi['SOXX'].max()) * 1.2
-
-    # 7단계 다중지표 분위수 임계값 (보라 5~10, 남 11~20, 하 21~30)
-    m_r, m_o, m_y, m_g, m_s, m_n, m_p = get_7step_quantiles_int(df_multi['multi_count'], min_val=1)
-    cond_map = [
-        ((df_multi['multi_count'] >= m_r) & (df_multi['multi_count'] < m_o), '#D50000', f'{m_r}~{m_o-1}개 감지'), # 빨간색
-        ((df_multi['multi_count'] >= m_o) & (df_multi['multi_count'] < m_y), '#EF6C00', f'{m_o}~{m_y-1}개 감지'), # 주황색
-        ((df_multi['multi_count'] >= m_y) & (df_multi['multi_count'] < m_g), '#FBC02D', f'{m_y}~{m_g-1}개 감지'), # 노란색
-        ((df_multi['multi_count'] >= m_g) & (df_multi['multi_count'] < m_s), '#4CAF50', f'{m_g}~{m_s-1}개 감지'), # 초록색
-        ((df_multi['multi_count'] >= m_s) & (df_multi['multi_count'] < m_n), '#81D4FA', f'{m_s}~{m_n-1}개 감지'), # 하늘색
-        ((df_multi['multi_count'] >= m_n) & (df_multi['multi_count'] < m_p), '#283593', f'{m_n}~{m_p-1}개 감지'), # 남색
-        ((df_multi['multi_count'] >= m_p), '#9C27B0', f'{m_p}개 이상 감지'), # 보라색
-    ]
-
-    # 표 생성을 위한 데이터 준비 (최근 100개)
-    df_sig = df_multi[df_multi['multi_count'] >= m_r].sort_index(ascending=False).head(100)
-
-    if not df_sig.empty:
-        dates_row_multi = []
-        counts_row_multi = []
-
-        for dt, row in df_sig.iterrows():
-            cnt = row['multi_count']
-            bg = '#D50000'
-            for c, color, lbl in cond_map:
-                if c.loc[dt]:
-                    bg = color
-                    break
-
-            TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;"
-            dates_row_multi.append(f"<td style='background:{bg};color:white;font-weight:bold;{TD_SIG}'>{fmt_date_kor(dt)}</td>")
-            counts_row_multi.append(f"<td style='color:black;font-weight:bold;{TD_SIG}'>{int(cnt)}</td>")
-
-        top_html_multi = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 49지표 갯수 감지 신호 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-            <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-                {"".join(dates_row_multi)}
-            </tr>
-            <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>갯수</th>
-                {"".join(counts_row_multi)}
-            </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_4_multi'] = top_html_multi
-        st.markdown(top_html_multi, unsafe_allow_html=True)
-    else:
-        st.info("조건을 만족하는 감지 신호가 없습니다.")
-
-    # 색깔별로 막대그래프를 그리기 위해 figure 생성
-    fig_multi = make_subplots(specs=[[{"secondary_y": True}]])
-    hd_multi = [fmt_date_kor(d) for d in df_multi.index]
-
-    # SOXX 라인 그래프 (슬로프합탭과 동일한 설정)
-    fig_multi.add_trace(go.Scatter(
-        x=hd_multi, y=df_multi['SOXX'], name=f'{target_asset} 가격', mode='lines+markers',
-        line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-        marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-        hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-    ), secondary_y=False)
-    add_ma_lines_to_chart(fig_multi, df_multi, 'SOXX', hd_multi, secondary_y=False)
-
-    # 감지 막대그래프 추가
-    bar_colors = {
-        '#D50000': 'rgba(213, 0, 0, 1.0)',
-        '#EF6C00': 'rgba(239, 108, 0, 1.0)',
-        '#FBC02D': 'rgba(251, 192, 45, 1.0)',
-        '#4CAF50': 'rgba(76, 175, 80, 1.0)',
-        '#81D4FA': 'rgba(129, 212, 250, 1.0)',
-        '#283593': 'rgba(40, 53, 147, 1.0)',
-        '#9C27B0': 'rgba(156, 39, 176, 1.0)'
-    }
-    for cond, color, label in cond_map:
-        fig_multi.add_trace(go.Bar(x=hd_multi, y=np.where(cond, max_soxx_multi, np.nan),
-            marker_color=bar_colors.get(color, 'rgba(0, 0, 0, 0.8)'),
-            showlegend=False,
-
-            marker_line_width=0.5,
-            marker_line_color='white', hovertemplate=get_color_hover(bar_colors.get(color, 'rgba(0, 0, 0, 0.8)'), cond)), secondary_y=False)
-
-    fig_multi.update_layout(
-        **COMMON_LAYOUT, 
-        height=480,
-        margin=dict(l=0, r=65, t=45, b=10),
-        showlegend=False,
-        barmode='overlay',
-        bargap=0
-    )
-    if initial_x_range_multi:
-        fig_multi.update_xaxes(range=initial_x_range_multi, type='category', **crosshair_xaxis())
-    else:
-        fig_multi.update_xaxes(type='category', **crosshair_xaxis())
-
-    fig_multi.update_yaxes(range=soxx_y_range, **crosshair_yaxis(), secondary_y=False, title_text="")
-    fig_multi.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-
-    fig_multi.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_multi.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_multi.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_multi, use_container_width=True, config=COMMON_CONFIG, key="tab5_multi_chart_v400_soxx")
-
-    # 지표 검증 결과
-    multi_conditions = {
-        f"**[빨강] 1단계 ({m_r}~{m_o-1}개)**": (cond_map[0][0], f"49개 저점 지표 중 {m_r}~{m_o-1}개 동시 감지"),
-        f"**[주황] 2단계 ({m_o}~{m_y-1}개)**": (cond_map[1][0], f"49개 저점 지표 중 {m_o}~{m_y-1}개 동시 감지"),
-        f"**[노랑] 3단계 ({m_y}~{m_g-1}개)**": (cond_map[2][0], f"49개 저점 지표 중 {m_y}~{m_g-1}개 동시 감지"),
-        f"**[초록] 4단계 ({m_g}~{m_s-1}개)**": (cond_map[3][0], f"49개 저점 지표 중 {m_g}~{m_s-1}개 동시 감지"),
-        f"**[하늘] 5단계 ({m_s}~{m_n-1}개)**": (cond_map[4][0], f"49개 저점 지표 중 {m_s}~{m_n-1}개 동시 감지"),
-        f"**[남색] 6단계 ({m_n}~{m_p-1}개)**": (cond_map[5][0], f"49개 저점 지표 중 {m_n}~{m_p-1}개 동시 감지"),
-        f"**[보라] 7단계 ({m_p}개 이상)**": (cond_map[6][0], f"49개 저점 지표 중 {m_p}개 이상 동시 감지"),
-        f"**종합감지(1단계이상)**": (df_multi['multi_count'] >= m_r, f"49개 저점 지표 중 {m_r}개 이상 동시 감지"),
-        f"**강력돌파(5단계이상)**": (df_multi['multi_count'] >= m_s, f"49개 저점 지표 중 {m_s}개 이상 동시 감지 (5~7단계)")
-    }
-    stats_multi = calculate_indicator_stats(df_multi, target_asset, multi_conditions)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_multi, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
+    _render_unified_multi_tab(df_soxx, "SOXX", "bottom", SUITE_SOXX_BOT, "tab5_multi_chart_v500_soxx")
 
 
 def render_bottom_unified_soxx():
-    target_asset = "SOXX"
-    with st.spinner("통합지표 데이터를 계산 중입니다..."):
-        df_pre = df_soxx.copy()
-        bottom_ma_valid = df_soxx['soxx_bottom_ma_filter'].reindex(df_pre.index).fillna(False) if 'soxx_bottom_ma_filter' in df_soxx.columns else pd.Series(True, index=df_pre.index)
-        c_all_1 = (df_pre['c_all_1'] if 'c_all_1' in df_pre.columns else pd.Series(False, index=df_pre.index)) & bottom_ma_valid
-        c2_2 = (df_pre['c2_2'] if 'c2_2' in df_pre.columns else pd.Series(False, index=df_pre.index)) & bottom_ma_valid
-        c4_2 = (df_pre['c4_2'] if 'c4_2' in df_pre.columns else pd.Series(False, index=df_pre.index)) & bottom_ma_valid
-        c_or_final = (df_pre['c_or_final'] if 'c_or_final' in df_pre.columns else pd.Series(False, index=df_pre.index)) & bottom_ma_valid
-
-    triggered_dates = df_pre[c_or_final].index.sort_values(ascending=False)
-    recent_100 = triggered_dates[:100]
-    if len(recent_100) > 0:
-        dates_row = ""
-        for dt in recent_100:
-            dates_row += f"<td style='background:#9C27B0;color:white;font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>"
-
-        table_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 3대 기발한 아이디어 감지 신호 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-            <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-                {dates_row}
-            </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_5_unified'] = table_html
-        st.markdown(table_html, unsafe_allow_html=True)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-
-    pre_conditions = {
-        "**최종 3대 통합 괴물지표 (OR)**": (c_or_final, '3대 조건 중 1개 이상 충족 (10~70MA 하회 필터 적용)'),
-        "1. 4종 통합(AND)": (c_all_1, '(SKEW_Z>0.5|HYG_RSI<=25) & MACD_Hist<-1&Slope10<-1 & DD>=6%&FGI<=15 & DD>=5%&RSI<=45'),
-        "2. 물리학적 에너지 역전 법칙": (c2_2, '투매 운동에너지(KE*20) > 공포 위치에너지(PE) & Vol_Z>0.1 & %B<=0.10'),
-        "3. 푸리에 변환 모방 위상 천이": (c4_2, 'FGI<=40 & DD>=9% & %B<=0.02 & 5일속도<=-3.5% (위상 반전)'),
-    }
-
-    df_pre_plot = df_pre.copy()
-    initial_x_range = None
-    soxx_y_range = None
-    if not df_pre_plot.empty:
-        if active_period_days:
-            target_date = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
-            detected_indices = [i for i, d in enumerate(df_pre_plot.index) if d >= target_date]
-            if detected_indices:
-                initial_x_range = [detected_indices[0], len(df_pre_plot) - 1]
-                sub_soxx = df_pre_plot['SOXX'].iloc[detected_indices[0]:]
-                soxx_y_range = [float(sub_soxx.min()) * 0.95, float(sub_soxx.max()) * 1.05]
-        if soxx_y_range is None:
-            soxx_y_range = [float(df_pre_plot['SOXX'].min()) * 0.95, float(df_pre_plot['SOXX'].max()) * 1.05]
-
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-
-    fig_pre = make_subplots(specs=[[{"secondary_y": True}]])
-    hd_pre = [fmt_date_kor(d) for d in df_pre_plot.index]
-
-    fig_pre.add_trace(go.Scatter(
-        x=hd_pre, y=df_pre_plot['SOXX'], name=f'{target_asset} 가격', mode='lines+markers',
-        line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-        marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-        hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-    ), secondary_y=False)
-    add_ma_lines_to_chart(fig_pre, df_pre_plot, 'SOXX', hd_pre, secondary_y=False)
-
-    fig_pre.add_trace(go.Bar(x=hd_pre, y=np.where(c_or_final.reindex(df_pre_plot.index), soxx_y_range[1], np.nan), name='통합 감지 신호 (OR)',
-        marker_color='rgba(156, 39, 176, 1.0)',
-        marker_line_width=0.5,
-        marker_line_color='white',
-        hovertemplate=get_color_hover('rgba(156, 39, 176, 1.0)', (c_or_final.reindex(df_pre_plot.index).astype(int) * soxx_y_range[1] > 0))), secondary_y=False)
-
-    fig_pre.update_layout(
-        **COMMON_LAYOUT,
-        height=480,
-        margin=dict(l=0, r=65, t=10, b=10),
-        showlegend=False
-    )
-    fig_pre.update_xaxes(type='category', categoryorder='array', categoryarray=hd_pre, **crosshair_xaxis())
-    if initial_x_range:
-        fig_pre.update_xaxes(range=initial_x_range)
-
-    fig_pre.update_yaxes(title_text="", range=soxx_y_range, **crosshair_yaxis(), secondary_y=False)
-    fig_pre.update_yaxes(range=[0, 1.2], showticklabels=False, showgrid=False, secondary_y=True)
-
-    fig_pre.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_pre.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-    fig_pre.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-    st.plotly_chart(fig_pre, use_container_width=True, config=COMMON_CONFIG, key="pre_chart_final_or_v400_soxx")
-
-    stats_pre = calculate_indicator_stats(df_pre, target_asset, pre_conditions)
-    render_stats_table(stats_pre, f"통합지표 통합 검증 결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
+    _render_unified_combo_tab(df_soxx, "SOXX", "bottom", SUITE_SOXX_BOT, "pre_chart_final_or_v500_soxx")
 
 
 def render_bottom_angle_soxx():
-    target_asset = "SOXX"
-    SLOPE_BOTTOM_CHARTS_TEST = [
-        (2, 10, '테스트_슬로프10일합', -11.9),
-        (3, 20, '테스트_슬로프20일합', -14.2),
-        (4, 30, '테스트_슬로프30일합', -14.2),
-        (5, 40, '테스트_슬로프40일합', -14.4),
-        (6, 50, '테스트_슬로프50일합', -16.6),
-        (7, 60, '테스트_슬로프60일합', -17.0),
-        (8, 70, '테스트_슬로프70일합', -27.8),
-    ]
-    bottom_ma_valid = df_soxx['soxx_bottom_ma_filter'].fillna(False) if 'soxx_bottom_ma_filter' in df_soxx.columns else pd.Series(True, index=df_soxx.index)
-
-    # 동시 감지 갯수 계산 및 저장
-    slope_detect_count_test = sum(((df_soxx[sfc] <= thresh) & bottom_ma_valid).astype(int) for _, _, sfc, thresh in SLOPE_BOTTOM_CHARTS_TEST)
-    df_soxx['slope_detect_count_test'] = slope_detect_count_test
-    df_soxx['soxx_bottom_angle_flag'] = (df_soxx['slope_detect_count_test'] >= 1)
-
-    # 상한 돌파 신호 감지표 (하한 돌파 저점 신호 수집)
-    all_top_sl_test = []
-    for _, days_t, sfc, thresh in SLOPE_BOTTOM_CHARTS_TEST:
-        _cond_sl = (df_soxx[sfc] <= thresh) & bottom_ma_valid
-        all_top_sl_test.extend(df_soxx[_cond_sl].index.tolist())
-    dc_top_sl_test = Counter(all_top_sl_test)
-    parent_dates_sl_test = sorted(list(set(all_top_sl_test)), reverse=True)
-
-    # 7단계 기울기합 (1~7개 동시 감지)
-    sl_r, sl_o, sl_y, sl_g, sl_s, sl_n, sl_p = 1, 2, 3, 4, 5, 6, 7
-
-    if parent_dates_sl_test:
-        r100_sl_test = parent_dates_sl_test[:100]
-        dates_row_sl_test = []
-        counts_row_sl_test = []
-        for dt in r100_sl_test:
-            cnt = dc_top_sl_test.get(dt, 1)
-            bg = '#9C27B0' if cnt >= sl_p else '#283593' if cnt >= sl_n else '#81D4FA' if cnt >= sl_s else '#4CAF50' if cnt >= sl_g else '#FBC02D' if cnt >= sl_y else '#EF6C00' if cnt >= sl_o else '#D50000'
-            fg = "#FFF"
-            dates_row_sl_test.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-
-            detected_items = []
-            for _, days, sc_col, th in SLOPE_BOTTOM_CHARTS_TEST:
-                if dt in df_soxx.index and df_soxx.loc[dt, sc_col] <= th:
-                    val_diff_pct = (th - df_soxx.loc[dt, sc_col]) / abs(th)
-                    if 0.0 <= val_diff_pct <= 0.40:
-                        color = '#4CAF50'
-                    elif 0.40 < val_diff_pct <= 0.60:
-                        color = '#FBC02D'
-                    elif 0.60 < val_diff_pct <= 0.80:
-                        color = '#D50000'
-                    else:
-                        color = '#595959'
-                    detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-                else:
-                    detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-
-            val_str = "<br>".join(detected_items)
-            counts_row_sl_test.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-
-        _angle_html = f"""
-        <div style='margin-bottom:0.3rem;overflow-x:auto;'>
-        <span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 종합 최근 이탈 신호 (최근 100개)</span>
-        <table style='border-collapse:collapse;margin-top:3px;text-align:center;'>
-             <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>
-                {"".join(dates_row_sl_test)}
-             </tr>
-             <tr>
-                <th style='border:1px solid #555;border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>이탈</th>
-                {"".join(counts_row_sl_test)}
-             </tr>
-        </table>
-        </div>
-        """
-        st.session_state['summary_us_low_3_slope_angle'] = _angle_html
-        st.markdown(_angle_html, unsafe_allow_html=True)
-
-
-    hd_df = [fmt_date_kor(d) for d in df_soxx.index]
-    bottom_slope_options_test = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-    selected_bottom_slopes_test = ["슬로프통합"]
-
-    if not selected_bottom_slopes_test:
-        st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-    else:
-        num_charts_test = len(selected_bottom_slopes_test)
-        fig_dsi_test = make_subplots(rows=num_charts_test, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, num_charts_test * 480), 4) if num_charts_test > 1 else 0.0),
-            subplot_titles=tuple(selected_bottom_slopes_test),
-            specs=[[{"secondary_y": True}]]*num_charts_test)
-
-        chart_info_map_test = {
-            10: ('테스트_슬로프10일합', -11.9),
-            20: ('테스트_슬로프20일합', -14.2),
-            30: ('테스트_슬로프30일합', -14.2),
-            40: ('테스트_슬로프40일합', -14.4),
-            50: ('테스트_슬로프50일합', -16.6),
-            60: ('테스트_슬로프60일합', -17.0),
-            70: ('테스트_슬로프70일합', -27.8),
-    }
-
-        for idx, choice in enumerate(selected_bottom_slopes_test):
-            row_i = idx + 1
-            sf = (idx == 0)
-
-            if choice == "슬로프통합":
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=df_soxx['SOXX'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='soxx',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                add_ma_lines_to_chart(fig_dsi_test, df_soxx, 'SOXX', hd_df, row=row_i, col=1, secondary_y=False)
-
-                detect_levels_test = [
-                    ((df_soxx['slope_detect_count_test'] >= sl_r) & (df_soxx['slope_detect_count_test'] < sl_o), 'rgba(213, 0, 0, 1.0)'),
-                    ((df_soxx['slope_detect_count_test'] >= sl_o) & (df_soxx['slope_detect_count_test'] < sl_y), 'rgba(239, 108, 0, 1.0)'),
-                    ((df_soxx['slope_detect_count_test'] >= sl_y) & (df_soxx['slope_detect_count_test'] < sl_g), 'rgba(251, 192, 45, 1.0)'),
-                    ((df_soxx['slope_detect_count_test'] >= sl_g) & (df_soxx['slope_detect_count_test'] < sl_s), 'rgba(76, 175, 80, 1.0)'),
-                    ((df_soxx['slope_detect_count_test'] >= sl_s) & (df_soxx['slope_detect_count_test'] < sl_n), 'rgba(129, 212, 250, 1.0)'),
-                    ((df_soxx['slope_detect_count_test'] >= sl_n) & (df_soxx['slope_detect_count_test'] < sl_p), 'rgba(40, 53, 147, 1.0)'),
-                    ((df_soxx['slope_detect_count_test'] >= sl_p), 'rgba(156, 39, 176, 1.0)'),
-                ]
-                for cond_bar, bar_color in detect_levels_test:
-                    fig_dsi_test.add_trace(go.Bar(x=hd_df,
-                        y=np.where(cond_bar, float(df_soxx['SOXX'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False,
-                        marker_line_width=0.5,
-                        marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-
-            else:
-                days = int(choice.replace("일합", ""))
-                sc, thresh = chart_info_map_test[days]
-
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=df_soxx['SOXX'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='soxx',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                add_ma_lines_to_chart(fig_dsi_test, df_soxx, 'SOXX', hd_df, row=row_i, col=1, secondary_y=False)
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=df_soxx[sc],name=f'테스트슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'테스트슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=[-thresh]*len(hd_df),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-                fig_dsi_test.add_trace(go.Scatter(x=hd_df,y=[thresh]*len(hd_df),name='하한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='lower',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-
-                # 초과 비율(%)에 따른 막대 그래프 렌더링 (0% 초과부터 표시)
-                diff_pct = (thresh - df_soxx[sc]) / abs(thresh)
-                bottom_cond_vals_test = [
-                    ((diff_pct >= 0.0) & (diff_pct <= 0.40) & bottom_ma_valid, 'rgba(76, 175, 80, 1.0)'),   # 0~40%: 초록
-                    ((diff_pct > 0.40) & (diff_pct <= 0.60) & bottom_ma_valid, 'rgba(251, 192, 45, 1.0)'),    # 40~60%: 노랑
-                    ((diff_pct > 0.60) & (diff_pct <= 0.80) & bottom_ma_valid, 'rgba(213, 0, 0, 1.0)'),    # 60~80%: 빨강
-                    ((diff_pct > 0.80) & bottom_ma_valid, 'rgba(0, 0, 0, 0.5)'),                             # 80% 초과: 검정
-                ]
-                for tc, tfc in bottom_cond_vals_test:
-                    fig_dsi_test.add_trace(go.Bar(x=hd_df, y=np.where(tc, float(df_soxx['SOXX'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-
-        if active_period_days:
-            target_date_dsi = datetime.date.today() - datetime.timedelta(days=active_period_days)
-            detected_indices_dsi = [i for i, d in enumerate(df_soxx.index) if d >= pd.to_datetime(target_date_dsi)]
-            initial_x_range_dsi_test = [detected_indices_dsi[0], len(hd_df) - 1] if detected_indices_dsi else None
-            if detected_indices_dsi:
-                soxx_1y_dsi = df_soxx['SOXX'].iloc[detected_indices_dsi[0]:]
-                qmin_dsi, qmax_dsi = float(soxx_1y_dsi.min()), float(soxx_1y_dsi.max())
-            else:
-                qmin_dsi, qmax_dsi = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-        else:
-            initial_x_range_dsi_test = None
-            qmin_dsi, qmax_dsi = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-
-        chart_height_test = max(480, num_charts_test * 480)
-        layout_params_test = COMMON_LAYOUT.copy()
-        layout_params_test.pop('shapes', None)
-
-        shapes_test = []
-        for idx in range(num_charts_test):
-            y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-        # rect shape removed
-
-        fig_dsi_test.update_layout(**layout_params_test, height=chart_height_test, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes_test)
-
-        for idx, choice in enumerate(selected_bottom_slopes_test):
-            row_i = idx + 1
-            fig_dsi_test.update_yaxes(range=[qmin_dsi*0.95,qmax_dsi*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-            if choice == "슬로프통합":
-                fig_dsi_test.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-            else:
-                fig_dsi_test.update_yaxes(range=[-120,180],tick0=-120,dtick=20,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-
-        if initial_x_range_dsi_test:
-            fig_dsi_test.update_xaxes(range=initial_x_range_dsi_test, type='category', **crosshair_xaxis())
-        else:
-            fig_dsi_test.update_xaxes(type='category', **crosshair_xaxis())
-        fig_dsi_test.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-
-        fig_dsi_test.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi_test.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi_test.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_dsi_test, use_container_width=True, config=COMMON_CONFIG, key="tab2_us_slope_test_chart_v400_soxx")
-
-    # 7단계 색깔 막대그래프 1:1 완전 연동 실시간 지표검증결과 (SOXX 테스트 슬로프합 기준)
-    slope_rainbow_conditions_test = {
-        f"**[보라] 7단계 ({sl_p}개 이상)**": (df_soxx['slope_detect_count_test'] >= sl_p, f"동시 감지 {sl_p}개 이상"),
-        f"**[남색] 6단계 ({sl_n}~{sl_p-1}개)**": ((df_soxx['slope_detect_count_test'] >= sl_n) & (df_soxx['slope_detect_count_test'] < sl_p), f"동시 감지 {sl_n}~{sl_p-1}개"),
-        f"**[하늘] 5단계 ({sl_s}~{sl_n-1}개)**": ((df_soxx['slope_detect_count_test'] >= sl_s) & (df_soxx['slope_detect_count_test'] < sl_n), f"동시 감지 {sl_s}~{sl_n-1}개"),
-        f"**[초록] 4단계 ({sl_g}~{sl_s-1}개)**": ((df_soxx['slope_detect_count_test'] >= sl_g) & (df_soxx['slope_detect_count_test'] < sl_s), f"동시 감지 {sl_g}~{sl_s-1}개"),
-        f"**[노랑] 3단계 ({sl_y}~{sl_g-1}개)**": ((df_soxx['slope_detect_count_test'] >= sl_y) & (df_soxx['slope_detect_count_test'] < sl_g), f"동시 감지 {sl_y}~{sl_g-1}개"),
-        f"**[주황] 2단계 ({sl_o}~{sl_y-1}개)**": ((df_soxx['slope_detect_count_test'] >= sl_o) & (df_soxx['slope_detect_count_test'] < sl_y), f"동시 감지 {sl_o}~{sl_y-1}개"),
-        f"**[빨강] 1단계 ({sl_r}~{sl_o-1}개)**": ((df_soxx['slope_detect_count_test'] >= sl_r) & (df_soxx['slope_detect_count_test'] < sl_o), f"동시 감지 {sl_r}~{sl_o-1}개"),
-        "**종합감지(1단계이상)**": (df_soxx['slope_detect_count_test'] >= sl_r, f"동시 감지 {sl_r}개 이상"),
-        f"**강력돌파(5단계이상)**": (df_soxx['slope_detect_count_test'] >= sl_s, f"동시 감지 {sl_s}개 이상 (5~7단계)")
-    }
-    stats_slope_rainbow_test = calculate_indicator_stats(df_soxx, target_asset, slope_rainbow_conditions_test)
-    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-    render_stats_table(stats_slope_rainbow_test, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 저점 대비 실시간 자동 업데이트)")
-    slope_conditions_test_soxx = {
-        f"**{days}일합 하한이탈**": ((df_soxx[sfc] <= thresh) & bottom_ma_valid, f"{sfc} <= {thresh}") for days, sfc, thresh in [(10, '테스트_슬로프10일합', -11.9), (20, '테스트_슬로프20일합', -14.2), (30, '테스트_슬로프30일합', -14.2), (40, '테스트_슬로프40일합', -14.4), (50, '테스트_슬로프50일합', -16.6), (60, '테스트_슬로프60일합', -17.0), (70, '테스트_슬로프70일합', -27.8)]
-    }
-    slope_conditions_test_soxx["**기울기합 종합 감지**"] = (
-        ((df_soxx['테스트_슬로프10일합'] <= -11.9) | (df_soxx['테스트_슬로프20일합'] <= -14.2) | (df_soxx['테스트_슬로프30일합'] <= -14.2) | (df_soxx['테스트_슬로프40일합'] <= -14.4) | (df_soxx['테스트_슬로프50일합'] <= -16.6) | (df_soxx['테스트_슬로프60일합'] <= -17.0) | (df_soxx['테스트_슬로프70일합'] <= -27.8)) & bottom_ma_valid, "1개 이상 하한선 이탈"
-        )
-    stats_slope_test_soxx = calculate_indicator_stats(df_soxx, target_asset, slope_conditions_test_soxx)
-    render_stats_table(stats_slope_test_soxx, f"기울기합 저점 검증결과 통계 ({target_asset} 저점 대비 실시간 자동 업데이트)")
-
-
+    _render_unified_slope_or_angle_tab(df_soxx, "SOXX", "bottom", SUITE_SOXX_BOT, "3_angle", "tab2_us_slope_test_chart_v500_soxx")
 
 
 def render_top_soxx():
-    target_asset = "SOXX"
-    if 'df_pre' in locals():
-        df_top = df_pre.copy()
-    else:
-        df_top = df_soxx.copy()
-
-    # SOXX 고점 10~70일 이평 상회 필터 (7개 이평선 중 단 하나라도 SOXX보다 높으면 모든 고점 신호 감지 제외)
-    top_ma_valid = df_soxx['soxx_top_ma_filter'].reindex(df_soxx.index).fillna(False) if 'soxx_top_ma_filter' in df_soxx.columns else (
-        (df_soxx['SOXX'] >= df_soxx['SOXX'].rolling(10).mean()) &
-        (df_soxx['SOXX'] >= df_soxx['SOXX'].rolling(20).mean()) &
-        (df_soxx['SOXX'] >= df_soxx['SOXX'].rolling(30).mean()) &
-        (df_soxx['SOXX'] >= df_soxx['SOXX'].rolling(40).mean()) &
-        (df_soxx['SOXX'] >= df_soxx['SOXX'].rolling(50).mean()) &
-        (df_soxx['SOXX'] >= df_soxx['SOXX'].rolling(60).mean()) &
-        (df_soxx['SOXX'] >= df_soxx['SOXX'].rolling(70).mean())
-    )
-
-    if '_not_bottom' not in locals():
-        _not_bottom = ~df_soxx.get('c_or_final', pd.Series(False, index=df_soxx.index)).fillna(False)
-    _nb_top = _not_bottom.reindex(df_top.index).fillna(True) & top_ma_valid.reindex(df_top.index).fillna(False)
-    _nb_top2 = _nb_top
-
-    # 56지표 및 4대통합 고점 분석용 파생 지표 완벽 준비 (2018~2019 룩백 보존)
-    if 'SOXX_Low252' not in df_top.columns:
-        df_top['SOXX_Low252'] = df_top['SOXX'].rolling(252, min_periods=1).min()
-    if 'SOXX_RU' not in df_top.columns:
-        df_top['SOXX_RU'] = (df_top['SOXX'] - df_top['SOXX_Low252']) / (df_top['SOXX_Low252'] + 1e-10)
-    if 'RSI_Div' not in df_top.columns:
-        df_top['SOXX_20H'] = df_top['SOXX'].rolling(20, min_periods=1).max()
-        if 'SOXX_RSI7' in df_top.columns:
-            df_top['RSI7_20H'] = df_top['SOXX_RSI7'].rolling(20, min_periods=1).max()
-            df_top['RSI_Div'] = (df_top['SOXX'] >= df_top['SOXX_20H'] * 0.99) & (df_top['SOXX_RSI7'] < df_top['RSI7_20H'] - 5)
-        elif 'RSI_7' in df_top.columns:
-            df_top['SOXX_RSI7'] = df_top['RSI_7']
-            df_top['RSI7_20H'] = df_top['SOXX_RSI7'].rolling(20, min_periods=1).max()
-            df_top['RSI_Div'] = (df_top['SOXX'] >= df_top['SOXX_20H'] * 0.99) & (df_top['SOXX_RSI7'] < df_top['RSI7_20H'] - 5)
-        else:
-            df_top['RSI_Div'] = False
-    if 'RU_Pct' not in df_top.columns:
-        df_top['RU_Pct'] = df_top['SOXX_RU'].rolling(252, min_periods=60).rank(pct=True)
-
     top_sub_tabs = st.tabs(['7대지표', '공탐변동', '슬로프합', '기울기합', '다중지표', '통합지표'])
-
-    df_test = df_soxx.copy()
-
-    def render_color_dates_html_test_soxx(score_series, df):
-        color_map_ui = {
-            1: ('rgba(213, 0, 0, 1.0)', 'white', '빨간색(1단계)'),
-            2: ('rgba(239, 108, 0, 1.0)', 'white', '주황색(2단계)'),
-            3: ('rgba(251, 192, 45, 1.0)', 'black', '노란색(3단계)'),
-            4: ('rgba(76, 175, 80, 1.0)', 'white', '초록색(4단계)'),
-            5: ('rgba(129, 212, 250, 1.0)', 'black', '하늘색(5단계)'),
-            6: ('rgba(40, 53, 147, 1.0)', 'white', '남색(6단계)'),
-            7: ('rgba(156, 39, 176, 1.0)', 'white', '보라색(7단계)')
-        }
-        date_color_map = {}
-        for d, s in score_series.items():
-            s = int(s)
-            if s >= 1:
-                bg, fg, name = color_map_ui.get(s, ('black', 'white', ''))
-                date_color_map[d] = (bg, fg)
-
-        all_detected_sorted = sorted(date_color_map.keys(), reverse=True)[:100]
-        if not all_detected_sorted:
-            return "<div style='font-size:0.75rem; color:#888;'>최근 감지 이력이 없습니다.</div>"
-
-        TH_SIG = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-        TD_SIG = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-        date_cells = "".join([f"<td style='background:{date_color_map[d][0]};color:white !important;font-weight:bold;{TD_SIG}'>{fmt_date_kor(d)}</td>" for d in all_detected_sorted])
-        vix_cells = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df.loc[d, 'VIX']:.2f}</td>" for d in all_detected_sorted])
-        fgi_cells = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df.loc[d, 'FearGreedIndex']:.1f}</td>" for d in all_detected_sorted])
-
-        if '(FGI-VIX)/5' in df.columns:
-            fv5_cells = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>{df.loc[d, '(FGI-VIX)/5']:.2f}</td>" for d in all_detected_sorted])
-        else:
-            fv5_cells = "".join([f"<td style='color:black;font-weight:bold;{TD_SIG}'>-</td>" for d in all_detected_sorted])
-
-        _html_val = (
-            f"<div style='margin-bottom:0.5rem;margin-top:0.3rem;'>"
-            f"<span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 색깔 감지 날짜 (최근 100개)</span>"
-            f"<div style='overflow-x:auto;margin-top:3px;'>"
-            f"<table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>"
-            f"<tbody>"
-            f"<tr><th style='{TH_SIG}'>날짜</th>{date_cells}</tr>"
-            f"<tr><th style='{TH_SIG}'>VIX</th>{vix_cells}</tr>"
-            f"<tr><th style='{TH_SIG}'>FGI</th>{fgi_cells}</tr>"
-            f"<tr><th style='{TH_SIG}'>FV5</th>{fv5_cells}</tr>"
-            f"</tbody>"
-            f"</table></div></div>"
-        )
-        return _html_val
-
-    color_map = {
-        1: 'rgba(213, 0, 0, 1.0)',
-        2: 'rgba(239, 108, 0, 1.0)',
-        3: 'rgba(251, 192, 45, 1.0)',
-        4: 'rgba(76, 175, 80, 1.0)',
-        5: 'rgba(129, 212, 250, 1.0)',
-        6: 'rgba(40, 53, 147, 1.0)',
-        7: 'rgba(156, 39, 176, 1.0)'
-    }
-    color_name_map = {1: '빨간색', 2: '주황색', 3: '노란색', 4: '초록색', 5: '하늘색', 6: '남색', 7: '보라색'}
-    hd = [fmt_date_kor(d) for d in df_test.index]
-    bg_height = float(df_test['SOXX'].max()) * 1.2
-
-    if active_period_days:
-        target_dt = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
-        try:
-            start_idx = df_test.index.get_indexer([target_dt], method='nearest')[0]
-        except:
-            start_idx = max(0, len(df_test) - active_period_days)
-    else:
-        start_idx = 0
-    end_idx = len(df_test) - 1
-
-    if start_idx < len(df_test):
-        soxx_slice = df_test['SOXX'].iloc[start_idx:end_idx+1]
-        qmin = float(soxx_slice.min())
-        qmax = float(soxx_slice.max())
-    else:
-        qmin = float(df_test['SOXX'].min())
-        qmax = float(df_test['SOXX'].max())
-
-    with top_sub_tabs[1]:
-        # SOXX 고점 공탐변동 (저점 공탐변동과 100% 동일한 VIX / FGI / (FGI-VIX)/5 구성)
-        soxx_filter = top_ma_valid
-        _not_bottom = (~df_soxx['soxx_bottom_Panic_flag']) if 'soxx_bottom_Panic_flag' in df_soxx.columns else pd.Series(True, index=df_soxx.index)
-        _cond_base = _not_bottom & soxx_filter
-
-        fv_r, fv_o, fv_y, fv_g, fv_s, fv_n, fv_p = get_7step_target_cutoffs_float(df_soxx.loc[_cond_base, '(FGI-VIX)/5'], ascending=False)
-
-        # 0~7단계 점수를 df_soxx['fv5_slope_detect_count']에 저장하여 7대지표 탭과 실시간 1:1 연동
-        _fv_sc_s = np.zeros(len(df_soxx), dtype=int)
-        _fv_sc_s = np.where((df_soxx['(FGI-VIX)/5'] >= fv_r) & _cond_base, 1, _fv_sc_s)
-        _fv_sc_s = np.where((df_soxx['(FGI-VIX)/5'] >= fv_o) & _cond_base, 2, _fv_sc_s)
-        _fv_sc_s = np.where((df_soxx['(FGI-VIX)/5'] >= fv_y) & _cond_base, 3, _fv_sc_s)
-        _fv_sc_s = np.where((df_soxx['(FGI-VIX)/5'] >= fv_g) & _cond_base, 4, _fv_sc_s)
-        _fv_sc_s = np.where((df_soxx['(FGI-VIX)/5'] >= fv_s) & _cond_base, 5, _fv_sc_s)
-        _fv_sc_s = np.where((df_soxx['(FGI-VIX)/5'] >= fv_n) & _cond_base, 6, _fv_sc_s)
-        _fv_sc_s = np.where((df_soxx['(FGI-VIX)/5'] >= fv_p) & _cond_base, 7, _fv_sc_s)
-        df_soxx['fv5_slope_detect_count'] = pd.Series(_fv_sc_s, index=df_soxx.index)
-
-        color_cond_map_top = [
-            ((df_soxx['(FGI-VIX)/5'] >= fv_p) & _cond_base, '#9C27B0', '#FFFFFF', 'rgba(156, 39, 176, 1.0)'),
-            ((df_soxx['(FGI-VIX)/5'] >= fv_n) & (df_soxx['(FGI-VIX)/5'] < fv_p) & _cond_base, '#283593', '#FFFFFF', 'rgba(40, 53, 147, 1.0)'),
-            ((df_soxx['(FGI-VIX)/5'] >= fv_s) & (df_soxx['(FGI-VIX)/5'] < fv_n) & _cond_base, '#81D4FA', '#000000', 'rgba(129, 212, 250, 1.0)'),
-            ((df_soxx['(FGI-VIX)/5'] >= fv_g) & (df_soxx['(FGI-VIX)/5'] < fv_s) & _cond_base, '#4CAF50', '#FFFFFF', 'rgba(76, 175, 80, 1.0)'),
-            ((df_soxx['(FGI-VIX)/5'] >= fv_y) & (df_soxx['(FGI-VIX)/5'] < fv_g) & _cond_base, '#FBC02D', '#000000', 'rgba(251, 192, 45, 1.0)'),
-            ((df_soxx['(FGI-VIX)/5'] >= fv_o) & (df_soxx['(FGI-VIX)/5'] < fv_y) & _cond_base, '#EF6C00', '#000000', 'rgba(239, 108, 0, 1.0)'),
-            ((df_soxx['(FGI-VIX)/5'] >= fv_r) & (df_soxx['(FGI-VIX)/5'] < fv_o) & _cond_base, '#D50000', '#FFFFFF', 'rgba(213, 0, 0, 1.0)'),
-        ]
-
-        date_color_map_top = {}
-        for cond, bg, fg, _ in reversed(color_cond_map_top):
-            for d in df_soxx[cond].index:
-                date_color_map_top[d] = (bg, fg)
-        all_detected_top_sorted = sorted(date_color_map_top.keys(), reverse=True)[:100]
-
-        TH_SIG_TOP = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-        TD_SIG_TOP = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-        date_cells_top = "".join([f"<td style='background:{date_color_map_top[d][0]};color:white;font-weight:bold;{TD_SIG_TOP}'>{fmt_date_kor(d)}</td>" for d in all_detected_top_sorted]) if all_detected_top_sorted else ""
-        vix_cells_top = "".join([f"<td style='color:{date_color_map_top[d][0]};font-weight:bold;{TD_SIG_TOP}'>{df_soxx.loc[d, 'VIX']:.2f}</td>" for d in all_detected_top_sorted]) if all_detected_top_sorted else ""
-        fgi_cells_top = "".join([f"<td style='color:{date_color_map_top[d][0]};font-weight:bold;{TD_SIG_TOP}'>{df_soxx.loc[d, 'FearGreedIndex']:.1f}</td>" for d in all_detected_top_sorted]) if all_detected_top_sorted else ""
-        fv5_cells_top = "".join([f"<td style='color:{date_color_map_top[d][0]};font-weight:bold;{TD_SIG_TOP}'>{df_soxx.loc[d, '(FGI-VIX)/5']:.2f}</td>" for d in all_detected_top_sorted]) if all_detected_top_sorted else ""
-
-        _u1 = (
-            f"<div style='margin-bottom:0.2rem;'>"
-            f"<span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 색깔 감지 날짜 (최근 100개)</span>"
-            f"<div style='overflow-x:auto;margin-top:3px;'>"
-            f"<table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>"
-            f"<tbody>"
-            f"<tr><th style='{TH_SIG_TOP}'>날짜</th>{date_cells_top}</tr>"
-            f"<tr><th style='{TH_SIG_TOP}'>VIX</th>{vix_cells_top}</tr>"
-            f"<tr><th style='{TH_SIG_TOP}'>FGI</th>{fgi_cells_top}</tr>"
-            f"<tr><th style='{TH_SIG_TOP}'>FV5</th>{fv5_cells_top}</tr>"
-            f"</tbody>"
-            f"</table></div></div>"
-        )
-        st.session_state['summary_soxx_high_1_panic'] = _u1
-        st.markdown(_u1, unsafe_allow_html=True)
-
-        hd_df = [fmt_date_kor(d) for d in df_soxx.index]
-
-        fig_dsi = make_subplots(specs=[[{"secondary_y": True}]])
-        add_ma_lines_to_chart(fig_dsi, df_soxx, 'SOXX', hd_df, secondary_y=False)
-        fig_dsi.add_trace(go.Scatter(x=hd_df, y=df_soxx['SOXX'], name=target_asset, mode='lines+markers', line=dict(color='rgba(0, 0, 0, 0.5)', width=3), marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)), showlegend=False, hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'), secondary_y=False)
-        fig_dsi.add_trace(go.Scatter(x=hd_df, y=df_soxx['VIX'], name='VIX', line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7), showlegend=False, hovertemplate='VIX: %{y:.2f}<extra></extra>'), secondary_y=True)
-        fig_dsi.add_trace(go.Scatter(x=hd_df, y=df_soxx['FearGreedIndex'], name='FGI', line=dict(color='rgba(235, 170, 0, 0.95)', width=0.7), showlegend=False, hovertemplate='FGI: %{y:.1f}<extra></extra>'), secondary_y=True)
-        fig_dsi.add_trace(go.Scatter(x=hd_df, y=df_soxx['(FGI-VIX)/5'], name='(FGI-VIX)/5', line=dict(color='rgba(0, 128, 0, 0.7)', width=0.7), showlegend=False, hovertemplate='(FGI-VIX)/5: %{y:.2f}<extra></extra>'), secondary_y=True)
-
-        max_soxx_top_p = float(df_soxx['SOXX'].max()) * 1.2
-        for cond_bar, _bg, _fg, bar_color in color_cond_map_top:
-            fig_dsi.add_trace(go.Bar(x=hd_df, y=np.where(cond_bar, max_soxx_top_p, np.nan), marker_color=bar_color, showlegend=False, marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), secondary_y=False)
-
-        if active_period_days:
-            target_date_dsi = datetime.date.today() - datetime.timedelta(days=active_period_days)
-            detected_dsi = [i for i, d in enumerate(df_soxx.index) if d >= pd.to_datetime(target_date_dsi)]
-            initial_x_dsi = [detected_dsi[0], len(hd_df) - 1] if detected_dsi else None
-            if detected_dsi:
-                soxx_1y_dsi = df_soxx['SOXX'].iloc[detected_dsi[0]:]
-                qmin_dsi, qmax_dsi = float(soxx_1y_dsi.min()), float(soxx_1y_dsi.max())
-            else:
-                qmin_dsi, qmax_dsi = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-        else:
-            initial_x_dsi = None
-            qmin_dsi, qmax_dsi = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-
-        fig_dsi.update_layout(
-            **COMMON_LAYOUT,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
-            showlegend=False,
-            barmode='overlay',
-            bargap=0
-        )
-        if initial_x_dsi:
-            fig_dsi.update_xaxes(range=initial_x_dsi, type='category', **crosshair_xaxis())
-        else:
-            fig_dsi.update_xaxes(type='category', **crosshair_xaxis())
-
-        fig_dsi.update_yaxes(range=[qmin_dsi * 0.95, qmax_dsi * 1.05], **crosshair_yaxis(), secondary_y=False)
-        fig_dsi.update_yaxes(**crosshair_yaxis(range=[-10, 120]), secondary_y=True)
-        fig_dsi.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_dsi.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_dsi, use_container_width=True, config=COMMON_CONFIG, key="tab_top1_dsi_chart_v480_soxx")
-
-        fgi_top_conditions_soxx = {
-            f"**[빨간색] 1단계 (FV5 {fv_r:.2f}~{fv_o:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_r) & (df_soxx['(FGI-VIX)/5'] < fv_o) & _cond_base, f"FV5 {fv_r:.2f} ~ {fv_o:.2f}"),
-            f"**[주황색] 2단계 (FV5 {fv_o:.2f}~{fv_y:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_o) & (df_soxx['(FGI-VIX)/5'] < fv_y) & _cond_base, f"FV5 {fv_o:.2f} ~ {fv_y:.2f}"),
-            f"**[노란색] 3단계 (FV5 {fv_y:.2f}~{fv_g:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_y) & (df_soxx['(FGI-VIX)/5'] < fv_g) & _cond_base, f"FV5 {fv_y:.2f} ~ {fv_g:.2f}"),
-            f"**[초록색] 4단계 (FV5 {fv_g:.2f}~{fv_s:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_g) & (df_soxx['(FGI-VIX)/5'] < fv_s) & _cond_base, f"FV5 {fv_g:.2f} ~ {fv_s:.2f}"),
-            f"**[하늘색] 5단계 (FV5 {fv_s:.2f}~{fv_n:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_s) & (df_soxx['(FGI-VIX)/5'] < fv_n) & _cond_base, f"FV5 {fv_s:.2f} ~ {fv_n:.2f}"),
-            f"**[남색] 6단계 (FV5 {fv_n:.2f}~{fv_p:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_n) & (df_soxx['(FGI-VIX)/5'] < fv_p) & _cond_base, f"FV5 {fv_n:.2f} ~ {fv_p:.2f}"),
-            f"**[보라색] 7단계 (FV5 >= {fv_p:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_p) & _cond_base, f"FV5 >= {fv_p:.2f}"),
-            f"**공탐변동 종합 감지 (FV5 >= {fv_r:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_r) & _cond_base, f"FV5 >= {fv_r:.2f} (1단계 이상 감지)"),
-            f"**강력돌파(5단계이상, FV5 >= {fv_s:.2f})**": ((df_soxx['(FGI-VIX)/5'] >= fv_s) & _cond_base, f"FV5 >= {fv_s:.2f} (5~7단계 감지)")
-        }
-        stats_top_fv5_multi = calculate_top_stats(df_soxx, target_asset, fgi_top_conditions_soxx, ru_threshold=0.10)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-        render_top_stats_table(stats_top_fv5_multi, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-
-
-    with top_sub_tabs[2]:
-        SLOPE_TOP_CHARTS = [
-            (2, 10, '슬로프10일합', 18.5),
-            (3, 20, '슬로프20일합', 18.5),
-            (4, 30, '슬로프30일합', 21.4),
-            (5, 40, '슬로프40일합', 26.0),
-            (6, 50, '슬로프50일합', 33.2),
-            (7, 60, '슬로프60일합', 42.6),
-            (8, 70, '슬로프70일합', 54.1),
-        ]
-
-        # 동시 감지 갯수 계산 및 저장 (저점일 및 10~70일선 하회 제외)
-        _not_bottom_slope = (~df_soxx.get('soxx_bottom_slope_flag', pd.Series(False, index=df_soxx.index)).fillna(False)) & top_ma_valid
-        _raw_top_sl = sum(((df_soxx[sfc] >= thresh) & _not_bottom_slope).astype(int) for _, _, sfc, thresh in SLOPE_TOP_CHARTS)
-        top_slope_detect_count = pd.Series(np.where(
-            ((_raw_top_sl == 1) & (df_soxx['SOXX_RSI7'] >= 75.5)) |
-            ((_raw_top_sl == 2) & (df_soxx['SOXX_RSI7'] >= 75.3)) |
-            ((_raw_top_sl == 3) & (df_soxx['SOXX_RSI7'] >= 73.2)) |
-            (_raw_top_sl >= 4), _raw_top_sl, 0), index=df_soxx.index)
-        df_soxx['top_slope_detect_count'] = top_slope_detect_count
-
-        # 상한 돌파 신호 감지표 (저점일 제외, 1~3단계 단기 과열 필터 적용)
-        all_top_sl = []
-        for _, days_t, sfc, thresh in SLOPE_TOP_CHARTS:
-            _cond_sl = (df_soxx[sfc] >= thresh) & _not_bottom_slope
-            all_top_sl.extend(df_soxx[_cond_sl].index.tolist())
-        dc_top_sl = Counter(all_top_sl)
-        parent_dates_sl = [dt for dt in sorted(list(set(all_top_sl)), reverse=True) if df_soxx.loc[dt, 'top_slope_detect_count'] >= 1]
-
-        # 7단계 슬로프합 동시 감지 갯수 단계 (1~7개 고정)
-        sl_r, sl_o, sl_y, sl_g, sl_s, sl_n, sl_p = 1, 2, 3, 4, 5, 6, 7
-
-        if parent_dates_sl:
-            r100_sl = parent_dates_sl[:100]
-            dates_row_sl = []
-            counts_row_sl = []
-            for dt in r100_sl:
-                cnt = dc_top_sl.get(dt, 1)
-                bg = '#9C27B0' if cnt >= sl_p else '#283593' if cnt >= sl_n else '#81D4FA' if cnt >= sl_s else '#4CAF50' if cnt >= sl_g else '#FBC02D' if cnt >= sl_y else '#EF6C00' if cnt >= sl_o else '#D50000'
-                fg = "#FFF"
-                dates_row_sl.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-
-                detected_items = []
-                for _, days, sc_col, th in SLOPE_TOP_CHARTS:
-                    if dt in df_soxx.index and df_soxx.loc[dt, sc_col] >= th:
-                        val_diff_pct = (df_soxx.loc[dt, sc_col] - th) / th
-                        if 0.0 <= val_diff_pct <= 0.40:
-                            color = '#4CAF50'
-                        elif 0.40 < val_diff_pct <= 0.60:
-                            color = '#FBC02D'
-                        elif 0.60 < val_diff_pct <= 0.80:
-                            color = '#D50000'
-                        else:
-                            color = '#595959'
-                        detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-                    else:
-                        detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-
-                val_str = "<br>".join(detected_items)
-                counts_row_sl.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-
-            dates_str_val2 = "".join(dates_row_sl)
-            counts_str_val2 = "".join(counts_row_sl)
-            _u2 = (
-                f"<div style='margin-bottom:0.3rem;overflow-x:auto;'>"
-                f"<span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 고점 과열 감지 날짜 (최근 100개, 저점 감지일 제외)</span>"
-                f"<table style='border-collapse:collapse;margin-top:3px;text-align:center;'>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>{dates_str_val2}</tr>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>감지</th>{counts_str_val2}</tr>"
-                f"</table></div>"
-            )
-            st.session_state['summary_us_high_2_slope'] = _u2
-            st.markdown(_u2, unsafe_allow_html=True)
-
-        slope_options = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-        selected_slopes = ["슬로프통합"]
-
-        hd_top_sl = [fmt_date_kor(d) for d in df_soxx.index]
-
-        if not selected_slopes:
-            st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-        else:
-            num_charts = len(selected_slopes)
-            fig_top_sl = make_subplots(rows=num_charts, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, num_charts * 480), 4) if num_charts > 1 else 0.0),
-                subplot_titles=tuple(selected_slopes),
-                specs=[[{"secondary_y": True}]]*num_charts)
-
-            chart_info_map = {
-                10: ('슬로프10일합', 18.5),
-                20: ('슬로프20일합', 18.5),
-                30: ('슬로프30일합', 21.4),
-                40: ('슬로프40일합', 26.0),
-                50: ('슬로프50일합', 33.2),
-                60: ('슬로프60일합', 42.6),
-                70: ('슬로프70일합', 54.1),
-        }
-
-            for idx, choice in enumerate(selected_slopes):
-                row_i = idx + 1
-                sf = (idx == 0)
-
-                if choice == "슬로프통합":
-                    add_ma_lines_to_chart(fig_top_sl, df_soxx, 'SOXX', hd_top_sl, row=row_i, col=1, secondary_y=False)
-                    fig_top_sl.add_trace(go.Scatter(x=hd_top_sl,y=df_soxx['SOXX'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='soxx',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-
-                    detect_levels_sl = [
-                        ((df_soxx['top_slope_detect_count'] >= sl_r) & (df_soxx['top_slope_detect_count'] < sl_o), 'rgba(213, 0, 0, 1.0)'),
-                        ((df_soxx['top_slope_detect_count'] >= sl_o) & (df_soxx['top_slope_detect_count'] < sl_y), 'rgba(239, 108, 0, 1.0)'),
-                        ((df_soxx['top_slope_detect_count'] >= sl_y) & (df_soxx['top_slope_detect_count'] < sl_g), 'rgba(251, 192, 45, 1.0)'),
-                        ((df_soxx['top_slope_detect_count'] >= sl_g) & (df_soxx['top_slope_detect_count'] < sl_s), 'rgba(76, 175, 80, 1.0)'),
-                        ((df_soxx['top_slope_detect_count'] >= sl_s) & (df_soxx['top_slope_detect_count'] < sl_n), 'rgba(129, 212, 250, 1.0)'),
-                        ((df_soxx['top_slope_detect_count'] >= sl_n) & (df_soxx['top_slope_detect_count'] < sl_p), 'rgba(40, 53, 147, 1.0)'),
-                        ((df_soxx['top_slope_detect_count'] >= sl_p), 'rgba(156, 39, 176, 1.0)'),
-                    ]
-                    for cond_bar, bar_color in detect_levels_sl:
-                        fig_top_sl.add_trace(go.Bar(x=hd_top_sl,
-                            y=np.where(cond_bar, float(df_soxx['SOXX'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False,
-                            marker_line_width=0.5,
-                            marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-
-                else:
-                    days = int(choice.replace("일합", ""))
-                    sc, thresh = chart_info_map[days]
-
-                    add_ma_lines_to_chart(fig_top_sl, df_soxx, 'SOXX', hd_top_sl, row=row_i, col=1, secondary_y=False)
-                    fig_top_sl.add_trace(go.Scatter(x=hd_top_sl,y=df_soxx['SOXX'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='soxx',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                    fig_top_sl.add_trace(go.Scatter(x=hd_top_sl,y=df_soxx[sc],name=f'슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-                    fig_top_sl.add_trace(go.Scatter(x=hd_top_sl,y=[thresh]*len(hd_top_sl),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper_top',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-
-                    diff_pct = (df_soxx[sc] - thresh) / thresh
-                    top_cond_vals = [
-                        (((diff_pct >= 0.0) & (diff_pct <= 0.40)) & _not_bottom_slope, 'rgba(76, 175, 80, 1.0)'),
-                        (((diff_pct > 0.40) & (diff_pct <= 0.60)) & _not_bottom_slope, 'rgba(251, 192, 45, 1.0)'),
-                        (((diff_pct > 0.60) & (diff_pct <= 0.80)) & _not_bottom_slope, 'rgba(213, 0, 0, 1.0)'),
-                        ((diff_pct > 0.80) & _not_bottom_slope, 'rgba(0, 0, 0, 0.5)'),
-                    ]
-                    for tc, tfc in top_cond_vals:
-                        fig_top_sl.add_trace(go.Bar(x=hd_top_sl, y=np.where(tc, float(df_soxx['SOXX'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-
-            if active_period_days:
-                target_date_tsl = datetime.date.today() - datetime.timedelta(days=active_period_days)
-                detected_tsl = [i for i, d in enumerate(df_soxx.index) if d >= pd.to_datetime(target_date_tsl)]
-                initial_x_tsl = [detected_tsl[0], len(hd_top_sl) - 1] if detected_tsl else None
-                if detected_tsl:
-                    soxx_1y_tsl = df_soxx['SOXX'].iloc[detected_tsl[0]:]
-                    qmin_tsl, qmax_tsl = float(soxx_1y_tsl.min()), float(soxx_1y_tsl.max())
-                else:
-                    qmin_tsl, qmax_tsl = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-            else:
-                initial_x_tsl = None
-                qmin_tsl, qmax_tsl = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-
-            chart_height = max(480, num_charts * 480)
-            layout_params_tsl = COMMON_LAYOUT.copy()
-            layout_params_tsl.pop('shapes', None)
-
-            shapes = []
-            for idx in range(num_charts):
-                y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-        # rect shape removed
-
-            fig_top_sl.update_layout(**layout_params_tsl, height=chart_height, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes)
-
-            for idx, choice in enumerate(selected_slopes):
-                row_i = idx + 1
-                fig_top_sl.update_yaxes(range=[qmin_tsl*0.95,qmax_tsl*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-                if choice == "슬로프통합":
-                    fig_top_sl.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-                else:
-                    fig_top_sl.update_yaxes(range=[-180,250],tick0=-180,dtick=30,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-
-            if initial_x_tsl:
-                fig_top_sl.update_xaxes(range=initial_x_tsl, type='category', **crosshair_xaxis())
-            else:
-                fig_top_sl.update_xaxes(type='category', **crosshair_xaxis())
-            fig_top_sl.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-
-            fig_top_sl.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_sl.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_sl.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-            st.plotly_chart(fig_top_sl, use_container_width=True, config=COMMON_CONFIG, key="top_tab_slope_chart_v400_soxx")
-
-        # 슬로프합 고점 검증결과 표
-        slope_top_conditions = {
-            "**10일합 상한돌파**": ((df_soxx['슬로프10일합'] >= 18.5) & _not_bottom_slope, "슬로프10일합 ≥ 18.5"),
-            "**20일합 상한돌파**": ((df_soxx['슬로프20일합'] >= 18.5) & _not_bottom_slope, "슬로프20일합 ≥ 18.5"),
-            "**30일합 상한돌파**": ((df_soxx['슬로프30일합'] >= 21.4) & _not_bottom_slope, "슬로프30일합 ≥ 21.4"),
-            "**40일합 상한돌파**": ((df_soxx['슬로프40일합'] >= 26.0) & _not_bottom_slope, "슬로프40일합 ≥ 26.0"),
-            "**50일합 상한돌파**": ((df_soxx['슬로프50일합'] >= 33.2) & _not_bottom_slope, "슬로프50일합 ≥ 33.2"),
-            "**60일합 상한돌파**": ((df_soxx['슬로프60일합'] >= 42.6) & _not_bottom_slope, "슬로프60일합 ≥ 42.6"),
-            "**70일합 상한돌파**": ((df_soxx['슬로프70일합'] >= 54.1) & _not_bottom_slope, "슬로프70일합 ≥ 54.1"),
-            "**슬로프합 고점 종합**": (
-                ((df_soxx['슬로프10일합'] >= 18.5) | (df_soxx['슬로프20일합'] >= 18.5) | (df_soxx['슬로프30일합'] >= 21.4) | (df_soxx['슬로프40일합'] >= 26.0) | (df_soxx['슬로프50일합'] >= 33.2) | (df_soxx['슬로프60일합'] >= 42.6) | (df_soxx['슬로프70일합'] >= 54.1)) & _not_bottom_slope,
-                "1개 이상 상한선 돌파 (저점일 및 10~70MA 하회 제외)"
-            )
-    }
-        # 7단계 색깔 막대그래프 1:1 완전 연동 실시간 지표검증결과 (SOXX 고점 슬로프합 기준)
-        slope_multi_conditions_us = {
-            f"**[보라] 7단계 ({sl_p}개 이상)**": (df_soxx['top_slope_detect_count'] >= sl_p, f"동시 감지 {sl_p}개 이상"),
-            f"**[남색] 6단계 ({sl_n}~{sl_p-1}개)**": ((df_soxx['top_slope_detect_count'] >= sl_n) & (df_soxx['top_slope_detect_count'] < sl_p), f"동시 감지 {sl_n}~{sl_p-1}개"),
-            f"**[하늘] 5단계 ({sl_s}~{sl_n-1}개)**": ((df_soxx['top_slope_detect_count'] >= sl_s) & (df_soxx['top_slope_detect_count'] < sl_n), f"동시 감지 {sl_s}~{sl_n-1}개"),
-            f"**[초록] 4단계 ({sl_g}~{sl_s-1}개)**": ((df_soxx['top_slope_detect_count'] >= sl_g) & (df_soxx['top_slope_detect_count'] < sl_s), f"동시 감지 {sl_g}~{sl_s-1}개"),
-            f"**[노랑] 3단계 ({sl_y}~{sl_g-1}개)**": ((df_soxx['top_slope_detect_count'] >= sl_y) & (df_soxx['top_slope_detect_count'] < sl_g), f"동시 감지 {sl_y}개 & RSI7 >= 73.2"),
-            f"**[주황] 2단계 ({sl_o}~{sl_y-1}개)**": ((df_soxx['top_slope_detect_count'] >= sl_o) & (df_soxx['top_slope_detect_count'] < sl_y), f"동시 감지 {sl_o}개 & RSI7 >= 75.3"),
-            f"**[빨강] 1단계 ({sl_r}~{sl_o-1}개)**": ((df_soxx['top_slope_detect_count'] >= sl_r) & (df_soxx['top_slope_detect_count'] < sl_o), f"동시 감지 {sl_r}개 & RSI7 >= 75.5"),
-        "**종합감지(1단계이상)**": (df_soxx['top_slope_detect_count'] >= sl_r, f"동시 감지 {sl_r}개 이상"),
-            f"**강력돌파(5단계이상)**": (df_soxx['top_slope_detect_count'] >= sl_s, f"동시 감지 {sl_s}개 이상 (5~7단계)")
-    }
-        stats_top_sl_multi = calculate_top_stats(df_soxx, target_asset, slope_multi_conditions_us)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-        render_top_stats_table(stats_top_sl_multi, f"고점 지표검증결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-        stats_top_sl = calculate_top_stats(df_soxx, target_asset, slope_top_conditions)
-        render_top_stats_table(stats_top_sl, f"슬로프 10~70일합 고점 검증결과 통계 ({target_asset} 고점 대비)")
-
-    # ── 소분류 4: 다중지표 고점 ──
-    with top_sub_tabs[4]:
-        _not_bottom_multi = ~df_soxx.get('soxx_bottom_multi_flag', pd.Series(False, index=df_soxx.index)).fillna(False)
-        _nb_top = _not_bottom_multi.reindex(df_top.index).fillna(True) & top_ma_valid.reindex(df_top.index).fillna(False)
-
-        # SOXX_RU 백분위 추가 (저점 DD_Pct 대칭용, 2018~2019 룩백 보존)
-        if 'RU_Pct' not in df_top.columns:
-            df_top['RU_Pct'] = df_top['SOXX_RU'].rolling(252, min_periods=60).rank(pct=True)
-
-        # 신규 7개 고점 과열 보조지표 (RSI2, StochRSI, MACD_Hist_Z, ROC10, CCI_Proxy)
-        if 'SOXX_RSI2' not in df_top.columns:
-            _d_soxx = df_top['SOXX'].diff()
-            _g2_s = _d_soxx.clip(lower=0).rolling(2, min_periods=1).mean()
-            _l2_s = (-_d_soxx.clip(upper=0)).rolling(2, min_periods=1).mean()
-            df_top['SOXX_RSI2'] = 100.0 - (100.0 / (1.0 + _g2_s / (_l2_s + 1e-9)))
-        if 'SOXX_StochRSI' not in df_top.columns:
-            _rsi_min14_s = df_top['SOXX_RSI'].rolling(14, min_periods=1).min()
-            _rsi_max14_s = df_top['SOXX_RSI'].rolling(14, min_periods=1).max()
-            df_top['SOXX_StochRSI'] = (df_top['SOXX_RSI'] - _rsi_min14_s) / (_rsi_max14_s - _rsi_min14_s + 1e-9)
-        if 'SOXX_MACD_Hist_Z' not in df_top.columns:
-            _mh_m_s = df_top['MACD_Hist'].rolling(60, min_periods=10).mean()
-            _mh_s_s = df_top['MACD_Hist'].rolling(60, min_periods=10).std()
-            df_top['SOXX_MACD_Hist_Z'] = (df_top['MACD_Hist'] - _mh_m_s) / (_mh_s_s + 1e-9)
-        if 'SOXX_ROC10' not in df_top.columns:
-            df_top['SOXX_ROC10'] = df_top['SOXX'].pct_change(10) * 100.0
-        if 'SOXX_CCI_Proxy' not in df_top.columns:
-            _ma20_s = df_top['SOXX'].rolling(20, min_periods=1).mean()
-            _md20_s = (df_top['SOXX'] - _ma20_s).abs().rolling(20, min_periods=1).mean()
-            df_top['SOXX_CCI_Proxy'] = (df_top['SOXX'] - _ma20_s) / (0.015 * _md20_s + 1e-9) / 100.0
-
-        factor = 0.65
-
-        # 56개 고점 후보 조건들 (저점 49개 조건과 1:1 매칭 반전 + 신규 고점 과열 보조지표 7개)
-        top_multi_conditions_list = [
-            # 지표개발 반전 19개
-            (df_top['SOXX_%B'] * (df_top['HYG_RSI'] / 100) >= 0.75 * factor) & _nb_top,
-            ((100 - df_top['FearGreedIndex']) * np.exp(-df_top['TNX_ROC'] * 2) / (df_top['VIX'] + 1e-10) >= 6.0 * factor) & _nb_top,
-            (((df_top['FearGreedIndex'] - 50) / 20 + (df_top['SOXX_RSI'] - 50) / 15 + (df_top['SOXX_%B'] - 0.5) / 0.25 - df_top['VIX_Z']) >= 4.0 * factor) & _nb_top,
-            ((df_top['SOXX_%B'] >= 0.99 * factor) & (df_top['FearGreedIndex'] >= 94 * factor) & (df_top['VIX'] <= 12 / factor)) & _nb_top,
-            ((df_top['SOXX_%B'] >= 1.05 * factor) & (df_top['FearGreedIndex'] >= 93 * factor)) & _nb_top,
-            ((df_top['슬로프10일합'] >= 15.5) & (df_top['VIX'] <= 12 / factor) & (df_top['FearGreedIndex'] >= 91 * factor)) & _nb_top,
-            ((df_top['슬로프40일합'] >= 28.0) & (df_top['FearGreedIndex'] >= 92 * factor) & (df_top['SOXX_%B'] >= 0.98 * factor)) & _nb_top,
-            ((df_top['HYG_RSI'] >= 82 * factor) & (df_top['VIX'] <= 11 / factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] >= 92 * factor) & (df_top['VIX'] <= 13 / factor) & (df_top['HYG_RSI'] >= 78 * factor)) & _nb_top,
-            ((df_top['슬로프5일합'] >= 12.0) & (df_top['SOXX_RSI'] >= 78 * factor) & (df_top['VIX'] <= 13 / factor)) & _nb_top,
-            ((df_top['SOXX_RSI7'] >= 85 * factor) & (df_top['FearGreedIndex'] >= 85 * factor)) & _nb_top,
-            ((df_top['SOXX_RSI7'] >= 82 * factor) & (df_top['FearGreedIndex'] >= 88 * factor)) & _nb_top,
-            ((df_top['SOXX_RSI7'] >= 80 * factor) & (df_top['FearGreedIndex'] >= 88 * factor)) & _nb_top,
-            ((df_top['SOXX_RSI7'] >= 78 * factor) & (df_top['FearGreedIndex'] >= 88 * factor)) & _nb_top,
-            ((df_top['VVIX_Z'] <= -2.5 * factor) & (df_top['FearGreedIndex'] >= 85 * factor)) & _nb_top,
-            ((df_top['VVIX_Z'] <= -2.0 * factor) & (df_top['FearGreedIndex'] >= 80 * factor)) & _nb_top,
-            ((df_top['VVIX_Pct'] <= 0.10 * factor) & (df_top['FearGreedIndex'] >= 90 * factor)) & _nb_top,
-            ((df_top['VVIX_Pct'] <= 0.10 * factor) & (df_top['SOXX_RSI7'] >= 78 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'].diff(7) >= 20 * factor) & (df_top['VIX_Pct'] <= 0.15 * factor)) & _nb_top,
-            # 적중집중 반전 10개
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 72 * factor) & (df_top['VVIX_Pct'] <= 0.30 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 60 * factor) & (df_top['VVIX_Pct'] <= 0.30 * factor)) & _nb_top,
-            (((df_top['SOXX_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 6.5 * factor) & (df_top['FearGreedIndex'] >= 82 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            (((1000 / (df_top['VIX'] * df_top['VVIX'] + 1e-5)) >= 1.0 * factor) & (df_top['FearGreedIndex'] >= 90 * factor) & (df_top['SOXX_RU'] >= 0.25 * factor)) & _nb_top,
-            (((1000 / (df_top['VIX'] * df_top['VVIX'] + 1e-5)) >= 1.0 * factor) & (df_top['FearGreedIndex'] >= 90 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 65 * factor) & (df_top['VVIX_Pct'] <= 0.30 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 50 * factor) & (df_top['VVIX_Pct'] <= 0.30 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 72 * factor) & (df_top['VVIX_Pct'] <= 0.20 * factor)) & _nb_top,
-            ((np.log(np.maximum(-df_top['VVIX_Z'] + 5.0, 1e-5)) * (1 - df_top['VIX_Pct']) >= 1.0 * factor) & (df_top['FearGreedIndex'] >= 88 * factor) & (df_top['SOXX_%B'] >= 0.85 * factor)) & _nb_top,
-            (((100 - df_top['FearGreedIndex']) * np.exp(-df_top['TNX_ROC'] * 3) <= 15 / factor) & (df_top['SOXX_RSI7'] >= 72 * factor) & (df_top['VIX_Pct'] <= 0.20 * factor)) & _nb_top,
-            # 균형집중 반전 10개
-            (((df_top['SOXX_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 5.5 * factor) & (df_top['FearGreedIndex'] >= 70 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            (((df_top['SOXX_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 4.5 * factor) & (df_top['FearGreedIndex'] >= 78 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['SOXX_%B'] >= 0.90 * factor) & (df_top['SOXX_RSI7'] >= 60 * factor) & (df_top['FearGreedIndex'] >= 70 * factor) & (df_top['VIX_Pct'] <= 0.40 * factor) & (df_top['VVIX_Pct'] <= 0.50 * factor)) & _nb_top,
-            (((df_top['SOXX_RSI7'] / 100) + df_top['RU_Pct'] * 3 >= 2.5 * factor) & (df_top['FGI_Pct'] >= 0.70 * factor)) & _nb_top,
-            (((df_top['SOXX_RSI7'] / 100) + df_top['RU_Pct'] * 4 >= 3.0 * factor) & (df_top['FGI_Pct'] >= 0.70 * factor)) & _nb_top,
-            ((df_top['SOXX_%B'] >= 0.85 * factor) & (df_top['SOXX_RSI7'] >= 65 * factor) & (df_top['FearGreedIndex'] >= 80 * factor) & (df_top['VIX_Pct'] <= 0.40 * factor) & (df_top['VVIX_Pct'] <= 0.50 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 60 * factor) & (df_top['VVIX_Pct'] <= 0.50 * factor) & (df_top['RU_Pct'] >= 0.70 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 70 * factor) & (df_top['VVIX_Pct'] <= 0.50 * factor) & (df_top['RU_Pct'] >= 0.40 * factor)) & _nb_top,
-            ((df_top['VIX_Z'] * df_top['VVIX_Z'] >= 0.8 * factor) & (df_top['FearGreedIndex'] >= 88 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['VIX_Z'] * df_top['VVIX_Z'] >= 1.0 * factor) & (df_top['FearGreedIndex'] >= 88 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            # 포착집중 반전 10개
-            (((df_top['SOXX_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 3.5 * factor) & (df_top['FearGreedIndex'] >= 60 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            (((df_top['SOXX_RSI7'] / (df_top['VVIX'] + 1e-5)) >= 4.0 * factor) & (df_top['FearGreedIndex'] >= 55 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['SOXX_%B'] >= 0.75 * factor) & (df_top['SOXX_RSI7'] >= 50 * factor) & (df_top['FearGreedIndex'] >= 60 * factor) & (df_top['VIX_Pct'] <= 0.60 * factor) & (df_top['VVIX_Pct'] <= 0.60 * factor)) & _nb_top,
-            (((df_top['SOXX_RSI7'] / 100) + df_top['RU_Pct'] * 2 >= 2.0 * factor) & (df_top['FGI_Pct'] >= 0.65 * factor)) & _nb_top,
-            ((df_top['SOXX_%B'] >= 0.80 * factor) & (df_top['SOXX_RSI7'] >= 50 * factor) & (df_top['FearGreedIndex'] >= 55 * factor) & (df_top['VIX_Pct'] <= 0.60 * factor) & (df_top['VVIX_Pct'] <= 0.60 * factor)) & _nb_top,
-            (((df_top['SOXX_RSI7'] / 100) + df_top['RU_Pct'] * 2 >= 1.5 * factor) & (df_top['FGI_Pct'] >= 0.65 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 45 * factor) & (df_top['VVIX_Pct'] <= 0.70 * factor) & (df_top['RU_Pct'] >= 0.50 * factor)) & _nb_top,
-            ((df_top['FearGreedIndex'] * df_top['SOXX_%B'] >= 50 * factor) & (df_top['VVIX_Pct'] <= 0.70 * factor) & (df_top['RU_Pct'] >= 0.50 * factor)) & _nb_top,
-            ((df_top['VIX_Z'] * df_top['VVIX_Z'] >= 0.3 * factor) & (df_top['FearGreedIndex'] >= 82 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            ((df_top['VIX_Z'] * df_top['VVIX_Z'] >= 0.5 * factor) & (df_top['FearGreedIndex'] >= 82 * factor) & (df_top['SOXX_RU'] >= 0.30 * factor)) & _nb_top,
-            # 신규 과열 보조지표 7개 (총 56지표)
-            ((df_top['SOXX_RSI2'] >= 95.0) & (df_top['SOXX_%B'] >= 0.95) & (df_top['FearGreedIndex'] >= 70)) & _nb_top,
-            ((df_top['SOXX_StochRSI'] >= 0.98) & (df_top['SOXX_RSI7'] >= 78) & (df_top['VIX_Pct'] <= 0.25)) & _nb_top,
-            ((df_top['SOXX_MACD_Hist_Z'] >= 1.8) & (df_top['SOXX_%B'] >= 0.95) & (df_top['FearGreedIndex'] >= 72)) & _nb_top,
-            ((df_top['SOXX_ROC10'] >= 5.5) & (df_top['SOXX_RSI'] >= 70) & (df_top['FearGreedIndex'] >= 75)) & _nb_top,
-            ((df_top['SOXX_CCI_Proxy'] >= 1.8) & (df_top['VIX_Z'] <= -0.8) & (df_top['FearGreedIndex'] >= 75)) & _nb_top,
-            ((df_top['SOXX_%B'] >= 1.02) & (df_top['SOXX_RSI7'] >= 80) & (df_top['VVIX_Pct'] <= 0.25)) & _nb_top,
-            ((df_top['슬로프10일합'] >= 15.5) & (df_top['SOXX_RSI7'] >= 78) & (df_top['FearGreedIndex'] >= 72)) & _nb_top,
-        ]
-
-        df_top['top_multi_count'] = sum(cond.reindex(df_top.index).fillna(False).astype(int) for cond in top_multi_conditions_list)
-
-        if active_period_days:
-            target_date_tm = datetime.date.today() - datetime.timedelta(days=active_period_days)
-            detected_tm = [i for i, d in enumerate(df_top.index) if d >= pd.to_datetime(target_date_tm)]
-            initial_x_tm = [detected_tm[0], len(df_top.index) - 1] if detected_tm else None
-            if detected_tm:
-                soxx_1y_tm = df_top['SOXX'].iloc[detected_tm[0]:]
-                soxx_yr_tm = [float(soxx_1y_tm.min()) * 0.95, float(soxx_1y_tm.max()) * 1.05]
-            else:
-                soxx_yr_tm = [float(df_top['SOXX'].min()) * 0.95, float(df_top['SOXX'].max()) * 1.05]
-        else:
-            initial_x_tm = None
-            soxx_yr_tm = [float(df_top['SOXX'].min()) * 0.95, float(df_top['SOXX'].max()) * 1.05]
-
-        max_soxx_tm = float(df_top['SOXX'].max()) * 1.2
-
-        # 56개 지표 동시 감지 갯수 기반 정수 구간 임계값 산출 (저점 다중지표와 동일 방식, 고유 발생 빈도 보존)
-        tm_r, tm_o, tm_y, tm_g, tm_s, tm_n, tm_p = get_7step_quantiles_int(df_top['top_multi_count'], min_val=1)
-        _tm_arr = np.zeros(len(df_top), dtype=int)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_r, 1, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_o, 2, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_y, 3, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_g, 4, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_s, 5, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_n, 6, _tm_arr)
-        _tm_arr = np.where(df_top['top_multi_count'] >= tm_p, 7, _tm_arr)
-        tm_score = pd.Series(_tm_arr, index=df_top.index)
-        _tm_clr = {1:'#D50000', 2:'#EF6C00', 3:'#FBC02D', 4:'#4CAF50', 5:'#81D4FA', 6:'#283593', 7:'#9C27B0'}
-        _tm_bounds = {1:(tm_r, tm_o-1), 2:(tm_o, tm_y-1), 3:(tm_y, tm_g-1), 4:(tm_g, tm_s-1), 5:(tm_s, tm_n-1), 6:(tm_n, tm_p-1), 7:(tm_p, 999)}
-        def _tm_range_str(st_num):
-            _mn, _mx = _tm_bounds.get(st_num, (st_num, st_num))
-            return f"{_mn}개 이상" if st_num == 7 else (f"{_mn}개" if _mn == _mx else f"{_mn}~{_mx}개")
-        top_cond_map = [
-            ((df_top['top_multi_count'] >= tm_r) & (df_top['top_multi_count'] < tm_o), 'rgba(213, 0, 0, 1.0)',   '#D50000', f"56개 고점 지표 중 {_tm_range_str(1)} 동시 감지"),  # 빨간색
-            ((df_top['top_multi_count'] >= tm_o) & (df_top['top_multi_count'] < tm_y), 'rgba(239, 108, 0, 1.0)', '#EF6C00', f"56개 고점 지표 중 {_tm_range_str(2)} 동시 감지"),  # 주황색
-            ((df_top['top_multi_count'] >= tm_y) & (df_top['top_multi_count'] < tm_g), 'rgba(251, 192, 45, 1.0)','#FBC02D', f"56개 고점 지표 중 {_tm_range_str(3)} 동시 감지"),  # 노란색
-            ((df_top['top_multi_count'] >= tm_g) & (df_top['top_multi_count'] < tm_s), 'rgba(76, 175, 80, 1.0)', '#4CAF50', f"56개 고점 지표 중 {_tm_range_str(4)} 동시 감지"),  # 초록색
-            ((df_top['top_multi_count'] >= tm_s) & (df_top['top_multi_count'] < tm_n), 'rgba(129, 212, 250, 1.0)','#81D4FA',f"56개 고점 지표 중 {_tm_range_str(5)} 동시 감지"),  # 하늘색
-            ((df_top['top_multi_count'] >= tm_n) & (df_top['top_multi_count'] < tm_p), 'rgba(40, 53, 147, 1.0)', '#283593', f"56개 고점 지표 중 {_tm_range_str(6)} 동시 감지"),  # 남색
-            ((df_top['top_multi_count'] >= tm_p), 'rgba(156, 39, 176, 1.0)','#9C27B0', f"56개 고점 지표 중 {_tm_range_str(7)} 동시 감지"),  # 보라색
-        ]
-
-        # 감지 신호표 (1개 이상 감지된 날 기준)
-        df_sig_tm = df_top[tm_score >= 1].sort_index(ascending=False).head(100)
-        if not df_sig_tm.empty:
-            dates_row_tm = []
-            counts_row_tm = []
-            for dt, row in df_sig_tm.iterrows():
-                cnt = row['top_multi_count']
-                sc_tm = int(tm_score.loc[dt]) if dt in tm_score.index else 1
-                bg = _tm_clr.get(sc_tm, '#D50000')
-                fg = "#FFF"
-                dates_row_tm.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-                counts_row_tm.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{int(cnt)}</td>")
-
-            dates_str_tm = "".join(dates_row_tm)
-            counts_str_tm = "".join(counts_row_tm)
-            _html_summary_us_high_4_multi = (
-                f"<div style='margin-bottom:0.3rem;overflow-x:auto;'>"
-                f"<span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 56지표 고점 감지 신호 (최근 100개, 저점일 제외)</span>"
-                f"<table style='border-collapse:collapse;margin-top:3px;text-align:center;'>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>{dates_str_tm}</tr>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>갯수</th>{counts_str_tm}</tr>"
-                f"</table></div>"
-            )
-            st.session_state['summary_us_high_4_multi'] = _html_summary_us_high_4_multi
-            st.markdown(_html_summary_us_high_4_multi, unsafe_allow_html=True)
-
-        fig_top_multi = make_subplots(specs=[[{"secondary_y": True}]])
-        hd_top_multi = [fmt_date_kor(d) for d in df_top.index]
-
-        add_ma_lines_to_chart(fig_top_multi, df_top, 'SOXX', hd_top_multi, secondary_y=False)
-        fig_top_multi.add_trace(go.Scatter(x=hd_top_multi, y=df_top['SOXX'], name=f'{target_asset} 가격', mode='lines+markers',
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'), secondary_y=False)
-
-        # 그래프 막대: top_cond_map의 bar_color 사용 (표와 동일 계열)
-        for cond, bar_color, tbl_color, label in top_cond_map:
-            fig_top_multi.add_trace(go.Bar(x=hd_top_multi, y=np.where(cond, max_soxx_tm, np.nan), marker_color=bar_color, showlegend=False,  marker_line_width=0.5, marker_line_color='white'
-                , hovertemplate=get_color_hover(bar_color, cond)), secondary_y=False)
-
-        fig_top_multi.update_layout(
-            **COMMON_LAYOUT,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
-            showlegend=False,
-            barmode='overlay',
-            bargap=0
-        )
-        if initial_x_tm:
-            fig_top_multi.update_xaxes(range=initial_x_tm, type='category', **crosshair_xaxis())
-        else:
-            fig_top_multi.update_xaxes(type='category', **crosshair_xaxis())
-        fig_top_multi.update_yaxes(range=soxx_yr_tm, **crosshair_yaxis(), secondary_y=False, title_text="")
-        fig_top_multi.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-
-        fig_top_multi.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_top_multi.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_top_multi.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_top_multi, use_container_width=True, config=COMMON_CONFIG, key="top_tab_multi_chart_v400_soxx")
-
-        # 다중지표 고점 검증결과 (저점 다중지표 탭과 동일하게 7단계 구간 통계)
-        _tm_min_all = int(df_top.loc[tm_score >= 1, 'top_multi_count'].min()) if (tm_score >= 1).any() else 1
-        _tm_min_s5 = int(df_top.loc[tm_score >= 5, 'top_multi_count'].min()) if (tm_score >= 5).any() else 5
-        top_multi_verify = {
-            f"**[빨강] 1단계 ({_tm_range_str(1)})**": (top_cond_map[0][0], top_cond_map[0][3]),
-            f"**[주황] 2단계 ({_tm_range_str(2)})**": (top_cond_map[1][0], top_cond_map[1][3]),
-            f"**[노랑] 3단계 ({_tm_range_str(3)})**": (top_cond_map[2][0], top_cond_map[2][3]),
-            f"**[초록] 4단계 ({_tm_range_str(4)})**": (top_cond_map[3][0], top_cond_map[3][3]),
-            f"**[하늘] 5단계 ({_tm_range_str(5)})**": (top_cond_map[4][0], top_cond_map[4][3]),
-            f"**[남색] 6단계 ({_tm_range_str(6)})**": (top_cond_map[5][0], top_cond_map[5][3]),
-            f"**[보라] 7단계 ({_tm_range_str(7)})**": (top_cond_map[6][0], top_cond_map[6][3]),
-            f"**종합감지(1단계이상)**": (tm_score >= 1, f"56개 고점 지표 중 {_tm_min_all}개 이상 동시 감지 (1단계 이상)"),
-            f"**강력돌파(5단계이상)**": (tm_score >= 5, f"56개 고점 지표 중 {_tm_min_s5}개 이상 동시 감지 (5~7단계)"),
-    }
-        stats_top_multi = calculate_top_stats(df_top, target_asset, top_multi_verify)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-        render_top_stats_table(stats_top_multi, f"지표검증결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-
-    # ── 소분류 5: 통합지표 고점 ──
-    with top_sub_tabs[5]:
-        _not_bottom_unified = ~df_soxx.get('c_or_final', pd.Series(False, index=df_soxx.index)).fillna(False)
-        _nb_top2 = _not_bottom_unified.reindex(df_top.index).fillna(True) & top_ma_valid.reindex(df_top.index).fillna(False)
-
-        # 후보1: 과열 에너지 공식 (80회 이하 최적화)
-        energy_top = (df_top['FearGreedIndex']/100) * df_top['SOXX_%B'] * (df_top['SOXX_RSI7']/100)
-        c_top_1 = ((energy_top >= 0.63) & (df_top['VIX_Pct'] <= 0.15)) & _nb_top2
-
-        # 후보2: RSI 다이버전스 + Rally-Up 복합 (80회 이하 최적화)
-        c_top_2 = ((df_top['RSI_Div']) & (df_top['SOXX_RU'] >= 0.50) & (df_top['SKEW'] >= 140) & (df_top['VIX_Pct'] <= 0.15)) & _nb_top2
-
-        # 후보3: MACD 전환 + %B 과매수 + VIX 안일 (80회 이하 최적화)
-        c_top_3 = ((df_top['MACD_Hist'].diff() < 0) & (df_top['MACD_Hist'] > 0) & (df_top['SOXX_%B'] >= 0.95) & (df_top['VIX_Pct'] <= 0.15)) & _nb_top2
-
-        # 후보4: SKEW 급등 + VIX 저위 + RSI7 과매수 (80회 이하 최적화)
-        c_top_4 = ((df_top['SKEW'] >= 140) & (df_top['VIX'] <= 14.5) & (df_top['SOXX_RSI7'] >= 90)) & _nb_top2
-
-        # 후보5: 통합 (OR)
-        c_top_all = c_top_1 | c_top_2 | c_top_3 | c_top_4
-
-        # 감지 신호표
-        triggered_dates_top = df_top[c_top_all].index.sort_values(ascending=False)
-        recent_100_top = triggered_dates_top[:100]
-        if len(recent_100_top) > 0:
-            dates_row_top = ""
-            for dt in recent_100_top:
-                cnt = int(c_top_1.loc[dt]) + int(c_top_2.loc[dt]) + int(c_top_3.loc[dt]) + int(c_top_4.loc[dt])
-                bg = '#9C27B0'
-                fg = '#FFF'
-                dates_row_top += f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>"
-
-            dates_str_tu = dates_row_top
-            _html_summary_us_high_5_unified = (
-                f"<div style='margin-bottom:0.3rem;overflow-x:auto;'>"
-                f"<span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 4대 통합 고점 감지 신호 (최근 100개, 저점일 제외)</span>"
-                f"<table style='border-collapse:collapse;margin-top:3px;text-align:center;'>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>{dates_str_tu}</tr>"
-                f"</table></div>"
-            )
-            st.session_state['summary_us_high_5_unified'] = _html_summary_us_high_5_unified
-            st.markdown(_html_summary_us_high_5_unified, unsafe_allow_html=True)
-            st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-
-        # 차트
-        df_top_plot = df_top.copy()
-        initial_x_tt = None
-        soxx_yr_tt = None
-        if not df_top_plot.empty:
-            if active_period_days:
-                target_date_tt = pd.to_datetime(datetime.date.today() - datetime.timedelta(days=active_period_days))
-                detected_indices = [i for i, d in enumerate(df_top_plot.index) if d >= target_date_tt]
-                if detected_indices:
-                    initial_x_tt = [detected_indices[0], len(df_top_plot) - 1]
-                    sub_soxx = df_top_plot['SOXX'].iloc[detected_indices[0]:]
-                    soxx_yr_tt = [float(sub_soxx.min()) * 0.95, float(sub_soxx.max()) * 1.05]
-            if soxx_yr_tt is None:
-                soxx_yr_tt = [float(df_top_plot['SOXX'].min()) * 0.95, float(df_top_plot['SOXX'].max()) * 1.05]
-
-            fig_top_final = make_subplots(specs=[[{"secondary_y": True}]])
-            hd_top_final = [fmt_date_kor(d) for d in df_top_plot.index]
-
-            add_ma_lines_to_chart(fig_top_final, df_top_plot, 'SOXX', hd_top_final, secondary_y=False)
-            fig_top_final.add_trace(go.Scatter(
-                x=hd_top_final, y=df_top_plot['SOXX'], name=f'{target_asset} 가격', mode='lines+markers',
-                line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-                marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-                hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-            ), secondary_y=False)
-
-            fig_top_final.add_trace(go.Bar(x=hd_top_final, y=np.where(c_top_all.reindex(df_top_plot.index), (soxx_yr_tt[1] if soxx_yr_tt else 600), np.nan), name='통합 고점 감지 (OR)',
-                marker_color='rgba(156, 39, 176, 1.0)',
-                marker_line_width=0.5, marker_line_color='white',
-                hovertemplate=get_color_hover('rgba(156, 39, 176, 1.0)', (c_top_all.reindex(df_top_plot.index).astype(int).values * (soxx_yr_tt[1] if soxx_yr_tt else 600) > 0))), secondary_y=False)
-
-            fig_top_final.update_layout(**COMMON_LAYOUT, height=480, margin=dict(l=0,r=65,t=10,b=10), showlegend=False)
-            fig_top_final.update_xaxes(type='category', categoryorder='array', categoryarray=hd_top_final, **crosshair_xaxis())
-            if initial_x_tt:
-                fig_top_final.update_xaxes(range=initial_x_tt)
-            fig_top_final.update_yaxes(title_text="", range=soxx_yr_tt, **crosshair_yaxis(), secondary_y=False)
-            fig_top_final.update_yaxes(range=[0, 1.2], showticklabels=False, showgrid=False, secondary_y=True)
-
-            fig_top_final.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_final.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_final.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-            st.plotly_chart(fig_top_final, use_container_width=True, config=COMMON_CONFIG, key="top_tab_final_chart_v400_soxx")
-
-            # 통합지표 고점 검증결과 표
-            top_final_conditions = {
-                "**최종 4대 통합 고점지표 (OR)**": (c_top_all, '4대 고점 조건 중 1개 이상 충족 (저점일 및 10~70MA 하회 제외)'),
-                "1. 과열 에너지 공식": (c_top_1, '과열에너지((FGI/100)*%B*(RSI7/100)) >= 0.63 & VIX_Pct <= 0.15'),
-                "2. RSI 다이버전스 + RU 복합": (c_top_2, '20일 신고가 RSI7 하락다이버전스 & RU >= 50% & SKEW >= 140 & VIX_Pct <= 0.15'),
-                "3. MACD 데드크로스 전환 + %B 과열": (c_top_3, 'MACD_Hist 양수 하락전환 & %B >= 0.95 & VIX_Pct <= 0.15'),
-                "4. SKEW 블랙스완 + VIX 안일 + RSI7 극과열": (c_top_4, 'SKEW >= 140 & VIX <= 14.5 & RSI7 >= 90'),
-        }
-            stats_top_final = calculate_top_stats(df_top, target_asset, top_final_conditions)
-            render_top_stats_table(stats_top_final, f"통합 고점지표 검증 결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-
-    # ── 소분류 3: 기울기합 고점 ──
-    with top_sub_tabs[3]:
-        SLOPE_TOP_CHARTS_TEST = [
-            (2, 10, '테스트_슬로프10일합', 10.9),
-            (3, 20, '테스트_슬로프20일합', 15.3),
-            (4, 30, '테스트_슬로프30일합', 19.3),
-            (5, 40, '테스트_슬로프40일합', 23.8),
-            (6, 50, '테스트_슬로프50일합', 30.5),
-            (7, 60, '테스트_슬로프60일합', 39.4),
-            (8, 70, '테스트_슬로프70일합', 60.1),
-        ]
-
-        # 동시 감지 갯수 계산 및 저장 (저점일 및 10~70일선 하회 제외, 1~3단계 단기 과열 필터 적용)
-        _not_bottom_angle = (~df_soxx.get('soxx_bottom_angle_flag', pd.Series(False, index=df_soxx.index)).fillna(False)) & top_ma_valid
-        _raw_top_ang = sum(((df_soxx[sfc] >= thresh) & _not_bottom_angle).astype(int) for _, _, sfc, thresh in SLOPE_TOP_CHARTS_TEST)
-        top_angle_detect_count = pd.Series(np.where(
-            ((_raw_top_ang == 1) & (df_soxx['SOXX_RSI7'] >= 75.1)) |
-            ((_raw_top_ang == 2) & (df_soxx['SOXX_RSI7'] >= 82.7)) |
-            ((_raw_top_ang == 3) & (df_soxx['SOXX_RSI7'] >= 74.6)) |
-            (_raw_top_ang >= 4), _raw_top_ang, 0), index=df_soxx.index)
-        df_soxx['top_angle_detect_count'] = top_angle_detect_count
-
-        # 상한 돌파 신호 감지표 (저점일 제외, 1~3단계 단기 과열 필터 적용)
-        all_top_sl_test = []
-        for _, days_t, sfc, thresh in SLOPE_TOP_CHARTS_TEST:
-            _cond_sl = (df_soxx[sfc] >= thresh) & _not_bottom_angle
-            all_top_sl_test.extend(df_soxx[_cond_sl].index.tolist())
-        dc_top_sl_test = Counter(all_top_sl_test)
-        parent_dates_sl_test = [dt for dt in sorted(list(set(all_top_sl_test)), reverse=True) if df_soxx.loc[dt, 'top_angle_detect_count'] >= 1]
-
-        # 7단계 기울기합 동시 감지 갯수 단계 (1~7개 고정)
-        sl_r, sl_o, sl_y, sl_g, sl_s, sl_n, sl_p = 1, 2, 3, 4, 5, 6, 7
-
-        if parent_dates_sl_test:
-            r100_sl_test = parent_dates_sl_test[:100]
-            dates_row_sl_test = []
-            counts_row_sl_test = []
-            for dt in r100_sl_test:
-                cnt = dc_top_sl_test.get(dt, 1)
-                bg = '#9C27B0' if cnt >= sl_p else '#283593' if cnt >= sl_n else '#81D4FA' if cnt >= sl_s else '#4CAF50' if cnt >= sl_g else '#FBC02D' if cnt >= sl_y else '#EF6C00' if cnt >= sl_o else '#D50000'
-                fg = "#FFF"
-                dates_row_sl_test.append(f"<td style='background:{bg};color:{fg};font-weight:bold;text-align:center;border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{fmt_date_kor(dt)}</td>")
-
-                detected_items = []
-                for _, days, sc_col, th in SLOPE_TOP_CHARTS_TEST:
-                    if dt in df_soxx.index and df_soxx.loc[dt, sc_col] >= th:
-                        val_diff_pct = (df_soxx.loc[dt, sc_col] - th) / th
-                        if 0.0 <= val_diff_pct <= 0.40:
-                            color = '#4CAF50'
-                        elif 0.40 < val_diff_pct <= 0.60:
-                            color = '#FBC02D'
-                        elif 0.60 < val_diff_pct <= 0.80:
-                            color = '#D50000'
-                        else:
-                            color = '#595959'
-                        detected_items.append(f"<span style='color:{color};font-weight:bold;'>{days}일합</span>")
-                    else:
-                        detected_items.append(f"<span style='visibility:hidden;font-weight:bold;'>{days}일합</span>")
-
-                val_str = "<br>".join(detected_items)
-                counts_row_sl_test.append(f"<td style='border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;'>{val_str}</td>")
-
-            dates_str_ush3 = "".join(dates_row_sl_test)
-            counts_str_ush3 = "".join(counts_row_sl_test)
-            _html_ush3 = (
-                f"<div style='margin-bottom:0.3rem;overflow-x:auto;'>"
-                f"<span style='font-size:0.75rem;color:#aaa;font-weight:600;'>📌 고점 과열 감지 날짜 (최근 100개, 저점 감지일 제외)</span>"
-                f"<table style='border-collapse:collapse;margin-top:3px;text-align:center;'>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>날짜</th>{dates_str_ush3}</tr>"
-                f"<tr><th style='border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;'>감지</th>{counts_str_ush3}</tr>"
-                f"</table></div>"
-            )
-            st.session_state['summary_us_high_3_slope_angle'] = _html_ush3
-            st.markdown(_html_ush3, unsafe_allow_html=True)
-
-        hd_df_test = [fmt_date_kor(d) for d in df_soxx.index]
-
-        bottom_slope_options_test = ["슬로프통합", "10일합", "20일합", "30일합", "40일합", "50일합", "60일합", "70일합"]
-        selected_slopes_test = ["슬로프통합"]
-
-        if not selected_slopes_test:
-            st.info("시각화할 슬로프 지표를 다중 선택창에서 선택해 주세요 (예: 슬로프통합, 10일합 등).")
-        else:
-            num_charts_test = len(selected_slopes_test)
-            fig_top_sl_test = make_subplots(rows=num_charts_test, cols=1, shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, num_charts_test * 480), 4) if num_charts_test > 1 else 0.0),
-                subplot_titles=tuple(selected_slopes_test),
-                specs=[[{"secondary_y": True}]]*num_charts_test)
-
-            chart_info_map_test = {
-                10: ('테스트_슬로프10일합', 10.9),
-                20: ('테스트_슬로프20일합', 15.3),
-                30: ('테스트_슬로프30일합', 19.3),
-                40: ('테스트_슬로프40일합', 23.8),
-                50: ('테스트_슬로프50일합', 30.5),
-                60: ('테스트_슬로프60일합', 39.4),
-                70: ('테스트_슬로프70일합', 60.1),
-        }
-
-            for idx, choice in enumerate(selected_slopes_test):
-                row_i = idx + 1
-                sf = (idx == 0)
-
-                if choice == "슬로프통합":
-                    add_ma_lines_to_chart(fig_top_sl_test, df_soxx, 'SOXX', hd_df_test, row=row_i, col=1, secondary_y=False)
-                    fig_top_sl_test.add_trace(go.Scatter(x=hd_df_test,y=df_soxx['SOXX'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=False,legendgroup='soxx',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-
-                    detect_levels_test = [
-                        ((df_soxx['top_angle_detect_count'] >= sl_r) & (df_soxx['top_angle_detect_count'] < sl_o) & _not_bottom_angle, 'rgba(213, 0, 0, 1.0)'),
-                        ((df_soxx['top_angle_detect_count'] >= sl_o) & (df_soxx['top_angle_detect_count'] < sl_y) & _not_bottom_angle, 'rgba(239, 108, 0, 1.0)'),
-                        ((df_soxx['top_angle_detect_count'] >= sl_y) & (df_soxx['top_angle_detect_count'] < sl_g) & _not_bottom_angle, 'rgba(251, 192, 45, 1.0)'),
-                        ((df_soxx['top_angle_detect_count'] >= sl_g) & (df_soxx['top_angle_detect_count'] < sl_s) & _not_bottom_angle, 'rgba(76, 175, 80, 1.0)'),
-                        ((df_soxx['top_angle_detect_count'] >= sl_s) & (df_soxx['top_angle_detect_count'] < sl_n) & _not_bottom_angle, 'rgba(129, 212, 250, 1.0)'),
-                        ((df_soxx['top_angle_detect_count'] >= sl_n) & (df_soxx['top_angle_detect_count'] < sl_p) & _not_bottom_angle, 'rgba(40, 53, 147, 1.0)'),
-                        ((df_soxx['top_angle_detect_count'] >= sl_p) & _not_bottom_angle, 'rgba(156, 39, 176, 1.0)'),
-                    ]
-                    for cond_bar, bar_color in detect_levels_test:
-                        fig_top_sl_test.add_trace(go.Bar(x=hd_df_test, y=np.where(cond_bar, float(df_soxx['SOXX'].max()) * 1.2, np.nan), marker_color=bar_color, showlegend=False, marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(bar_color, cond_bar)), row=row_i, col=1, secondary_y=False)
-
-                else:
-                    days = int(choice.replace("일합", ""))
-                    sc, thresh = chart_info_map_test[days]
-
-                    add_ma_lines_to_chart(fig_top_sl_test, df_soxx, 'SOXX', hd_df_test, row=row_i, col=1, secondary_y=False)
-                    fig_top_sl_test.add_trace(go.Scatter(x=hd_df_test,y=df_soxx['SOXX'],name=f'{target_asset} 가격',mode='lines+markers',line=dict(color='rgba(0, 0, 0, 0.5)', width=3),marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),showlegend=sf,legendgroup='soxx',hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'),row=row_i,col=1,secondary_y=False)
-                    fig_top_sl_test.add_trace(go.Scatter(x=hd_df_test,y=df_soxx[sc],name=f'테스트 슬로프 {days}일합계',line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7),showlegend=False,hovertemplate=f'테스트슬로프{days}일합: %{{y:.1f}}<extra></extra>'),row=row_i,col=1,secondary_y=True)
-                    fig_top_sl_test.add_trace(go.Scatter(x=hd_df_test,y=[thresh]*len(hd_df_test),name='상한선',line=dict(color='gray', width=0.7, dash='dash'),showlegend=sf,legendgroup='upper',hoverinfo='skip'),row=row_i,col=1,secondary_y=True)
-
-                    diff_pct = (df_soxx[sc] - thresh) / abs(thresh)
-                    top_cond_vals = [
-                        (((diff_pct >= 0.0) & (diff_pct <= 0.40)) & _not_bottom_angle, 'rgba(76, 175, 80, 1.0)'),
-                        (((diff_pct > 0.40) & (diff_pct <= 0.60)) & _not_bottom_angle, 'rgba(251, 192, 45, 1.0)'),
-                        (((diff_pct > 0.60) & (diff_pct <= 0.80)) & _not_bottom_angle, 'rgba(213, 0, 0, 1.0)'),
-                        ((diff_pct > 0.80) & _not_bottom_angle, 'rgba(0, 0, 0, 0.5)'),
-                    ]
-                    for tc, tfc in top_cond_vals:
-                        fig_top_sl_test.add_trace(go.Bar(x=hd_df_test, y=np.where(tc, float(df_soxx['SOXX'].max()) * 1.2, np.nan), marker_color=tfc, showlegend=False,  marker_line_width=0.5, marker_line_color='white', hovertemplate=get_color_hover(tfc, tc), ),row=row_i,col=1,secondary_y=False)
-
-            if active_period_days:
-                target_date_tsl_test = datetime.date.today() - datetime.timedelta(days=active_period_days)
-                detected_tsl_test = [i for i, d in enumerate(df_soxx.index) if d >= pd.to_datetime(target_date_tsl_test)]
-                initial_x_tsl_test = [detected_tsl_test[0], len(hd_df_test) - 1] if detected_tsl_test else None
-                if detected_tsl_test:
-                    soxx_1y_tsl_test = df_soxx['SOXX'].iloc[detected_tsl_test[0]:]
-                    qmin_tsl_test, qmax_tsl_test = float(soxx_1y_tsl_test.min()), float(soxx_1y_tsl_test.max())
-                else:
-                    qmin_tsl_test, qmax_tsl_test = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-            else:
-                initial_x_tsl_test = None
-                qmin_tsl_test, qmax_tsl_test = float(df_soxx['SOXX'].min()), float(df_soxx['SOXX'].max())
-
-            chart_height_test = max(480, num_charts_test * 480)
-            layout_params_tsl_test = COMMON_LAYOUT.copy()
-            layout_params_tsl_test.pop('shapes', None)
-
-            shapes_test = []
-            for idx in range(num_charts_test):
-                y_ref = "y domain" if idx == 0 else f"y{2*idx + 1} domain"
-        # rect shape removed
-
-            fig_top_sl_test.update_layout(**layout_params_tsl_test, height=chart_height_test, margin=dict(l=0, r=65, t=45, b=10), showlegend=False, barmode='overlay', bargap=0, shapes=shapes_test)
-
-            for idx, choice in enumerate(selected_slopes_test):
-                row_i = idx + 1
-                fig_top_sl_test.update_yaxes(range=[qmin_tsl_test*0.95,qmax_tsl_test*1.05],**crosshair_yaxis(),secondary_y=False,row=row_i,col=1)
-                if choice == "슬로프통합":
-                    fig_top_sl_test.update_yaxes(showticklabels=False, showgrid=False, secondary_y=True, row=row_i, col=1)
-                else:
-                    fig_top_sl_test.update_yaxes(range=[-180,250],tick0=-180,dtick=30,**crosshair_yaxis(),secondary_y=True,row=row_i,col=1)
-
-            if initial_x_tsl_test:
-                fig_top_sl_test.update_xaxes(range=initial_x_tsl_test, type='category', **crosshair_xaxis())
-            else:
-                fig_top_sl_test.update_xaxes(type='category', **crosshair_xaxis())
-            fig_top_sl_test.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-
-            fig_top_sl_test.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_sl_test.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-            fig_top_sl_test.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-            st.plotly_chart(fig_top_sl_test, use_container_width=True, config=COMMON_CONFIG, key="top_tab_slope_test_chart_v400_soxx")
-
-        # 슬로프합 고점 검증결과 표
-        slope_top_conditions_test = {
-            "**10일합 상한돌파**": ((df_soxx['테스트_슬로프10일합'] >= 10.9) & _not_bottom_angle, "테스트_슬로프10일합 ≥ 10.9"),
-            "**20일합 상한돌파**": ((df_soxx['테스트_슬로프20일합'] >= 15.3) & _not_bottom_angle, "테스트_슬로프20일합 ≥ 15.3"),
-            "**30일합 상한돌파**": ((df_soxx['테스트_슬로프30일합'] >= 19.3) & _not_bottom_angle, "테스트_슬로프30일합 ≥ 19.3"),
-            "**40일합 상한돌파**": ((df_soxx['테스트_슬로프40일합'] >= 23.8) & _not_bottom_angle, "테스트_슬로프40일합 ≥ 23.8"),
-            "**50일합 상한돌파**": ((df_soxx['테스트_슬로프50일합'] >= 30.5) & _not_bottom_angle, "테스트_슬로프50일합 ≥ 30.5"),
-            "**60일합 상한돌파**": ((df_soxx['테스트_슬로프60일합'] >= 39.4) & _not_bottom_angle, "테스트_슬로프60일합 ≥ 39.4"),
-            "**70일합 상한돌파**": ((df_soxx['테스트_슬로프70일합'] >= 60.1) & _not_bottom_angle, "테스트_슬로프70일합 ≥ 60.1"),
-            "**슬로프합 고점 종합**": (
-            ((df_soxx['테스트_슬로프10일합'] >= 10.9) | (df_soxx['테스트_슬로프20일합'] >= 15.3) | (df_soxx['테스트_슬로프30일합'] >= 19.3) | (df_soxx['테스트_슬로프40일합'] >= 23.8) | (df_soxx['테스트_슬로프50일합'] >= 30.5) | (df_soxx['테스트_슬로프60일합'] >= 39.4) | (df_soxx['테스트_슬로프70일합'] >= 60.1)) & _not_bottom_angle,
-                "1개 이상 상한선 돌파 (저점일 및 10~70MA 하회 제외)"
-            ),
-            "**슬로프합 고점 강력**": (
-                (((df_soxx['테스트_슬로프10일합'] >= 10.9).astype(int) + 
-                  (df_soxx['테스트_슬로프20일합'] >= 15.3).astype(int) + 
-                  (df_soxx['테스트_슬로프30일합'] >= 19.3).astype(int) + 
-                  (df_soxx['테스트_슬로프40일합'] >= 23.8).astype(int) + 
-                  (df_soxx['테스트_슬로프50일합'] >= 30.5).astype(int) + 
-                  (df_soxx['테스트_슬로프60일합'] >= 39.4).astype(int) + 
-                  (df_soxx['테스트_슬로프70일합'] >= 60.1).astype(int)) >= 4) & _not_bottom_angle,
-                "4개 이상 상한선 동시 돌파 (저점일 및 10~70MA 하회 제외)"
-            )
-    }
-        # 7단계 색깔 막대그래프 1:1 완전 연동 실시간 지표검증결과 (SOXX 고점 기울기합 기준)
-        slope_multi_conditions_us_test = {
-            f"**[보라] 7단계 ({sl_p}개 이상)**": ((df_soxx['top_angle_detect_count'] >= sl_p) & _not_bottom_angle, f"동시 감지 {sl_p}개 이상"),
-            f"**[남색] 6단계 ({sl_n}~{sl_p-1}개)**": ((df_soxx['top_angle_detect_count'] >= sl_n) & (df_soxx['top_angle_detect_count'] < sl_p) & _not_bottom_angle, f"동시 감지 {sl_n}~{sl_p-1}개"),
-            f"**[하늘] 5단계 ({sl_s}~{sl_n-1}개)**": ((df_soxx['top_angle_detect_count'] >= sl_s) & (df_soxx['top_angle_detect_count'] < sl_n) & _not_bottom_angle, f"동시 감지 {sl_s}~{sl_n-1}개"),
-            f"**[초록] 4단계 ({sl_g}~{sl_s-1}개)**": ((df_soxx['top_angle_detect_count'] >= sl_g) & (df_soxx['top_angle_detect_count'] < sl_s) & _not_bottom_angle, f"동시 감지 {sl_g}~{sl_s-1}개"),
-            f"**[노랑] 3단계 ({sl_y}~{sl_g-1}개)**": ((df_soxx['top_angle_detect_count'] >= sl_y) & (df_soxx['top_angle_detect_count'] < sl_g) & _not_bottom_angle, f"동시 감지 {sl_y}개 & RSI7 >= 74.6"),
-            f"**[주황] 2단계 ({sl_o}~{sl_y-1}개)**": ((df_soxx['top_angle_detect_count'] >= sl_o) & (df_soxx['top_angle_detect_count'] < sl_y) & _not_bottom_angle, f"동시 감지 {sl_o}개 & RSI7 >= 82.7"),
-            f"**[빨강] 1단계 ({sl_r}~{sl_o-1}개)**": ((df_soxx['top_angle_detect_count'] >= sl_r) & (df_soxx['top_angle_detect_count'] < sl_o) & _not_bottom_angle, f"동시 감지 {sl_r}개 & RSI7 >= 75.1"),
-        "**종합감지(1단계이상)**": ((df_soxx['top_angle_detect_count'] >= sl_r) & _not_bottom_angle, f"동시 감지 {sl_r}개 이상"),
-            f"**강력돌파(5단계이상)**": ((df_soxx['top_angle_detect_count'] >= sl_s) & _not_bottom_angle, f"동시 감지 {sl_s}개 이상 (5~7단계)")
-    }
-        stats_top_sl_multi_test = calculate_top_stats(df_soxx, target_asset, slope_multi_conditions_us_test)
-        st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
-        render_top_stats_table(stats_top_sl_multi_test, f"고점 지표검증결과 (2018.10 ~ 현재 {target_asset} 고점 대비, 저점 감지일 제외)")
-        stats_top_sl_test = calculate_top_stats(df_soxx, target_asset, slope_top_conditions_test)
-        render_top_stats_table(stats_top_sl_test, f"기울기합 고점 검증결과 통계 ({target_asset} 고점 대비)")
-
-
-
-
-    # ── 7대지표 탭 (SOXX 고점 7대지표, 기존 7개 탭 연동) ──
     with top_sub_tabs[0]:
-        # ── SOXX 고점 7대지표 (SOXX 저점 7대지표와 100% 동일한 구조: 1번 갯수별 신호 / 2번 점수합산 49점 만점 신호) ──
-        score_top_panic = np.where(top_ma_valid, df_soxx['fv5_slope_detect_count'].fillna(0).astype(int).clip(0, 7), 0)
-        is_top_panic = (score_top_panic >= 1)
+        _render_unified_7cat_score_tab(df_soxx, "SOXX", "top", SUITE_SOXX_TOP, "tab_test_top_score_chart_v500_soxx")
+    with top_sub_tabs[1]:
+        _render_unified_panic_tab(df_soxx, "SOXX", "top", SUITE_SOXX_TOP, "tab_top1_dsi_chart_v500_soxx", show_crash_events=False)
+    with top_sub_tabs[2]:
+        _render_unified_slope_or_angle_tab(df_soxx, "SOXX", "top", SUITE_SOXX_TOP, "2_slope", "top_tab_slope_chart_v500_soxx")
+    with top_sub_tabs[3]:
+        _render_unified_slope_or_angle_tab(df_soxx, "SOXX", "top", SUITE_SOXX_TOP, "3_angle", "top_tab_slope_test_chart_v500_soxx")
+    with top_sub_tabs[4]:
+        _render_unified_multi_tab(df_soxx, "SOXX", "top", SUITE_SOXX_TOP, "top_tab_multi_chart_v500_soxx")
+    with top_sub_tabs[5]:
+        _render_unified_combo_tab(df_soxx, "SOXX", "top", SUITE_SOXX_TOP, "top_tab_final_chart_v500_soxx")
 
-        score_top_slope = np.where(top_ma_valid, df_soxx['top_slope_detect_count'].fillna(0).astype(int).clip(0, 7), 0)
-        is_top_slope = (score_top_slope >= 1)
-
-        score_top_angle = np.where(top_ma_valid, df_soxx['top_angle_detect_count'].fillna(0).astype(int).clip(0, 7), 0)
-        is_top_angle = (score_top_angle >= 1)
-
-        _tmc = df_top['top_multi_count'].reindex(df_soxx.index).fillna(0).astype(int)
-        _sc_tm = np.zeros(len(df_soxx), dtype=int)
-        _sc_tm = np.where(_tmc >= tm_r, 1, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_o, 2, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_y, 3, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_g, 4, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_s, 5, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_n, 6, _sc_tm)
-        _sc_tm = np.where(_tmc >= tm_p, 7, _sc_tm)
-        score_top_multi = np.where(top_ma_valid, _sc_tm, 0)
-        is_top_multi = (score_top_multi >= 1)
-
-        is_top_unified = ((c_top_all.reindex(df_soxx.index).fillna(False).astype(bool)) if 'c_top_all' in locals() else pd.Series(False, index=df_soxx.index)) & top_ma_valid
-        score_top_unified = np.where(is_top_unified, 7, 0)
-
-        is_top_gamma_single = (df_soxx['GammaPutCall_Top_Signal'].fillna(False).astype(bool) if 'GammaPutCall_Top_Signal' in df_soxx.columns else pd.Series(False, index=df_soxx.index)) & top_ma_valid
-        score_top_gamma_single = np.where(top_ma_valid, df_soxx['GammaPutCall_Top_Score'].fillna(0).astype(int), 0) if 'GammaPutCall_Top_Score' in df_soxx.columns else np.where(is_top_gamma_single, 7, 0)
-
-        is_top_gamma_hybrid = (df_soxx['Hybrid_Top_Signal'].fillna(False).astype(bool) if 'Hybrid_Top_Signal' in df_soxx.columns else pd.Series(False, index=df_soxx.index)) & top_ma_valid
-        score_top_gamma_hybrid = np.where(top_ma_valid, df_soxx['Hybrid_Top_Score'].fillna(0).astype(int), 0) if 'Hybrid_Top_Score' in df_soxx.columns else np.where(is_top_gamma_hybrid, 7, 0)
-
-        count_u2 = (
-            is_top_panic.astype(int) +
-            is_top_slope.astype(int) +
-            is_top_angle.astype(int) +
-            is_top_multi.astype(int) +
-            is_top_unified.astype(int) +
-            is_top_gamma_single.astype(int) +
-            is_top_gamma_hybrid.astype(int)
-        ) * top_ma_valid.astype(int)
-        df_soxx['top_total_detected_count'] = count_u2
-
-        total_score_u2 = (
-            score_top_panic +
-            score_top_slope +
-            score_top_angle +
-            score_top_multi +
-            score_top_unified +
-            score_top_gamma_single +
-            score_top_gamma_hybrid
-        ) * top_ma_valid.astype(int)
-        df_soxx['top_total_score_sum'] = total_score_u2
-
-        TH_SIG_T7 = "border:1px solid #555;padding:2px 4px;text-align:center;background:#1F4E79;color:white;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-        TD_SIG_T7 = "border:1px solid #555;padding:2px 3px;text-align:center;font-size:0.55rem;white-space:nowrap;vertical-align:middle;"
-
-        # ══════════════════════════════════════════════════════════
-        # 1. 1번 차트 : 7개 SOXX고점 지표 감지 갯수별 시각화 (빨주노초하남보)
-        # ══════════════════════════════════════════════════════════
-        st.markdown("<h4 style='color:#1F4E79;margin-bottom:4px;'>📊 1. SOXX 고점 7대 지표 감지 갯수별 신호 (빨·주·노·초·하·남·보)</h4>", unsafe_allow_html=True)
-
-        count_color_map_top = [
-            (df_soxx['top_total_detected_count'] == 1, '#D50000', 'rgba(213, 0, 0, 1.0)', '1개 감지 (빨강)'),
-            (df_soxx['top_total_detected_count'] == 2, '#EF6C00', 'rgba(239, 108, 0, 1.0)', '2개 감지 (주황)'),
-            (df_soxx['top_total_detected_count'] == 3, '#FBC02D', 'rgba(251, 192, 45, 1.0)', '3개 감지 (노랑)'),
-            (df_soxx['top_total_detected_count'] == 4, '#4CAF50', 'rgba(76, 175, 80, 1.0)', '4개 감지 (초록)'),
-            (df_soxx['top_total_detected_count'] == 5, '#81D4FA', 'rgba(129, 212, 250, 1.0)', '5개 감지 (하늘)'),
-            (df_soxx['top_total_detected_count'] == 6, '#283593', 'rgba(40, 53, 147, 1.0)', '6개 감지 (남색)'),
-            (df_soxx['top_total_detected_count'] >= 7, '#9C27B0', 'rgba(156, 39, 176, 1.0)', '7개 감지 (보라)'),
-        ]
-
-        sig_dates_t1 = df_soxx[df_soxx['top_total_detected_count'] >= 1].index.sort_values(ascending=False)[:100]
-        if len(sig_dates_t1) > 0:
-            dates_row_t1 = []
-            counts_row_t1 = []
-            cnt_color_dict_t = {1: '#D50000', 2: '#EF6C00', 3: '#FBC02D', 4: '#4CAF50', 5: '#81D4FA', 6: '#283593', 7: '#9C27B0'}
-            for dt in sig_dates_t1:
-                cnt_v = int(df_soxx.loc[dt, 'top_total_detected_count'])
-                bg_col = cnt_color_dict_t.get(cnt_v, '#9C27B0')
-                dates_row_t1.append(f"<td style='background:{bg_col};color:white;font-weight:bold;{TD_SIG_T7}'>{fmt_date_kor(dt)}</td>")
-                counts_row_t1.append(f"<td style='color:{bg_col};font-weight:bold;{TD_SIG_T7}'>{cnt_v}개</td>")
-
-            table_html_t1 = f"""
-            <div style='margin-bottom:0.2rem;'>
-            <span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 7대 고점 지표 동시 감지 갯수 신호 (최근 100개)</span>
-            <div style='overflow-x:auto;margin-top:3px;'>
-            <table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>
-            <tbody>
-            <tr><th style='{TH_SIG_T7}'>날짜</th>{"".join(dates_row_t1)}</tr>
-            <tr><th style='{TH_SIG_T7}'>갯수</th>{"".join(counts_row_t1)}</tr>
-            </tbody>
-            </table></div></div>
-            """
-            st.markdown(table_html_t1, unsafe_allow_html=True)
-
-        fig_c = make_subplots(specs=[[{"secondary_y": True}]])
-        add_ma_lines_to_chart(fig_c, df_test, 'SOXX', hd, secondary_y=False)
-        fig_c.add_trace(go.Scatter(
-            x=hd, y=df_test['SOXX'], name=target_asset, mode='lines+markers',
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-        ), secondary_y=False)
-
-        for cond_c, hex_c, rgba_c, lbl in count_color_map_top:
-            fig_c.add_trace(go.Bar(
-                x=hd, y=np.where(cond_c, bg_height, np.nan),
-                name=lbl, marker_color=rgba_c, showlegend=False,
-                marker_line_width=0.5, marker_line_color='white',
-                hovertemplate=get_color_hover(rgba_c, cond_c)
-            ), secondary_y=False)
-
-        fig_c.update_layout(
-            **COMMON_LAYOUT,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
-            showlegend=False,
-            barmode='overlay',
-            bargap=0
-        )
-        fig_c.update_xaxes(type='category', range=[start_idx, end_idx], **crosshair_xaxis())
-        fig_c.update_yaxes(range=[qmin * 0.95, qmax * 1.05], **crosshair_yaxis(), secondary_y=False)
-        fig_c.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-        fig_c.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_c.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_c.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_c, use_container_width=True, config=COMMON_CONFIG, key="tab_test_top_count_chart_v480_soxx")
-
-        conds_dict_c = {
-            "**[빨강] 1단계 (1개 지표 감지)**": (df_soxx['top_total_detected_count'] == 1, "7대 지표 중 1개 감지"),
-            "**[주황] 2단계 (2개 동시 감지)**": (df_soxx['top_total_detected_count'] == 2, "7대 지표 중 2개 동시 감지"),
-            "**[노랑] 3단계 (3개 동시 감지)**": (df_soxx['top_total_detected_count'] == 3, "7대 지표 중 3개 동시 감지"),
-            "**[초록] 4단계 (4개 동시 감지)**": (df_soxx['top_total_detected_count'] == 4, "7대 지표 중 4개 동시 감지"),
-            "**[하늘] 5단계 (5개 동시 감지)**": (df_soxx['top_total_detected_count'] == 5, "7대 지표 중 5개 동시 감지"),
-            "**[남색] 6단계 (6개 동시 감지)**": (df_soxx['top_total_detected_count'] == 6, "7대 지표 중 6개 동시 감지"),
-            "**[보라] 7단계 (7개 모두 감지)**": (df_soxx['top_total_detected_count'] >= 7, "7대 지표 7개 모두 동시 감지"),
-            "**갯수 종합 감지 (1개 이상)**": (df_soxx['top_total_detected_count'] >= 1, "7대 지표 중 1개 이상 감지"),
-            "**갯수 강력 감지 (5개 이상)**": (df_soxx['top_total_detected_count'] >= 5, "7대 지표 중 5개 이상 동시 감지"),
-        }
-        stats_df_c = calculate_top_stats(df_soxx, target_asset, conds_dict_c)
-        render_stats_table(stats_df_c, f"1번 차트: 7대 고점 지표 갯수별 검증결과 ({target_asset} 고점 대비 실시간 자동 업데이트)", target_type="고점")
-
-        st.markdown("<hr style='margin:16px 0;border:0;border-top:1px solid #ddd;'>", unsafe_allow_html=True)
-
-        # ══════════════════════════════════════════════════════════
-        # 2. 2번 차트 : 7개 지표 색깔별 점수합산 신호 (1~49점 -> 빨주노초하남보)
-        # ══════════════════════════════════════════════════════════
-        st.markdown("<h4 style='color:#1F4E79;margin-bottom:4px;'>📊 2. SOXX 고점 7대 지표 색깔별 점수합산 신호 (총합 49점 만점 ➔ 빨·주·노·초·하·남·보)</h4>", unsafe_allow_html=True)
-
-        th_r, th_o, th_y, th_g, th_s, th_n, th_p = get_7step_quantiles_int(df_soxx['top_total_score_sum'], min_val=1)
-        score_color_map_top = [
-            ((df_soxx['top_total_score_sum'] >= th_r) & (df_soxx['top_total_score_sum'] < th_o), '#D50000', 'rgba(213, 0, 0, 1.0)', f'1단계: {th_r}~{th_o-1}점 (빨강)'),
-            ((df_soxx['top_total_score_sum'] >= th_o) & (df_soxx['top_total_score_sum'] < th_y), '#EF6C00', 'rgba(239, 108, 0, 1.0)', f'2단계: {th_o}~{th_y-1}점 (주황)'),
-            ((df_soxx['top_total_score_sum'] >= th_y) & (df_soxx['top_total_score_sum'] < th_g), '#FBC02D', 'rgba(251, 192, 45, 1.0)', f'3단계: {th_y}~{th_g-1}점 (노랑)'),
-            ((df_soxx['top_total_score_sum'] >= th_g) & (df_soxx['top_total_score_sum'] < th_s), '#4CAF50', 'rgba(76, 175, 80, 1.0)', f'4단계: {th_g}~{th_s-1}점 (초록)'),
-            ((df_soxx['top_total_score_sum'] >= th_s) & (df_soxx['top_total_score_sum'] < th_n), '#81D4FA', 'rgba(129, 212, 250, 1.0)', f'5단계: {th_s}~{th_n-1}점 (하늘)'),
-            ((df_soxx['top_total_score_sum'] >= th_n) & (df_soxx['top_total_score_sum'] < th_p), '#283593', 'rgba(40, 53, 147, 1.0)', f'6단계: {th_n}~{th_p-1}점 (남색)'),
-            ((df_soxx['top_total_score_sum'] >= th_p), '#9C27B0', 'rgba(156, 39, 176, 1.0)', f'7단계: {th_p}점 이상 (보라)'),
-        ]
-
-        sig_dates_t2 = df_soxx[df_soxx['top_total_score_sum'] >= th_r].index.sort_values(ascending=False)[:100]
-        if len(sig_dates_t2) > 0:
-            dates_row_t2 = []
-            scores_row_t2 = []
-            for dt in sig_dates_t2:
-                sc_v = int(df_soxx.loc[dt, 'top_total_score_sum'])
-                if sc_v >= th_p: bg_col = '#9C27B0'
-                elif sc_v >= th_n: bg_col = '#283593'
-                elif sc_v >= th_s: bg_col = '#81D4FA'
-                elif sc_v >= th_g: bg_col = '#4CAF50'
-                elif sc_v >= th_y: bg_col = '#FBC02D'
-                elif sc_v >= th_o: bg_col = '#EF6C00'
-                else: bg_col = '#D50000'
-                dates_row_t2.append(f"<td style='background:{bg_col};color:white;font-weight:bold;{TD_SIG_T7}'>{fmt_date_kor(dt)}</td>")
-                scores_row_t2.append(f"<td style='color:{bg_col};font-weight:bold;{TD_SIG_T7}'>{sc_v}점</td>")
-
-            table_html_t2 = f"""
-            <div style='margin-bottom:0.2rem;'>
-            <span style='font-size:0.72rem;color:#aaa;font-weight:600;'>📌 7대 고점 지표 합산 점수(1~49점) 신호 (최근 100개)</span>
-            <div style='overflow-x:auto;margin-top:3px;'>
-            <table style='border-collapse:collapse;font-size:0.55rem;text-align:center;'>
-            <tbody>
-            <tr><th style='{TH_SIG_T7}'>날짜</th>{"".join(dates_row_t2)}</tr>
-            <tr><th style='{TH_SIG_T7}'>점수</th>{"".join(scores_row_t2)}</tr>
-            </tbody>
-            </table></div></div>
-            """
-            st.markdown(table_html_t2, unsafe_allow_html=True)
-
-        fig_s = make_subplots(specs=[[{"secondary_y": True}]])
-        add_ma_lines_to_chart(fig_s, df_test, 'SOXX', hd, secondary_y=False)
-        fig_s.add_trace(go.Scatter(
-            x=hd, y=df_test['SOXX'], name=target_asset, mode='lines+markers',
-            line=dict(color='rgba(0, 0, 0, 0.5)', width=3),
-            marker=dict(symbol='circle', color='white', size=2.25, line=dict(color='black', width=0.375)),
-            hovertemplate=f'{target_asset}: %{{y:.2f}}<extra></extra>'
-        ), secondary_y=False)
-
-        for cond_s, hex_s, rgba_s, lbl_s in score_color_map_top:
-            fig_s.add_trace(go.Bar(
-                x=hd, y=np.where(cond_s, bg_height, np.nan),
-                name=lbl_s, marker_color=rgba_s, showlegend=False,
-                marker_line_width=0.5, marker_line_color='white',
-                hovertemplate=get_color_hover(rgba_s, cond_s)
-            ), secondary_y=False)
-
-        fig_s.update_layout(
-            **COMMON_LAYOUT,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
-            showlegend=False,
-            barmode='overlay',
-            bargap=0
-        )
-        fig_s.update_xaxes(type='category', range=[start_idx, end_idx], **crosshair_xaxis())
-        fig_s.update_yaxes(range=[qmin * 0.95, qmax * 1.05], **crosshair_yaxis(), secondary_y=False)
-        fig_s.update_yaxes(**crosshair_yaxis(showticklabels=False), secondary_y=True)
-        fig_s.update_xaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_s.update_yaxes(showline=True, linewidth=1, linecolor='black', mirror=True)
-        fig_s.update_annotations(font_size=10, yshift=8, yanchor='bottom')
-        st.plotly_chart(fig_s, use_container_width=True, config=COMMON_CONFIG, key="tab_test_top_score_chart_v480_soxx")
-
-        conds_dict_s = {
-            f"**[빨강] 1단계 ({th_r}~{th_o-1}점)**": ((df_soxx['top_total_score_sum'] >= th_r) & (df_soxx['top_total_score_sum'] < th_o), f"합산 점수 {th_r}~{th_o-1}점 (단독 감지)"),
-            f"**[주황] 2단계 ({th_o}~{th_y-1}점)**": ((df_soxx['top_total_score_sum'] >= th_o) & (df_soxx['top_total_score_sum'] < th_y), f"합산 점수 {th_o}~{th_y-1}점 (단독 감지)"),
-            f"**[노랑] 3단계 ({th_y}~{th_g-1}점)**": ((df_soxx['top_total_score_sum'] >= th_y) & (df_soxx['top_total_score_sum'] < th_g), f"합산 점수 {th_y}~{th_g-1}점 (단독 감지)"),
-            f"**[초록] 4단계 ({th_g}~{th_s-1}점)**": ((df_soxx['top_total_score_sum'] >= th_g) & (df_soxx['top_total_score_sum'] < th_s), f"합산 점수 {th_g}~{th_s-1}점 (단독 감지)"),
-            f"**[하늘] 5단계 ({th_s}~{th_n-1}점)**": ((df_soxx['top_total_score_sum'] >= th_s) & (df_soxx['top_total_score_sum'] < th_n), f"합산 점수 {th_s}~{th_n-1}점 (단독 감지)"),
-            f"**[남색] 6단계 ({th_n}~{th_p-1}점)**": ((df_soxx['top_total_score_sum'] >= th_n) & (df_soxx['top_total_score_sum'] < th_p), f"합산 점수 {th_n}~{th_p-1}점 (단독 감지)"),
-            f"**[보라] 7단계 ({th_p}점 이상)**": ((df_soxx['top_total_score_sum'] >= th_p), f"합산 점수 {th_p}점 이상 (단독 감지)"),
-            f"**점수합 종합 감지 ({th_r}점 이상)**": ((df_soxx['top_total_score_sum'] >= th_r), f"합산 점수 {th_r}점 이상 (1단계 이상)"),
-            f"**점수합 강력 감지 ({th_s}점 이상)**": ((df_soxx['top_total_score_sum'] >= th_s), f"합산 점수 {th_s}점 이상 (5~7단계)"),
-        }
-        stats_df_s = calculate_top_stats(df_soxx, target_asset, conds_dict_s)
-        render_stats_table(stats_df_s, f"2번 차트: 7대 고점 지표 점수합 검증결과 ({target_asset} 고점 대비 실시간 자동 업데이트)", target_type="고점")
 
 
 target_asset = "SOXX" if selected_country == "SOXX" else "QQQ"
@@ -13132,11 +6937,128 @@ if selected_country == "모니터링":
 # [KR_DISABLED]         render_top_kr()
 # [KR_DISABLED]     st.stop()
 
-elif selected_country == "미국":
-    main_tabs = main_ui.tabs(["QQQ 저점", "QQQ 고점", "SOXX 저점", "SOXX 고점", "감마풋콜"])
-    
-    # ── [미국 1] QQQ 저점 ──
+def _render_org_test_tab(df_asset, asset_col, suite, target_type, key_prefix):
+    """
+    지표정리테스트 하위 테스트 탭 (Requirements 2, 3, 4, 5, 6):
+    - 4개 설명탭 완전 삭제 & '세부지표 개별 차트 전체 보기' 펼치기 단추 완전 삭제
+    - 36개 정예 실데이터 로그스케일 세부지표 합산 점수 (총 252점 만점)
+    - 상단 감지신호표 + 중단 단일 차트(거래량 막대 포함) + 하단 로그 스윙반전 검증결과표
+    """
+    sub_indicators, score36_summary = suite[0], suite[1]
+    num_rows = len(sub_indicators)
+    max_total_pts = num_rows * 7
+    hd_all, start_i, x_range, y_range, bar_h = _get_period_slice_and_y(df_asset, asset_col)
+
+    sc_arr = score36_summary["score_arr"]
+    st_arr = score36_summary["stage_arr"]
+
+    # 1) 상단 색깔 감지신호표 (최근 100개)
+    _render_7stage_signal_table(
+        df_asset, sc_arr, st_arr,
+        f"📊 {asset_col} {num_rows}개 정예 세부지표 점수합산({max_total_pts}점 만점) {target_type} 신호 (최근 100개)",
+        row_label="점수", fmt_fn=lambda v: f"{int(round(v))}점",
+    )
+
+    # 2) 36개 정예 세부지표 점수합산 단일 차트 (거래량 0~19% · 감지막대 20~100% · 점수선 20~50% 고정)
+    fig_sc = make_subplots(
+        rows=1, cols=1,
+        subplot_titles=(f"{asset_col} {target_type} {num_rows}개 세부지표 점수합산 ({max_total_pts}점 만점)",),
+        specs=[[{"secondary_y": True}]],
+    )
+    add_ma_lines_to_chart(fig_sc, df_asset, asset_col, hd_all, row=1, col=1, secondary_y=False)
+    fig_sc.add_trace(
+        go.Scatter(
+            x=hd_all, y=df_asset[asset_col], name=asset_col, mode="lines+markers",
+            line=dict(color="rgba(0, 0, 0, 0.5)", width=2),
+            marker=dict(symbol="circle", color="white", size=1.5, line=dict(color="black", width=0.25)),
+            showlegend=False, hovertemplate=f"{asset_col}: %{{y:.2f}}<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig_sc.add_trace(
+        go.Scatter(
+            x=hd_all, y=score36_summary["score_series"], name=f"{num_rows}개 점수합",
+            line=dict(color="rgba(255, 0, 0, 0.7)", width=0.7),
+            showlegend=False, hovertemplate=f"{num_rows}개 점수합: %{{y:.0f}}점<extra></extra>",
+        ),
+        row=1, col=1, secondary_y=True,
+    )
+    fig_sc.add_trace(
+        go.Scatter(
+            x=[hd_all[0], hd_all[-1]], y=[score36_summary["th_ref_1"], score36_summary["th_ref_1"]],
+            name="1단계 기준선", mode="lines", line=dict(color="gray", width=0.7, dash="dash"),
+            showlegend=False, hoverinfo="skip",
+        ),
+        row=1, col=1, secondary_y=True,
+    )
+    fig_sc.add_trace(
+        go.Scatter(
+            x=[hd_all[0], hd_all[-1]], y=[score36_summary["th_ref_5"], score36_summary["th_ref_5"]],
+            name="5단계 강력선", mode="lines", line=dict(color="gray", width=0.7, dash="dash"),
+            showlegend=False, hoverinfo="skip",
+        ),
+        row=1, col=1, secondary_y=True,
+    )
+
+    lo_sc, hi_sc = _slice_bounds([score36_summary["score_series"]], start_i, floor_val=0.0, ceil_val=max(50.0, float(score36_summary["th_ref_5"]) * 1.15), pad_pct=0.05)
+    y2_sc = qe.compute_pinned_band_axis(lo_sc, min(float(max_total_pts), hi_sc), frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    _finalize_standard_chart(
+        fig_sc, df_asset, hd_all, asset_col, start_i, x_range, y_range,
+        y2_band=y2_sc, stage_conds=score36_summary["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+    )
+    st.plotly_chart(fig_sc, use_container_width=True, config=COMMON_CONFIG, key=f"{key_prefix}_score{num_rows}_chart_v2")
+
+    # 3) 하단 검증결과표
+    st.markdown("<div style='margin-top:2px;'></div>", unsafe_allow_html=True)
+    render_stats_table(
+        score36_summary["stats_list"],
+        f"{num_rows}개 정예 세부지표 점수합산 검증결과 (2020.01 ~ 현재 {asset_col} 로그 스윙반전 {target_type} 기준)",
+        target_type=target_type,
+    )
+
+    # 4) 탭 최하단: 36개 세부지표 이름·조건식·단계별 임계값 통합표 (숨김 처리)
+    mode_org = "bottom" if target_type == "저점" else "top"
+    rows_36 = [
+        _build_cat_summary_row("합산", f"{asset_col} {target_type} {num_rows}개 정예 세부지표 총합 (만점 {max_total_pts}점)", f"{num_rows}개 세부지표 단계점수(각 0~7점) 총합", score36_summary["thresholds"], is_int=True)
+    ] + [
+        {"id": f"#{s['no']:02d}", "name": s["name"], "formula": s["formula"], "ths_7": _format_sub_thresholds(s, mode_org)}
+        for s in sub_indicators
+    ]
+    _render_indicator_spec_expander(
+        f"{asset_col} {target_type} {num_rows}개 정예 세부지표 이름·조건식·단계별 임계값 전체 보기",
+        rows_36,
+        _get_ma_filter_desc(asset_col, mode_org),
+    )
+
+
+def render_indicator_test_and_desc_us():
+    """Requirement 2: 4개의 하위 설명탭 모두 삭제 -> 4개 테스트탭만 표시."""
+    org_sub_tabs = st.tabs([
+        "QQQ저점테스트",
+        "QQQ고점테스트",
+        "SOXX저점테스트",
+        "SOXX고점테스트",
+    ])
+    with org_sub_tabs[0]:
+        _render_org_test_tab(df, "QQQ", SUITE_QQQ_BOT, "저점", "tab_org_qqq_bottom")
+    with org_sub_tabs[1]:
+        _render_org_test_tab(df, "QQQ", SUITE_QQQ_TOP, "고점", "tab_org_qqq_top")
+    with org_sub_tabs[2]:
+        _render_org_test_tab(df_soxx, "SOXX", SUITE_SOXX_BOT, "저점", "tab_org_soxx_bottom")
+    with org_sub_tabs[3]:
+        _render_org_test_tab(df_soxx, "SOXX", SUITE_SOXX_TOP, "고점", "tab_org_soxx_top")
+
+
+
+if selected_country == "미국":
+    main_tabs = main_ui.tabs(["지표정리테스트", "QQQ 저점", "QQQ 고점", "SOXX 저점", "SOXX 고점", "감마풋콜"])
+
+    # ── [미국 0] 지표정리테스트 (QQQ저점/고점 · SOXX저점/고점 테스트 및 설명, 각 78개 대칭 세부지표) ──
     with main_tabs[0]:
+        render_indicator_test_and_desc_us()
+
+    # ── [미국 1] QQQ 저점 ──
+    with main_tabs[1]:
         bottom_sub_tabs_us = st.tabs(['7대지표', '공탐변동', '슬로프합', '기울기합', '다중지표', '통합지표'])
         with bottom_sub_tabs_us[0]:
             render_bottom_test_us()
@@ -13152,11 +7074,11 @@ elif selected_country == "미국":
             render_bottom_unified_us()
             
     # ── [미국 2] QQQ 고점 ──
-    with main_tabs[1]:
+    with main_tabs[2]:
         render_top_us()
         
     # ── [미국 3] SOXX 저점 ──
-    with main_tabs[2]:
+    with main_tabs[3]:
         bottom_sub_tabs_soxx = st.tabs(['7대지표', '공탐변동', '슬로프합', '기울기합', '다중지표', '통합지표'])
         with bottom_sub_tabs_soxx[0]:
             render_bottom_test_soxx()
@@ -13172,11 +7094,11 @@ elif selected_country == "미국":
             render_bottom_unified_soxx()
 
     # ── [미국 4] SOXX 고점 ──
-    with main_tabs[3]:
+    with main_tabs[4]:
         render_top_soxx()
         
     # ── [미국 5] 감마풋콜 ──
-    with main_tabs[4]:
+    with main_tabs[5]:
         render_gamma_us()
         
     st.stop()
