@@ -1534,7 +1534,7 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
     - Uses Plotly `shapes` (`type="rect"`, `layer="below"`, `yref="{ref_y} domain"`, `y0=0.20`, `y1=1.00`)
       so bars render in SVG's back-most `.layer-below`, completely behind every trace and immune to price Y-axis zoom/pan!
     - Styling: fill alpha `0.60` (original Rule 6 fill transparency restored) embedded inside `fillcolor`, with shape `opacity=1.0`
-      so `line=dict(color="black", width=0.5)` preserves its original 100% opaque crisp border!
+      so `line=dict(color="rgba(0, 0, 0, 0.3)", width=0.5)` has exact independent alpha 0.3!
     - Adds zero-opacity hover carrier traces on a hidden overlay axis so `x unified` hover still shows stage alerts!
     """
     primary_pairs, next_y = _get_primary_axes_info(fig)
@@ -1566,7 +1566,7 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
                         y1=float(top_frac),
                         fillcolor=fill_rgba,
                         opacity=1.0,
-                        line=dict(color="black", width=0.5),
+                        line=dict(color="rgba(0, 0, 0, 0.3)", width=0.5),
                         layer="below",
                     )
                 )
