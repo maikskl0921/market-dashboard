@@ -933,33 +933,71 @@ st.markdown("""
         fill: #FFFFFF !important;
     }
 
-    /* 8. 모바일(갤럭시 S26+ 등) 화면 폭 최대화 */
+    /* 8. 모바일(갤럭시 S26+ 등) 화면 폭 최대화 및 1·2단 탭 초압축 */
     @media (max-width: 768px) {
         .block-container, section.main .block-container, div[data-testid="stMainBlockContainer"] {
-            padding-top: 0.08rem !important;
+            padding-top: 0.05rem !important;
             padding-left: 0.25rem !important;
             padding-right: 0.25rem !important;
         }
+        div[data-testid="stVerticalBlock"] {
+            gap: 0.05rem !important;
+        }
         div[data-testid="stTabs"] [data-baseweb="tab-list"] {
             gap: 4px !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            min-height: 17px !important;
+            height: 17px !important;
         }
-        div[data-testid="stTabs"] [data-baseweb="tab-list"] button[role="tab"] {
-            padding: 1px 4px !important;
-            min-height: 22px !important;
-            height: 22px !important;
+        div[data-testid="stTabs"] [data-baseweb="tab-list"] button[role="tab"],
+        div[data-testid="stTabs"] button[data-testid="stTab"] {
+            padding: 0px 3px !important;
+            margin: 0 !important;
+            min-height: 17px !important;
+            height: 17px !important;
+            line-height: 1.0 !important;
+            font-size: 0.58rem !important;
         }
-        div[data-testid="stTabs"] [data-baseweb="tab-list"] button[role="tab"] p {
-            font-size: 0.68rem !important;
+        div[data-testid="stTabs"] [data-baseweb="tab-list"] button[role="tab"] *,
+        div[data-testid="stTabs"] button[data-testid="stTab"] p {
+            font-size: 0.58rem !important;
+            line-height: 1.0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            letter-spacing: -0.02em !important;
+        }
+        div[data-testid="stTabs"] [data-baseweb="tab-highlight"],
+        div[data-testid="stTabs"] [data-baseweb="tab-border"] {
+            height: 1px !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+        div[data-testid="stTabs"] [data-baseweb="tab-panel"],
+        div[data-testid="stTabs"] [role="tabpanel"] {
+            padding-top: 0px !important;
+            padding-bottom: 0px !important;
+            margin-top: 0px !important;
+        }
+        div[data-testid="stTabs"] [role="tabpanel"] div[data-testid="stVerticalBlock"] {
+            gap: 0.04rem !important;
+        }
+        button[data-testid="stTabsScrollLeft"],
+        button[data-testid="stTabsScrollRight"] {
+            height: 17px !important;
+            min-height: 17px !important;
+            width: 16px !important;
+            padding: 0 !important;
         }
         div[data-testid="stRadio"] > div[role="radiogroup"] {
             gap: 2px !important;
         }
         div[data-testid="stRadio"] label {
-            padding: 1px 3px !important;
-            min-height: 19px !important;
+            padding: 0px 3px !important;
+            min-height: 17px !important;
         }
         div[data-testid="stRadio"] label p {
-            font-size: 0.68rem !important;
+            font-size: 0.62rem !important;
         }
     }
 </style>
