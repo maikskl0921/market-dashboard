@@ -9,6 +9,7 @@ Unified Real-Data Log-Scale Quantitative Engine for QQQ & SOXX Top/Bottom Dashbo
 
 import io
 import os
+import re
 import gzip
 import time
 import pickle
@@ -1458,9 +1459,9 @@ def compute_unified_slope_curve(df_src, prefix="LogRet_"):
     return pd.concat(parts, axis=1).mean(axis=1)
 
 
-def compute_pinned_band_axis(v_min, v_max, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False, suffix=""):
+def compute_pinned_band_axis(v_min, v_max, frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=False, suffix=""):
     """
-    Pin a secondary Y-axis strictly inside vertical screen fraction [frac_lo, frac_hi] (default 20%~50%),
+    Pin a secondary Y-axis strictly inside vertical screen fraction [frac_lo, frac_hi] (default 20%~70%),
     locked via fixedrange=True so panning/zooming the price Y-axis NEVER shifts the indicator band.
     Also sets clean tickvals strictly inside [v_min, v_max] so right-axis labels stay crisp & meaningful.
     """
@@ -1529,9 +1530,12 @@ def _get_primary_axes_info(fig):
 
 def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, base_frac=0.20, top_frac=1.00):
     """
-    Draw 7-stage colored detection bars on their OWN dedicated invisible overlaid Y-axis
-    spanning strictly [base_frac, top_frac] (default 20%~100%, fixedrange=True),
-    achieving 0% overlap with bottom volume bars (0~19%) and complete immunity to price Y-axis zoom/pan!
+    Draw 7-stage colored detection bars STRICTLY BEHIND all other chart traces (price, MAs, secondary lines, volume):
+    - Uses Plotly `shapes` (`type="rect"`, `layer="below"`, `yref="{ref_y} domain"`, `y0=0.20`, `y1=1.00`)
+      so bars render in SVG's back-most `.layer-below`, completely behind every trace and immune to price Y-axis zoom/pan!
+    - Styling: fill alpha `0.60` (original Rule 6 fill transparency restored) embedded inside `fillcolor`, with shape `opacity=1.0`
+      so `line=dict(color="black", width=0.5)` preserves its original 100% opaque crisp border!
+    - Adds zero-opacity hover carrier traces on a hidden overlay axis so `x unified` hover still shows stage alerts!
     """
     primary_pairs, next_y = _get_primary_axes_info(fig)
     row_idx = max(0, min(len(primary_pairs) - 1, int(row) - 1))
@@ -1539,34 +1543,52 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
 
     det_y_short = f"y{next_y}"
     det_y_key = f"yaxis{next_y}"
-    bar_h = float(top_frac) - float(base_frac)
+    y_domain_ref = f"{ref_y} domain"
 
+    new_shapes = []
     added_any = False
     for cond_arr, bar_rgba, _hex, lbl in stage_conds:
         idx_d = np.flatnonzero(cond_arr)
         if len(idx_d) > 0:
             added_any = True
+            s_rgba = str(bar_rgba)
+            fill_rgba = re.sub(r",\s*[0-9.]+\s*\)$", ", 0.60)", s_rgba) if s_rgba.startswith("rgba(") else s_rgba
+            for i_pos in idx_d:
+                fi = float(i_pos)
+                new_shapes.append(
+                    dict(
+                        type="rect",
+                        xref=ref_x,
+                        yref=y_domain_ref,
+                        x0=fi - 0.5,
+                        x1=fi + 0.5,
+                        y0=float(base_frac),
+                        y1=float(top_frac),
+                        fillcolor=fill_rgba,
+                        opacity=1.0,
+                        line=dict(color="black", width=0.5),
+                        layer="below",
+                    )
+                )
+            # Invisible hover carrier so x-unified tooltip still reports the exact stage color
             fig.add_trace(
-                go.Bar(
+                go.Scatter(
                     x=[hd_dates[i] for i in idx_d],
-                    y=[bar_h] * len(idx_d),
-                    base=[base_frac] * len(idx_d),
-                    width=1.0,
+                    y=[0.60] * len(idx_d),
+                    mode="markers",
                     name=lbl,
                     xaxis=ref_x,
                     yaxis=det_y_short,
-                    marker_color=bar_rgba,
-                    opacity=0.60,
-                    marker_line_width=0.5,
-                    marker_line_color="white",
+                    marker=dict(size=0.1, color=bar_rgba, opacity=0.0),
                     showlegend=False,
                     hovertemplate=hover_fn(bar_rgba, cond_arr),
                 )
             )
 
     if added_any:
+        existing_shapes = list(fig.layout.shapes) if fig.layout.shapes else []
         fig.update_layout(
-            barmode="overlay",
+            shapes=existing_shapes + new_shapes,
             **{
                 det_y_key: dict(
                     overlaying=ref_y,
@@ -1582,11 +1604,11 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
         )
 
 
-def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_idx=0, max_frac=0.19):
+def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_idx=0, max_frac=0.10):
     """
     Universal Plotly Volume Bar overlay helper:
-    - Draws real share Volume bars (`rgba(0, 0, 0, 0.40)`, white 0.5px border) on a dedicated invisible
-      overlaid Y-axis pinned strictly to bottom 0~19% (`range=[0, v_max / 0.19]`, `fixedrange=True`),
+    - Draws real share Volume bars (`rgba(0, 0, 0, 0.20)`, white 0.5px border) on a dedicated invisible
+      overlaid Y-axis pinned strictly to bottom 0~10% (`range=[0, v_max / 0.10]`, `fixedrange=True`),
       completely separated from 20~100% detection bars above!
     """
     if df_source is None or len(df_source) == 0:
@@ -1615,7 +1637,7 @@ def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_id
                 name="거래량",
                 xaxis=ref_x,
                 yaxis=vol_y_short,
-                marker_color="rgba(0, 0, 0, 0.40)",
+                marker_color="rgba(0, 0, 0, 0.20)",
                 marker_line_width=0.5,
                 marker_line_color="white",
                 showlegend=False,
