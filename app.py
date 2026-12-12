@@ -751,35 +751,53 @@ st.markdown("""
         column-gap: 0.15rem !important;
     }
 
-    /* 3. 라디오 버튼 (미국/모니터링 · 1M~48M) 본문 글씨 크기 통일 및 높이 최소화 */
+    /* 3. 단일 1행 라디오 바 (미국 · 모니터링 | 3M · 12M · 24M · 48M) 줄바꿈 방지 및 높이 최소화 */
+    .st-key-top_nav_bar,
+    .st-key-top_nav_bar > div:not([data-testid="stElementContainer"]) {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        overflow-x: auto !important;
+        align-items: center !important;
+        gap: 4px !important;
+    }
+    .st-key-top_nav_bar div[data-testid="stElementContainer"],
+    div[data-testid="stElementContainer"]:has(div[data-testid="stRadio"]) {
+        width: auto !important;
+        flex: 0 0 auto !important;
+    }
     div[data-testid="stRadio"] {
         margin: 0 !important;
         padding: 0 !important;
+        width: auto !important;
     }
     div[data-testid="stRadio"] > div[role="radiogroup"] {
-        gap: 4px !important;
+        gap: 3px !important;
         row-gap: 0px !important;
+        flex-wrap: nowrap !important;
         align-items: center !important;
         min-height: 20px !important;
     }
     div[data-testid="stRadio"] label {
-        padding: 1px 4px !important;
+        padding: 1px 3px !important;
         margin: 0 !important;
         min-height: 20px !important;
         line-height: 1.1 !important;
         align-items: center !important;
+        white-space: nowrap !important;
     }
     div[data-testid="stRadio"] label > div:first-child {
-        width: 13px !important;
-        height: 13px !important;
-        min-width: 13px !important;
-        margin-right: 3px !important;
+        width: 12px !important;
+        height: 12px !important;
+        min-width: 12px !important;
+        margin-right: 2px !important;
     }
     div[data-testid="stRadio"] label div[data-testid="stMarkdownContainer"] p,
     div[data-testid="stRadio"] label p {
         font-size: 0.70rem !important;
         line-height: 1.1 !important;
         margin: 0 !important;
+        white-space: nowrap !important;
     }
 
     /* 4. 대분류 / 소분류 탭 초압축 (본문 글씨와 동일한 0.70rem, 높이 24px 고정) */
@@ -861,9 +879,12 @@ st.markdown("""
         top: auto !important;
         bottom: 2px !important;
         left: 0px !important;
-        right: 4px !important;
+        right: calc(6% + 60px) !important;
         width: auto !important;
         height: 22px !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        box-sizing: border-box !important;
         display: flex !important;
         justify-content: flex-end !important;
         align-items: center !important;
@@ -877,12 +898,17 @@ st.markdown("""
         right: auto !important;
         display: inline-flex !important;
         align-items: center !important;
-        opacity: 1 !important;
+        opacity: 0.50 !important;
         visibility: visible !important;
         pointer-events: auto !important;
-        background: rgba(75, 75, 75, 0.85) !important;
+        background: rgba(75, 75, 75, 0.45) !important;
         border-radius: 4px !important;
         padding: 1px 4px !important;
+        transition: opacity 0.15s ease !important;
+    }
+    .js-plotly-plot .plotly .modebar:hover,
+    .js-plotly-plot .plotly .modebar:active {
+        opacity: 0.90 !important;
     }
     .js-plotly-plot .plotly .modebar-group {
         display: inline-flex !important;
@@ -941,14 +967,18 @@ st.markdown("""
 
 main_ui = st.container(gap=None)
 
-# Global Selectors (refresh 버튼 삭제 -> 브라우저 새로고침 5분 증분캐시, 종목출입 업데이트는 모니터링>기관동향 내부로 이동)
-with main_ui:
-    if 'selected_country' not in st.session_state or st.session_state.selected_country in ["세부", "QQQ", "SOXX", "한국", "요약"]:
-        st.session_state.selected_country = "미국"
+# Global Selectors: 단일 1행 통합 배치 (미국 · 모니터링 · 3M · 12M · 24M · 48M / 1M·6M 제거)
+if 'selected_country' not in st.session_state or st.session_state.selected_country in ["세부", "QQQ", "SOXX", "한국", "요약"]:
+    st.session_state.selected_country = "미국"
+country_options = ["미국", "모니터링"]
+if st.session_state.selected_country not in country_options:
+    st.session_state.selected_country = "미국"
 
-    country_options = ["미국", "모니터링"]
-    if st.session_state.selected_country not in country_options:
-        st.session_state.selected_country = "미국"
+period_options = ["3M", "12M", "24M", "48M"]
+if st.session_state.get("period_radio_v400") not in period_options:
+    st.session_state["period_radio_v400"] = "12M"
+
+with main_ui.container(key="top_nav_bar", horizontal=True, gap=None):
     selected_country = st.radio(
         "Country",
         options=country_options,
@@ -961,8 +991,8 @@ with main_ui:
 
     selected_period = st.radio(
         "Period",
-        options=["1M", "3M", "6M", "12M", "24M", "48M"],
-        index=3, # "12M" 기본값 (사이트 최초 접속시 기본값 12M)
+        options=period_options,
+        index=period_options.index(st.session_state["period_radio_v400"]),
         horizontal=True,
         label_visibility="collapsed",
         key="period_radio_v400"
@@ -972,9 +1002,7 @@ active_period_days = None
 if selected_period == "48M": active_period_days = 1460
 elif selected_period == "24M": active_period_days = 730
 elif selected_period == "12M": active_period_days = 365
-elif selected_period == "6M": active_period_days = 182
 elif selected_period == "3M": active_period_days = 91
-elif selected_period == "1M": active_period_days = 30
 
 # 고충격 역사적 사건 데이터베이스 기본 템플릿 (배포 서버 환경 대응)
 DEFAULT_HISTORICAL_EVENTS = [
@@ -3402,7 +3430,7 @@ def _slice_bounds(series_list, start_i, floor_val=None, ceil_val=None, pad_pct=0
 
 def _finalize_standard_chart(
     fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
-    y2_range=None, y2_band=None, stage_conds=None, y2_ticks=True, height=480, t_margin=24
+    y2_range=None, y2_band=None, stage_conds=None, y2_ticks=True, height=640, t_margin=24
 ):
     layout_cfg = COMMON_LAYOUT.copy()
     layout_cfg.pop("shapes", None)
@@ -3429,11 +3457,11 @@ def _finalize_standard_chart(
     fig.update_xaxes(showline=True, linewidth=1, linecolor="black", mirror=True)
     fig.update_yaxes(showline=True, linewidth=1, linecolor="black", mirror=True)
     fig.update_annotations(font_size=10, yshift=6, yanchor="bottom")
-    # Layer 2 (20~100%): Detection bars on dedicated invisible overlay Y-axis (0% overlap with Volume!)
+    # Layer 0 (20~100%, back-most layer="below"): Detection bars strictly behind ALL other traces
     if stage_conds:
         qe.add_detection_bars_to_chart(fig, hd_all, stage_conds, get_color_hover, row=1, base_frac=0.20, top_frac=1.00)
-    # Layer 1 (0~19%): Semi-transparent black Volume bars pinned at bottom 0~19%
-    qe.add_volume_bars_to_chart(fig, df_src, hd_all, asset_col=asset_col, start_idx=start_i, max_frac=0.19)
+    # Layer 1 (0~10%): Semi-transparent black Volume bars pinned at bottom 0~10%
+    qe.add_volume_bars_to_chart(fig, df_src, hd_all, asset_col=asset_col, start_idx=start_i, max_frac=0.10)
 
 
 def _format_sub_thresholds(sub, mode):
@@ -3568,10 +3596,10 @@ def _render_unified_7cat_score_tab(df_src, asset_col, mode, suite, chart_key):
     )
 
     lo2, hi2 = _slice_bounds([sc7["score_series"]], start_i, floor_val=0.0, ceil_val=max(20.0, float(sc7["thresholds"][4]) * 1.15), pad_pct=0.05)
-    y2_band = qe.compute_pinned_band_axis(lo2, min(50.0, hi2), frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    y2_band = qe.compute_pinned_band_axis(lo2, min(50.0, hi2), frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=True)
     _finalize_standard_chart(
         fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
-        y2_band=y2_band, stage_conds=sc7["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+        y2_band=y2_band, stage_conds=sc7["stage_conds"], y2_ticks=True, height=640, t_margin=24,
     )
     st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
 
@@ -3718,10 +3746,10 @@ def _render_unified_panic_tab(df_src, asset_col, mode, suite, chart_key, show_cr
     fig.add_trace(go.Scatter(x=hd_all, y=df_src['(FGI-VIX)/5'], name='(FGI-VIX)/5', line=dict(color='rgba(0, 128, 0, 0.7)', width=0.7), showlegend=False, hovertemplate='(FGI-VIX)/5: %{y:.2f}<extra></extra>'), row=1, col=1, secondary_y=True)
 
     lo2, hi2 = _slice_bounds([df_src['VIX'], df_src['FearGreedIndex'], df_src['(FGI-VIX)/5']], start_i, floor_val=-10.0, ceil_val=90.0, pad_pct=0.05)
-    y2_band = qe.compute_pinned_band_axis(lo2, hi2, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    y2_band = qe.compute_pinned_band_axis(lo2, hi2, frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=True)
     _finalize_standard_chart(
         fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
-        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=640, t_margin=24,
     )
     st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
 
@@ -3791,12 +3819,11 @@ def _render_unified_slope_or_angle_tab(df_src, asset_col, mode, suite, cat_key, 
         row=1, col=1, secondary_y=True,
     )
     fig.add_hline(y=0.0, line_dash="dash", line_color="gray", line_width=0.7, secondary_y=True)
-
     lo2, hi2 = _slice_bounds([unified_curve], start_i, floor_val=-2.0, ceil_val=2.0, pad_pct=0.08)
-    y2_band = qe.compute_pinned_band_axis(lo2, hi2, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False, suffix="%")
+    y2_band = qe.compute_pinned_band_axis(lo2, hi2, frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=False, suffix="%")
     _finalize_standard_chart(
         fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
-        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=640, t_margin=24,
     )
     st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
 
@@ -3860,10 +3887,10 @@ def _render_unified_multi_tab(df_src, asset_col, mode, suite, chart_key):
     )
 
     lo2, hi2 = _slice_bounds([cat["raw_series"]], start_i, floor_val=0.0, ceil_val=max(25.0, float(cat["thresholds"][4]) * 1.15), pad_pct=0.05)
-    y2_band = qe.compute_pinned_band_axis(lo2, min(98.0, hi2), frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    y2_band = qe.compute_pinned_band_axis(lo2, min(98.0, hi2), frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=True)
     _finalize_standard_chart(
         fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
-        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=640, t_margin=24,
     )
     st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
 
@@ -3927,10 +3954,10 @@ def _render_unified_combo_tab(df_src, asset_col, mode, suite, chart_key):
     )
 
     lo2, hi2 = _slice_bounds([cat["raw_series"]], start_i, floor_val=0.0, ceil_val=max(12.0, float(cat["thresholds"][4]) * 1.15), pad_pct=0.05)
-    y2_band = qe.compute_pinned_band_axis(lo2, min(28.0, hi2), frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    y2_band = qe.compute_pinned_band_axis(lo2, min(28.0, hi2), frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=True)
     _finalize_standard_chart(
         fig, df_src, hd_all, asset_col, start_i, x_range, y_range,
-        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+        y2_band=y2_band, stage_conds=cat["stage_conds"], y2_ticks=True, height=640, t_margin=24,
     )
     st.plotly_chart(fig, use_container_width=True, config=COMMON_CONFIG, key=chart_key)
 
@@ -4018,10 +4045,10 @@ def render_gamma_us():
     fig_sb.add_trace(go.Scatter(x=hd_gex, y=vix_term_10, name="VIX기간구조", line=dict(color="rgba(0, 128, 0, 0.7)", width=0.7), showlegend=False, hovertemplate="VIX기간구조(×10): %{y:.2f}<extra></extra>"), row=1, col=1, secondary_y=True)
     fig_sb.add_hline(y=0.0, line_dash="dash", line_color="gray", line_width=0.7, secondary_y=True)
     lo_sb, hi_sb = _slice_bounds([df["GEX_Z60"], df["DIX_Z60"], vix_term_10], start_i, floor_val=-2.5, ceil_val=2.5, pad_pct=0.08)
-    y2_sb = qe.compute_pinned_band_axis(lo_sb, hi_sb, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False)
+    y2_sb = qe.compute_pinned_band_axis(lo_sb, hi_sb, frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=False)
     _finalize_standard_chart(
         fig_sb, df, hd_gex, asset_col, start_i, x_range, y_range,
-        y2_band=y2_sb, stage_conds=cat_sb["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+        y2_band=y2_sb, stage_conds=cat_sb["stage_conds"], y2_ticks=True, height=640, t_margin=24,
     )
     st.plotly_chart(fig_sb, use_container_width=True, config=COMMON_CONFIG, key="single_bottom_subplots_v500")
     render_stats_table(cat_sb["stats_list"], "실제 감마·다크풀 단독 저점 지표 성능 검증 (로그 스윙반전 기준)", target_type="저점")
@@ -4051,10 +4078,10 @@ def render_gamma_us():
     fig_st.add_trace(go.Scatter(x=hd_gex, y=df["DIX_Z126"].round(3), name="DIX Z126", line=dict(color="rgba(255, 255, 0, 0.7)", width=0.7), showlegend=False, hovertemplate="DIX Z126: %{y:.2f}<extra></extra>"), row=1, col=1, secondary_y=True)
     fig_st.add_hline(y=0.0, line_dash="dash", line_color="gray", line_width=0.7, secondary_y=True)
     lo_st, hi_st = _slice_bounds([df["GEX_Z126"], df["DIX_Z126"]], start_i, floor_val=-2.5, ceil_val=2.5, pad_pct=0.08)
-    y2_st = qe.compute_pinned_band_axis(lo_st, hi_st, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False)
+    y2_st = qe.compute_pinned_band_axis(lo_st, hi_st, frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=False)
     _finalize_standard_chart(
         fig_st, df, hd_gex, asset_col, start_i, x_range, y_range,
-        y2_band=y2_st, stage_conds=cat_st["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+        y2_band=y2_st, stage_conds=cat_st["stage_conds"], y2_ticks=True, height=640, t_margin=24,
     )
     st.plotly_chart(fig_st, use_container_width=True, config=COMMON_CONFIG, key="single_top_subplots_v500")
     render_stats_table(cat_st["stats_list"], "실제 감마·다크풀 단독 고점 지표 성능 검증 (로그 스윙반전 기준)", target_type="고점")
@@ -4073,7 +4100,7 @@ def render_gamma_us():
 
     fig_hyb = make_subplots(
         rows=2, cols=1, shared_xaxes=True,
-        vertical_spacing=round(35.0 / 960.0, 4),
+        vertical_spacing=round(35.0 / 1280.0, 4),
         subplot_titles=(
             "실제 감마·다크풀·로그볼린저 혼합 저점 지표 (7단계)",
             "실제 감마·다크풀·금리압박·시장폭괴리 혼합 고점 지표 (7단계)",
@@ -4101,11 +4128,11 @@ def render_gamma_us():
             row=row_i, col=1, secondary_y=True,
         )
         lo_h, hi_h = _slice_bounds([cat_cur["raw_series"]], start_i, pad_pct=0.08)
-        y2_hyb_bands[row_i] = qe.compute_pinned_band_axis(lo_h, hi_h, frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=False)
+        y2_hyb_bands[row_i] = qe.compute_pinned_band_axis(lo_h, hi_h, frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=False)
 
     layout_h = COMMON_LAYOUT.copy()
     layout_h.pop("shapes", None)
-    fig_hyb.update_layout(**layout_h, height=960, margin=dict(l=0, r=65, t=24, b=42), showlegend=False, barmode="overlay", bargap=0)
+    fig_hyb.update_layout(**layout_h, height=1280, margin=dict(l=0, r=65, t=24, b=42), showlegend=False, barmode="overlay", bargap=0)
     for r_i in [1, 2]:
         fig_hyb.update_yaxes(range=y_range, **crosshair_yaxis(), row=r_i, col=1, secondary_y=False)
         fig_hyb.update_yaxes(**crosshair_yaxis(**y2_hyb_bands[r_i]), row=r_i, col=1, secondary_y=True)
@@ -4118,7 +4145,7 @@ def render_gamma_us():
     fig_hyb.update_annotations(font_size=10, yshift=6, yanchor="bottom")
     qe.add_detection_bars_to_chart(fig_hyb, hd_gex, cat_hb["stage_conds"], get_color_hover, row=1, base_frac=0.20, top_frac=1.00)
     qe.add_detection_bars_to_chart(fig_hyb, hd_gex, cat_ht["stage_conds"], get_color_hover, row=2, base_frac=0.20, top_frac=1.00)
-    qe.add_volume_bars_to_chart(fig_hyb, df, hd_gex, asset_col=asset_col, start_idx=start_i, max_frac=0.19)
+    qe.add_volume_bars_to_chart(fig_hyb, df, hd_gex, asset_col=asset_col, start_idx=start_i, max_frac=0.10)
     st.plotly_chart(fig_hyb, use_container_width=True, config=COMMON_CONFIG, key="hybrid_combined_subplots_v500")
 
     render_stats_table(cat_hb["stats_list"], "감마·다크풀 혼합 저점 지표 성능 검증 (로그 스윙반전 기준)", target_type="저점")
@@ -4705,8 +4732,8 @@ def render_monitoring():
         layout_update = dict(
             **COMMON_LAYOUT,
             showlegend=False,
-            height=480,
-            margin=dict(l=0, r=65, t=45, b=10),
+            height=640,
+            margin=dict(l=0, r=65, t=45, b=42),
             barmode='group',
             bargap=0,
             bargroupgap=0
@@ -5017,7 +5044,7 @@ def render_monitoring():
             fig_test2 = make_subplots(
                 rows=2, cols=1,
                 shared_xaxes=True,
-                vertical_spacing=(round(35.0 / max(480, 2 * 480), 4) if 2 > 1 else 0.0),
+                vertical_spacing=(round(35.0 / max(640, 2 * 640), 4) if 2 > 1 else 0.0),
                 subplot_titles=[
                     "📊 1. QQQ vs 변동성(VIXEQ, VIX, VIXEQ-VIX) 및 스큐(SKEW)",
                     "📊 2. 미국 11대 섹터 ETF & GLD & 버크셔B & XLP+XLE+XLV(50%:25%:25%) & 10~70일 슬로프합 저점 감지(7색)"
@@ -5206,7 +5233,7 @@ def render_monitoring():
             # 레이아웃 공통 설정 및 두 번째 Y보조축(yaxis5, yaxis6) 독립 스케일 등록
             fig_test2.update_layout(
                 **COMMON_LAYOUT,
-                height=960,
+                height=1280,
                 showlegend=False,
                 barmode='overlay',
                 yaxis5=dict(
@@ -5218,7 +5245,7 @@ def render_monitoring():
                     tickfont=dict(size=6),
                     range=[100, 180]
                 ),
-                margin=dict(l=0, r=65, t=45, b=10)
+                margin=dict(l=0, r=65, t=45, b=42)
             )
 
             # 서브플롯 제목 크기 (규칙 5 준수)
@@ -5805,7 +5832,7 @@ def render_monitoring():
         fig_mon_all = make_subplots(
             rows=4, cols=1,
             shared_xaxes=True,
-            vertical_spacing=(round(35.0 / max(480, 4 * 480), 4) if 4 > 1 else 0.0),
+            vertical_spacing=(round(35.0 / max(640, 4 * 640), 4) if 4 > 1 else 0.0),
             subplot_titles=(
                 "코스피 & 신용잔고 / 고객예탁금",
                 "코스피 & 일일거래대금 추이",
@@ -5892,7 +5919,6 @@ def render_monitoring():
         add_kospi_trace(fig_mon_all, row=3)
         raw_ratio = df_mon_plot['SEC_HYNIX_Val'] / (df_mon_plot['KOSPI_ex_SEC_HYNIX_Val'] + 1e-10)
         fig_mon_all.add_trace(go.Scatter(x=hd_mon, y=raw_ratio, name="삼닉/그외 비율", line=dict(color='rgba(213, 0, 0, 0.95)', width=0.7), connectgaps=True, hovertemplate="삼닉/그외 비율: %{y:.4f}<extra></extra>"), row=3, col=1, secondary_y=True)
-        fig_mon_all.add_shape(type="line", xref="x3 domain", yref="y6", x0=0, x1=1, y0=1.0, y1=1.0, line=dict(color="gray", width=0.7, dash="dash"), row=3, col=1)
 
         # Row 4: 투자자별 누적 순매수 + 일일 외국인 순매수 막대 병합 (일일 외국인 순매수 막대: yaxis10 독립 바인딩)
         add_kospi_trace(fig_mon_all, row=4)
@@ -5912,8 +5938,8 @@ def render_monitoring():
         # 레이아웃 통합
         fig_mon_all.update_layout(
             **COMMON_LAYOUT,
-            height=1920,
-            margin=dict(l=0, r=65, t=45, b=10),
+            height=2560,
+            margin=dict(l=0, r=65, t=45, b=42),
             showlegend=False,
             yaxis9=dict(
                 overlaying='y',
@@ -6049,7 +6075,7 @@ def render_monitoring():
         fig_breadth = make_subplots(
             rows=3, cols=1,
             shared_xaxes=True,
-            vertical_spacing=(round(35.0 / max(480, 3 * 480), 4) if 3 > 1 else 0.0),
+            vertical_spacing=(round(35.0 / max(640, 3 * 640), 4) if 3 > 1 else 0.0),
             subplot_titles=(
                 "코스피 대표 종목 등락현황 추이 (꺾은선형)",
                 "코스닥 대표 종목 등락현황 추이 (꺾은선형)",
@@ -6123,8 +6149,8 @@ def render_monitoring():
 
         fig_breadth.update_layout(
             **COMMON_LAYOUT,
-            height=1440,
-            margin=dict(l=0, r=65, t=45, b=10),
+            height=1920,
+            margin=dict(l=0, r=65, t=45, b=42),
             showlegend=False
         )
         fig_breadth.update_annotations(font_size=10, yshift=8, yanchor='bottom')
@@ -6203,7 +6229,7 @@ def render_monitoring():
             fig = make_subplots(
                 rows=3, cols=1, 
                 shared_xaxes=True, 
-                vertical_spacing=(round(35.0 / max(480, 3 * 480), 4) if 3 > 1 else 0.0),
+                vertical_spacing=(round(35.0 / max(640, 3 * 640), 4) if 3 > 1 else 0.0),
                 subplot_titles=[
                     "미국 QQQ vs 채권가격 ETF (10년물 IEF · 단기채 SHY · 장기채 TLT) & 미국 중앙 은행 기준금리", 
                     "미국 QQQ vs 국채금리 (2년물 · 10년물 · 30년물) 및 장단기금리차 (10Y-2Y)",
@@ -6400,10 +6426,10 @@ def render_monitoring():
 
             fig.update_layout(
                 **COMMON_LAYOUT,
-                height=1440,
+                height=1920,
                 showlegend=False,
                 barmode='overlay',
-                margin=dict(l=0, r=65, t=45, b=10),
+                margin=dict(l=0, r=65, t=45, b=42),
                 yaxis7=dict(
                     overlaying='y3',
                     side='right',
@@ -6695,7 +6721,7 @@ def render_monitoring():
                 total_rows = 2 + len(spot_groups)
                 fig_mem = make_subplots(
                     rows=total_rows, cols=1, 
-                    shared_xaxes=True, vertical_spacing=(round(35.0 / max(480, total_rows * 480), 4) if total_rows > 1 else 0.0),
+                    shared_xaxes=True, vertical_spacing=(round(35.0 / max(640, total_rows * 640), 4) if total_rows > 1 else 0.0),
                     subplot_titles=titles, 
                     specs=[[{"secondary_y": True}]] * total_rows
                 )
@@ -6794,8 +6820,8 @@ def render_monitoring():
     
                 fig_mem.update_layout(
                     **COMMON_LAYOUT,
-                    height=3360,
-                    margin=dict(l=0, r=65, t=30, b=10),
+                    height=4480,
+                    margin=dict(l=0, r=65, t=30, b=42),
                     showlegend=False,
                 )
                 fig_mem.update_annotations(font_size=10, yshift=8, yanchor='bottom')
@@ -6983,28 +7009,12 @@ def _render_org_test_tab(df_asset, asset_col, suite, target_type, key_prefix):
         ),
         row=1, col=1, secondary_y=True,
     )
-    fig_sc.add_trace(
-        go.Scatter(
-            x=[hd_all[0], hd_all[-1]], y=[score36_summary["th_ref_1"], score36_summary["th_ref_1"]],
-            name="1단계 기준선", mode="lines", line=dict(color="gray", width=0.7, dash="dash"),
-            showlegend=False, hoverinfo="skip",
-        ),
-        row=1, col=1, secondary_y=True,
-    )
-    fig_sc.add_trace(
-        go.Scatter(
-            x=[hd_all[0], hd_all[-1]], y=[score36_summary["th_ref_5"], score36_summary["th_ref_5"]],
-            name="5단계 강력선", mode="lines", line=dict(color="gray", width=0.7, dash="dash"),
-            showlegend=False, hoverinfo="skip",
-        ),
-        row=1, col=1, secondary_y=True,
-    )
 
     lo_sc, hi_sc = _slice_bounds([score36_summary["score_series"]], start_i, floor_val=0.0, ceil_val=max(50.0, float(score36_summary["th_ref_5"]) * 1.15), pad_pct=0.05)
-    y2_sc = qe.compute_pinned_band_axis(lo_sc, min(float(max_total_pts), hi_sc), frac_lo=0.20, frac_hi=0.50, n_ticks=4, is_int=True)
+    y2_sc = qe.compute_pinned_band_axis(lo_sc, min(float(max_total_pts), hi_sc), frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=True)
     _finalize_standard_chart(
         fig_sc, df_asset, hd_all, asset_col, start_i, x_range, y_range,
-        y2_band=y2_sc, stage_conds=score36_summary["stage_conds"], y2_ticks=True, height=480, t_margin=24,
+        y2_band=y2_sc, stage_conds=score36_summary["stage_conds"], y2_ticks=True, height=640, t_margin=24,
     )
     st.plotly_chart(fig_sc, use_container_width=True, config=COMMON_CONFIG, key=f"{key_prefix}_score{num_rows}_chart_v2")
 
