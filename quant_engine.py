@@ -186,12 +186,15 @@ def _load_cache_any(path):
 
 
 def _trim_symbol_df(sym, df_sym):
-    """Keep full OHLCV only for QQQ & SOXX; store lightweight Close-only for auxiliary 36 tickers (~90% smaller cache)."""
+    """Keep full OHLCV for QQQ & SOXX, Close+Volume for XLK (대체자산 거래량), Close-only for other aux tickers."""
     if df_sym is None or df_sym.empty:
         return pd.DataFrame()
     if sym in ("QQQ", "SOXX"):
         cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df_sym.columns]
         return df_sym[cols].copy()
+    if sym == "XLK":
+        cols = [c for c in ["Close", "Volume"] if c in df_sym.columns]
+        return df_sym[cols].copy() if cols else df_sym.copy()
     if "Close" in df_sym.columns:
         return df_sym[["Close"]].copy()
     return df_sym.copy()
@@ -364,6 +367,20 @@ def fetch_realtime_qqq_soxx(symbols=("QQQ", "SOXX"), timeout=3.5):
     return out
 
 
+def _pick_yahoo_range_for_gap(gap_days):
+    """Map calendar-day gap between cached latest date and today to a safe overlapping Yahoo v8 range."""
+    g = max(0, int(gap_days))
+    if g <= 2:
+        return "5d"
+    if g <= 20:
+        return "1mo"
+    if g <= 75:
+        return "3mo"
+    if g <= 300:
+        return "1y"
+    return "10y"
+
+
 def fetch_incremental_market_raw(
     cache_path,
     yf_symbols,
@@ -410,7 +427,10 @@ def fetch_incremental_market_raw(
     exp_close_dt = pd.to_datetime(mkt.get("expected_last_close_date", pd.Timestamp.now().normalize())).normalize()
 
     all_syms_cached = all(
-        (s in old_yf and isinstance(old_yf[s], pd.DataFrame) and len(old_yf[s]) > 200)
+        (
+            s in old_yf and isinstance(old_yf[s], pd.DataFrame) and len(old_yf[s]) > 200
+            and ("Volume" in old_yf[s].columns if s in ("QQQ", "SOXX", "XLK") else True)
+        )
         for s in yf_symbols
     )
     has_valid_base = (
@@ -423,16 +443,7 @@ def fetch_incremental_market_raw(
         last_soxx_dt = pd.to_datetime(old_yf["SOXX"].index.max()).normalize()
         min_main_dt = min(last_qqq_dt, last_soxx_dt)
         gap_days = max(0, (pd.Timestamp.now().normalize() - min_main_dt).days)
-        if gap_days <= 2:
-            delta_range = "5d"
-        elif gap_days <= 20:
-            delta_range = "1mo"
-        elif gap_days <= 75:
-            delta_range = "3mo"
-        elif gap_days <= 300:
-            delta_range = "1y"
-        else:
-            delta_range = "10y"
+        delta_range = _pick_yahoo_range_for_gap(gap_days)
         fred_cosd = (min_main_dt - pd.Timedelta(days=21)).strftime("%Y-%m-%d")
     else:
         min_main_dt = pd.Timestamp("2018-01-01")
@@ -567,10 +578,20 @@ def fetch_incremental_market_raw(
                         break
                 except Exception:
                     pass
-        for c_url in [
+        # Pass (last_fgi_dt - 14d) first so even a >1-year absence fetches ALL missing FGI days!
+        fgi_start_url = None
+        if not old_fgi.empty:
+            try:
+                fgi_last_dt = pd.to_datetime(old_fgi.index.max()).normalize()
+                fgi_req_dt = max(pd.Timestamp("2020-10-01"), fgi_last_dt - pd.Timedelta(days=14))
+                fgi_start_url = f"https://production.dataviz.cnn.io/index/fearandgreed/graphdata/{fgi_req_dt.strftime('%Y-%m-%d')}"
+            except Exception:
+                fgi_start_url = None
+        cnn_urls = ([fgi_start_url] if fgi_start_url else []) + [
             f"https://production.dataviz.cnn.io/index/fearandgreed/graphdata/{datetime.date.today().strftime('%Y-%m-%d')}",
             "https://production.dataviz.cnn.io/index/fearandgreed/graphdata/2020-10-01",
-        ]:
+        ]
+        for c_url in cnn_urls:
             try:
                 res = sess.get(c_url, headers=HEADERS, timeout=4)
                 if res.status_code == 200:
@@ -623,11 +644,20 @@ def fetch_incremental_market_raw(
     with ThreadPoolExecutor(max_workers=16) as ex:
         fut_yf = {}
         if need_tier2:
+            today_norm = pd.Timestamp.now().normalize()
             for sym in yf_symbols:
                 if sym in fresh_yf:
                     continue
-                sym_has_base = (sym in old_yf and isinstance(old_yf[sym], pd.DataFrame) and len(old_yf[sym]) > 200)
-                sym_rng = delta_range if (has_valid_base and sym_has_base) else "10y"
+                sym_has_base = (
+                    sym in old_yf and isinstance(old_yf[sym], pd.DataFrame) and len(old_yf[sym]) > 200
+                    and ("Volume" in old_yf[sym].columns if sym in ("QQQ", "SOXX", "XLK") else True)
+                )
+                if has_valid_base and sym_has_base:
+                    sym_last = pd.to_datetime(old_yf[sym].index.max()).normalize()
+                    sym_gap = max(gap_days, max(0, (today_norm - sym_last).days))
+                    sym_rng = _pick_yahoo_range_for_gap(sym_gap)
+                else:
+                    sym_rng = "10y"
                 sym_sd = None if sym_rng != "10y" else start_dt
                 fut_yf[ex.submit(fetch_yahoo_v8_ohlcv, sym, sym_sd, sym_rng, sess, 6, sym_rng == "10y")] = (sym, sym_rng)
 
@@ -1459,11 +1489,26 @@ def compute_unified_slope_curve(df_src, prefix="LogRet_"):
     return pd.concat(parts, axis=1).mean(axis=1)
 
 
-def compute_pinned_band_axis(v_min, v_max, frac_lo=0.20, frac_hi=0.70, n_ticks=5, is_int=False, suffix=""):
+def compute_tight_price_range(series, pad_frac=0.02):
     """
-    Pin a secondary Y-axis strictly inside vertical screen fraction [frac_lo, frac_hi] (default 20%~70%),
+    Compute tight price Y-axis range [pmin - pad, pmax + pad] based strictly on the displayed period's
+    highest high and lowest low (2% minimal breathing padding of the period span), so the price curve
+    fills ~96% of the chart's vertical height cleanly without clipping peaks or troughs.
+    """
+    s = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+    if s.empty:
+        return None
+    pmin, pmax = float(s.min()), float(s.max())
+    span = max(pmax - pmin, abs(pmax) * 0.01, 1e-6)
+    pad = span * float(pad_frac)
+    return [pmin - pad, pmax + pad]
+
+
+def compute_pinned_band_axis(v_min, v_max, frac_lo=0.20, frac_hi=0.98, n_ticks=5, is_int=False, suffix=""):
+    """
+    Pin a secondary Y-axis strictly inside vertical screen fraction [frac_lo, frac_hi] (default 20%~98%),
     locked via fixedrange=True so panning/zooming the price Y-axis NEVER shifts the indicator band.
-    Also sets clean tickvals strictly inside [v_min, v_max] so right-axis labels stay crisp & meaningful.
+    Lowest value maps to 20% (cleanly above 0~10% volume bars) and highest value maps to 98% (full height without top clipping).
     """
     lo = float(v_min) if np.isfinite(v_min) else 0.0
     hi = float(v_max) if np.isfinite(v_max) else 1.0
@@ -1528,13 +1573,13 @@ def _get_primary_axes_info(fig):
     return resolved, max(used_y_nums) + 1
 
 
-def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, base_frac=0.20, top_frac=1.00):
+def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, base_frac=0.20, top_frac=1.00, preserve_alpha=False):
     """
-    Draw 7-stage colored detection bars STRICTLY BEHIND all other chart traces (price, MAs, secondary lines, volume):
+    Draw colored detection bars STRICTLY BEHIND all other chart traces (price, MAs, secondary lines, volume):
     - Uses Plotly `shapes` (`type="rect"`, `layer="below"`, `yref="{ref_y} domain"`, `y0=0.20`, `y1=1.00`)
       so bars render in SVG's back-most `.layer-below`, completely behind every trace and immune to price Y-axis zoom/pan!
-    - Styling: fill alpha `0.60` (original Rule 6 fill transparency restored) embedded inside `fillcolor`, with shape `opacity=1.0`
-      so `line=dict(color="rgba(0, 0, 0, 0.3)", width=0.5)` has exact independent alpha 0.3!
+    - Styling: fill alpha `0.60` (or preserved per-stage alpha when `preserve_alpha=True`) embedded inside `fillcolor`,
+      with shape `opacity=1.0` so `line=dict(color="rgba(0, 0, 0, 0.3)", width=0.5)` has exact independent alpha 0.3!
     - Adds zero-opacity hover carrier traces on a hidden overlay axis so `x unified` hover still shows stage alerts!
     """
     primary_pairs, next_y = _get_primary_axes_info(fig)
@@ -1552,7 +1597,10 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
         if len(idx_d) > 0:
             added_any = True
             s_rgba = str(bar_rgba)
-            fill_rgba = re.sub(r",\s*[0-9.]+\s*\)$", ", 0.60)", s_rgba) if s_rgba.startswith("rgba(") else s_rgba
+            if preserve_alpha:
+                fill_rgba = s_rgba
+            else:
+                fill_rgba = re.sub(r",\s*[0-9.]+\s*\)$", ", 0.60)", s_rgba) if s_rgba.startswith("rgba(") else s_rgba
             for i_pos in idx_d:
                 fi = float(i_pos)
                 new_shapes.append(
@@ -1571,6 +1619,7 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
                     )
                 )
             # Invisible hover carrier so x-unified tooltip still reports the exact stage color
+            h_tpl = hover_fn(bar_rgba, cond_arr) if callable(hover_fn) else f"{lbl}<extra></extra>"
             fig.add_trace(
                 go.Scatter(
                     x=[hd_dates[i] for i in idx_d],
@@ -1581,7 +1630,7 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
                     yaxis=det_y_short,
                     marker=dict(size=0.1, color=bar_rgba, opacity=0.0),
                     showlegend=False,
-                    hovertemplate=hover_fn(bar_rgba, cond_arr),
+                    hovertemplate=h_tpl,
                 )
             )
 
@@ -1602,6 +1651,58 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
                 )
             },
         )
+
+
+def add_custom_volume_series_to_chart(fig, x_vals, vols, row=1, start_idx=0, max_frac=0.10, name="거래량"):
+    """
+    Add a volume bar overlay for a specific subplot row using an arbitrary aligned volume sequence,
+    pinned strictly to bottom 0~10% (`rgba(0, 0, 0, 0.20)`, white 0.5px border, `fixedrange=True`).
+    """
+    if x_vals is None or vols is None or len(x_vals) == 0 or len(vols) != len(x_vals):
+        return
+    v_arr = pd.to_numeric(pd.Series(vols), errors="coerce").fillna(0.0).values
+    if float(np.nanmax(v_arr)) <= 0:
+        return
+    s_i = max(0, min(len(v_arr) - 1, int(start_idx))) if start_idx else 0
+    v_slice = v_arr[s_i:] if s_i < len(v_arr) else v_arr
+    v_max = float(np.nanmax(v_slice)) if len(v_slice) > 0 and float(np.nanmax(v_slice)) > 0 else float(np.nanmax(v_arr))
+    v_top = v_max / max(0.05, float(max_frac))
+
+    primary_pairs, next_y = _get_primary_axes_info(fig)
+    row_idx = max(0, min(len(primary_pairs) - 1, int(row) - 1))
+    _, ref_y, ref_x = primary_pairs[row_idx]
+
+    vol_y_short = f"y{next_y}"
+    vol_y_key = f"yaxis{next_y}"
+    fig.add_trace(
+        go.Bar(
+            x=list(x_vals),
+            y=v_arr,
+            name=name,
+            xaxis=ref_x,
+            yaxis=vol_y_short,
+            marker_color="rgba(0, 0, 0, 0.20)",
+            marker_line_width=0.5,
+            marker_line_color="white",
+            showlegend=False,
+            hovertemplate=f"{name}: %{{y:,.0f}}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        barmode="overlay",
+        **{
+            vol_y_key: dict(
+                overlaying=ref_y,
+                anchor=ref_x,
+                side="right",
+                range=[0, v_top],
+                visible=False,
+                showgrid=False,
+                showline=False,
+                fixedrange=True,
+            )
+        },
+    )
 
 
 def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_idx=0, max_frac=0.10):
@@ -1657,3 +1758,758 @@ def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_id
         next_y += 1
 
     fig.update_layout(**layout_upd)
+
+
+
+# ==============================================================================
+# UNIFIED MONITORING INCREMENTAL CACHE ENGINE (monitoring_data_cache.pkl.gz)
+# - Covers ALL Monitoring Data Sources with Source-Specific Closing Schedules:
+#   1. KOFIA FreeSIS (Credit/Deposit/TradingVal/LiqRatio/CMA/Loan) + Naver Global Fallback
+#   2. Naver KOSPI Investor Net-Buy (Retail/Foreign/Institution, 2020~Present)
+#   3. Korean Indices + Samsung/Hynix + USD/KRW OHLCV (^KS11, ^KQ11, 005930.KS, 000660.KS, KRW=X)
+#   4. 3-Market Historical Breadth (KOSPI50, KOSDAQ50, NASDAQ100, 2020~Present)
+#   5. US Treasury Direct TIC (slt_table1.txt 99996) & NY Fed Direct Target Rate (EFFR targetRateTo)
+#   6. MoneyLand DRAM/NAND Dashboard with Cumulative Historical Date Merging
+# ==============================================================================
+
+def get_kr_market_session(now_utc=None):
+    """Determine current KRX market session in Asia/Seoul time."""
+    try:
+        from zoneinfo import ZoneInfo
+        kr_tz = ZoneInfo("Asia/Seoul")
+        kr_now = (now_utc.astimezone(kr_tz) if now_utc is not None else datetime.datetime.now(kr_tz))
+    except Exception:
+        import pytz
+        kr_tz = pytz.timezone("Asia/Seoul")
+        kr_now = (now_utc.astimezone(kr_tz) if now_utc is not None else datetime.datetime.now(kr_tz))
+
+    wd = kr_now.weekday()
+    t = kr_now.time()
+    if wd >= 5:
+        state = "weekend"
+    elif datetime.time(8, 55) <= t <= datetime.time(15, 45):
+        state = "regular"
+    else:
+        state = "closed"
+
+    exp_d = kr_now.date()
+    if wd < 5 and t < datetime.time(15, 35):
+        exp_d = exp_d - datetime.timedelta(days=1)
+    while exp_d.weekday() >= 5:
+        exp_d = exp_d - datetime.timedelta(days=1)
+
+    return {
+        "state": state,
+        "is_regular": (state == "regular"),
+        "kr_now": kr_now,
+        "expected_last_close_date": pd.Timestamp(exp_d).normalize(),
+    }
+
+
+def fetch_nyfed_target_rate(start_dt="2019-01-01", session=None, timeout=6):
+    """Fetch official daily US Fed Funds Target Upper Rate directly from Federal Reserve Bank of New York API."""
+    http = session if session is not None else requests
+    end_str = datetime.date.today().strftime("%Y-%m-%d")
+    try:
+        url = f"https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json?startDate={start_dt}&endDate={end_str}"
+        r = http.get(url, headers=HEADERS, timeout=timeout)
+        if r.status_code == 200:
+            recs = r.json().get("refRates", [])
+            rows = []
+            for item in recs:
+                dt = item.get("effectiveDate")
+                val = item.get("targetRateTo")
+                if val is None:
+                    val = item.get("percentRate")
+                if dt and val is not None:
+                    rows.append((pd.to_datetime(dt).normalize(), float(val)))
+            if rows:
+                df_fed = pd.DataFrame(rows, columns=["Date", "FED_RATE"]).drop_duplicates("Date", keep="last").set_index("Date").sort_index()
+                return df_fed
+    except Exception:
+        pass
+    # Fallback to FRED CSV if NY Fed temporarily unreachable
+    s_fr = fetch_fred_csv("DFEDTARU", start_dt=start_dt, session=http, timeout=4.0)
+    if not s_fr.empty:
+        return s_fr.to_frame(name="FED_RATE")
+    return pd.DataFrame(columns=["FED_RATE"])
+
+
+def fetch_treasury_tic_equity(session=None, timeout=8):
+    """
+    Fetch official US Treasury TIC Monthly Net Foreign Purchases of U.S. Corporate Equities
+    directly from ticdata.treasury.gov (`slt_table1.txt`, Grand Total `99996`, `for_lt_eqty_net`).
+    Identical primary source to FRED `FORLTEQTYNET99996`, works globally in ~0.5s with zero FRED timeout.
+    """
+    http = session if session is not None else requests
+    try:
+        url = "https://ticdata.treasury.gov/resource-center/data-chart-center/tic/Documents/slt_table1.txt"
+        r = http.get(url, headers=HEADERS, timeout=timeout)
+        if r.status_code == 200 and len(r.text) > 10000:
+            lines = r.text.splitlines()
+            hdr_idx = None
+            eq_col = None
+            code_col = 1
+            date_col = 2
+            for idx, ln in enumerate(lines[:20]):
+                if "for_lt_eqty_net" in ln:
+                    hdr_idx = idx
+                    cols = ln.split("\t")
+                    eq_col = cols.index("for_lt_eqty_net")
+                    if "country_code" in cols:
+                        code_col = cols.index("country_code")
+                    if "date" in cols:
+                        date_col = cols.index("date")
+                    break
+            if hdr_idx is not None and eq_col is not None:
+                rows = []
+                for ln in lines[hdr_idx + 1:]:
+                    parts = ln.split("\t")
+                    if len(parts) > eq_col and parts[code_col].strip() == "99996":
+                        dt_s = parts[date_col].strip()
+                        v_s = parts[eq_col].strip()
+                        if dt_s and v_s and v_s.lower() not in ("n.a.", "na", ""):
+                            try:
+                                dt_val = pd.to_datetime(dt_s + "-01").normalize()
+                                rows.append((dt_val, float(v_s)))
+                            except Exception:
+                                pass
+                if rows:
+                    return pd.DataFrame(rows, columns=["Date", "TIC"]).drop_duplicates("Date", keep="last").set_index("Date").sort_index()
+    except Exception:
+        pass
+    s_fr = fetch_fred_csv("FORLTEQTYNET99996", start_dt="2020-01-01", session=http, timeout=4.0)
+    if not s_fr.empty:
+        return s_fr.to_frame(name="TIC")
+    return pd.DataFrame(columns=["TIC"])
+
+
+def fetch_naver_trend_deposit(page_size=100, max_pages=1, stop_date=None, session=None, timeout=5):
+    """
+    Global-accessible Naver Finance JSON API for Customer Deposit (고객예탁금) & Credit Loan Balance (신용잔고).
+    Values are in 억원 (exact same unit as KOFIA `Deposit` & `Margin` after /100.0!).
+    Uses 0-based `startIdx` with `pageSize=100` (~100 trading days ≈ 5 months per request; 6,059+ days total)
+    and `stop_date` early exit so even months/years of absence leave 0 gaps.
+    """
+    http = session if session is not None else requests
+    stop_ts = pd.to_datetime(stop_date).normalize() if stop_date is not None else None
+    eff_page_size = min(100, max(1, int(page_size)))
+    rows = []
+    for pg in range(0, max(1, int(max_pages))):
+        try:
+            url = f"https://stock.naver.com/api/domestic/market/trendDeposit?startIdx={pg}&pageSize={eff_page_size}"
+            r = http.get(url, headers=HEADERS, timeout=timeout)
+            if r.status_code != 200:
+                break
+            content = r.json().get("content", [])
+            if not content:
+                break
+            oldest_pg_dt = None
+            for item in content:
+                dt_s = str(item.get("bizdate", "")).strip()
+                dep_s = str(item.get("customerDeposit", "")).replace(",", "").strip()
+                mar_s = str(item.get("creditLoan", "")).replace(",", "").strip()
+                if dt_s:
+                    dt_v = pd.to_datetime(dt_s, format="%Y%m%d", errors="coerce")
+                    if pd.notna(dt_v):
+                        if oldest_pg_dt is None or dt_v < oldest_pg_dt:
+                            oldest_pg_dt = dt_v
+                        rows.append({
+                            "Date": dt_v,
+                            "Deposit": float(dep_s) if dep_s else np.nan,
+                            "Margin": float(mar_s) if mar_s else np.nan,
+                        })
+            if stop_ts is not None and oldest_pg_dt is not None and oldest_pg_dt <= stop_ts:
+                break
+        except Exception:
+            break
+    if not rows:
+        return pd.DataFrame(columns=["Deposit", "Margin"])
+    df_dep = pd.DataFrame(rows).dropna(subset=["Date"]).drop_duplicates("Date", keep="last").set_index("Date").sort_index()
+    return df_dep
+
+
+def _merge_dram_dashboard(old_dram, new_dram):
+    """
+    Merge latest MoneyLand DRAM JSON onto cached historical JSON so DXI and spot series
+    that roll off MoneyLand's ~1.5y rolling window are permanently preserved.
+    """
+    if not isinstance(new_dram, dict) or not new_dram:
+        return old_dram if isinstance(old_dram, dict) else None
+    if not isinstance(old_dram, dict) or not old_dram:
+        return new_dram
+
+    merged = dict(new_dram)
+    as_of_yr = str(new_dram.get("as_of", datetime.date.today().strftime("%Y-%m-%d")))[:4]
+
+    def _norm_d(d_str, yr_hint):
+        s = str(d_str).strip()
+        return f"{yr_hint}-{s}" if len(s) == 5 and "-" in s else s
+
+    def _merge_dv(old_blk, new_blk, yr_old, yr_new):
+        mp = {}
+        if isinstance(old_blk, dict):
+            for d, v in zip(old_blk.get("d", []), old_blk.get("v", [])):
+                mp[_norm_d(d, yr_old)] = v
+        if isinstance(new_blk, dict):
+            for d, v in zip(new_blk.get("d", []), new_blk.get("v", [])):
+                mp[_norm_d(d, yr_new)] = v
+        keys = sorted(mp.keys())
+        return {"d": keys, "v": [mp[k] for k in keys]}
+
+    old_yr = str(old_dram.get("as_of", as_of_yr))[:4]
+    # 1. Merge DXI index.series
+    old_idx_s = old_dram.get("index", {}).get("series", {})
+    new_idx_s = new_dram.get("index", {}).get("series", {})
+    if old_idx_s or new_idx_s:
+        merged["index"] = dict(new_dram.get("index", {}))
+        merged["index"]["series"] = _merge_dv(old_idx_s, new_idx_s, old_yr, as_of_yr)
+
+    # 2. Merge spot series[tid]
+    old_ser = old_dram.get("series", {}) if isinstance(old_dram.get("series"), dict) else {}
+    new_ser = new_dram.get("series", {}) if isinstance(new_dram.get("series"), dict) else {}
+    merged_ser = {}
+    for tid in set(old_ser.keys()) | set(new_ser.keys()):
+        merged_ser[tid] = _merge_dv(old_ser.get(tid, {}), new_ser.get(tid, {}), old_yr, as_of_yr)
+    merged["series"] = merged_ser
+
+    # 3. Merge monthly & customs by 'm'
+    for sec_key in ("monthly", "customs"):
+        old_sec = old_dram.get(sec_key, {}) if isinstance(old_dram.get(sec_key), dict) else {}
+        new_sec = new_dram.get(sec_key, {}) if isinstance(new_dram.get(sec_key), dict) else {}
+        if old_sec or new_sec:
+            m_sec = dict(new_sec)
+            for k in set(old_sec.keys()) | set(new_sec.keys()):
+                ob, nb = old_sec.get(k), new_sec.get(k)
+                if isinstance(ob, dict) and isinstance(nb, dict) and ("m" in ob or "m" in nb):
+                    mp = {}
+                    for m_k, v_k in zip(ob.get("m", []), ob.get("v", [])):
+                        mp[str(m_k)] = v_k
+                    for m_k, v_k in zip(nb.get("m", []), nb.get("v", [])):
+                        mp[str(m_k)] = v_k
+                    ks = sorted(mp.keys())
+                    m_sec[k] = {"m": ks, "v": [mp[x] for x in ks]}
+            merged[sec_key] = m_sec
+    return merged
+
+
+def _compute_breadth_from_closes(df_p, is_us=False):
+    """Compute real daily advance/decline counts from constituent Close prices."""
+    if df_p is None or df_p.empty:
+        cols = ["상승", "보합", "하락"] if is_us else ["상한가", "상승", "보합", "하락", "하한가"]
+        return pd.DataFrame(columns=cols)
+    df_p = df_p.copy()
+    if getattr(df_p.index, "tz", None) is not None:
+        df_p.index = df_p.index.tz_localize(None)
+    df_p.index = pd.to_datetime(df_p.index).normalize()
+    df_p = df_p[~df_p.index.duplicated(keep="last")].sort_index()
+    df_d = df_p.diff().dropna(how="all")
+    if is_us:
+        df_b = pd.DataFrame({
+            "상승": (df_d > 0).sum(axis=1),
+            "보합": (df_d == 0).sum(axis=1),
+            "하락": (df_d < 0).sum(axis=1),
+        })
+    else:
+        df_r = df_p.pct_change(fill_method=None) * 100.0
+        df_b = pd.DataFrame({
+            "상한가": (df_r >= 29.0).sum(axis=1),
+            "상승": ((df_d > 0) & (df_r < 29.0)).sum(axis=1),
+            "보합": (df_d == 0).sum(axis=1),
+            "하락": ((df_d < 0) & (df_r > -29.0)).sum(axis=1),
+            "하한가": (df_r <= -29.0).sum(axis=1),
+        })
+    df_b = df_b[df_b.sum(axis=1) > 0]
+    return df_b
+
+
+def fetch_incremental_monitoring_raw(
+    cache_path,
+    tickers_json_path=None,
+    legacy_inv_json=None,
+    force_backfill=False,
+    force_refresh=False,
+):
+    """
+    Unified Automatic Incremental Cache Engine for ALL Monitoring Tabs (`monitoring_data_cache.pkl.gz`):
+    - Sub-tier M1 (12h EOD Macro): US Treasury TIC (`slt_table1.txt` 99996) + NY Fed Target Rate (`targetRateTo`)
+    - Sub-tier M2 (6h DRAM): MoneyLand DRAM/NAND JSON with permanent cumulative date merging
+    - Sub-tier M3 (KR Regular 15m / Closed-Pinned): KOFIA FreeSIS 5 tables (10-day delta!) + Naver Global Fallback
+    - Sub-tier M4 (KR Regular 15m / Closed-Pinned): Naver KOSPI Investor Net-Buy (2020~Present full real history)
+    - Sub-tier M5 (KR Regular 15m / Closed-Pinned + Live Naver Overlay): ^KS11, ^KQ11, 005930.KS, 000660.KS, KRW=X
+    - Sub-tier M6 (30m Regular / Closed-Pinned): 3-Market Historical Breadth (KOSPI50, KOSDAQ50, NDX100, 2020~Present)
+    Zero-network fast path takes ~0.02s when all sub-tiers are fresh for the current session!
+    """
+    import json as _json
+
+    resolved_path = _resolve_writable_cache_path(cache_path)
+    cached = None
+    for p_try in (cache_path, resolved_path):
+        obj = _load_cache_any(p_try)
+        if isinstance(obj, dict) and obj.get("version") == 1:
+            cached = obj
+            break
+
+    now_ts = time.time()
+    kr_mkt = get_kr_market_session()
+    us_mkt = get_us_market_session()
+    kr_reg = kr_mkt["is_regular"]
+    us_reg = us_mkt["is_regular"]
+    kr_exp_dt = kr_mkt["expected_last_close_date"]
+    us_exp_dt = us_mkt["expected_last_close_date"]
+
+    old_kr_yf = dict(cached.get("kr_yf", {})) if cached else {}
+    old_kofia = cached.get("kofia", pd.DataFrame()) if cached else pd.DataFrame()
+    old_inv = dict(cached.get("inv_history", {})) if cached else {}
+    old_inv_no_data = set(cached.get("inv_no_data", [])) if cached else set()
+    old_breadth = dict(cached.get("breadth", {})) if cached else {}
+    old_tic = cached.get("tic", pd.DataFrame()) if cached else pd.DataFrame()
+    old_fed = cached.get("fed", pd.DataFrame()) if cached else pd.DataFrame()
+    old_dram = cached.get("dram", None) if cached else None
+
+    ts_macro = float(cached.get("ts_macro", 0.0)) if cached else 0.0
+    ts_dram = float(cached.get("ts_dram", 0.0)) if cached else 0.0
+    ts_kofia = float(cached.get("ts_kofia", 0.0)) if cached else 0.0
+    ts_kofia_fail = float(cached.get("ts_kofia_fail", 0.0)) if cached else 0.0
+    ts_kr_yf = float(cached.get("ts_kr_yf", 0.0)) if cached else 0.0
+    ts_inv = float(cached.get("ts_inv", 0.0)) if cached else 0.0
+    ts_breadth = float(cached.get("ts_breadth", 0.0)) if cached else 0.0
+
+    # Seed legacy kospi_investor_history.json if present and has extra dates
+    if legacy_inv_json and os.path.exists(legacy_inv_json):
+        try:
+            with open(legacy_inv_json, "r", encoding="utf-8") as f:
+                leg_inv = _json.load(f)
+            if isinstance(leg_inv, dict):
+                for k_d, v_d in leg_inv.items():
+                    if k_d not in old_inv:
+                        old_inv[k_d] = v_d
+        except Exception:
+            pass
+
+    kr_syms = ["^KS11", "^KQ11", "005930.KS", "000660.KS", "KRW=X"]
+    has_kr_base = all(
+        (s in old_kr_yf and isinstance(old_kr_yf[s], pd.DataFrame) and len(old_kr_yf[s]) > 200)
+        for s in kr_syms
+    )
+    has_kofia_base = (isinstance(old_kofia, pd.DataFrame) and len(old_kofia) > 200 and "Margin" in old_kofia.columns and old_kofia["Margin"].notna().sum() > 200)
+    has_breadth_base = all(
+        (k in old_breadth and isinstance(old_breadth[k], pd.DataFrame) and len(old_breadth[k]) > 200)
+        for k in ("kospi", "kosdaq", "ndx")
+    )
+
+    last_ks11_dt = pd.to_datetime(old_kr_yf["^KS11"].index.max()).normalize() if ("^KS11" in old_kr_yf and not old_kr_yf["^KS11"].empty) else pd.Timestamp("2018-01-01")
+    last_kofia_dt = pd.to_datetime(old_kofia.index.max()).normalize() if (isinstance(old_kofia, pd.DataFrame) and not old_kofia.empty) else pd.Timestamp("2020-01-01")
+    last_br_kr_dt = pd.to_datetime(old_breadth["kospi"].index.max()).normalize() if ("kospi" in old_breadth and not old_breadth["kospi"].empty) else pd.Timestamp("2020-01-01")
+    last_br_us_dt = pd.to_datetime(old_breadth["ndx"].index.max()).normalize() if ("ndx" in old_breadth and not old_breadth["ndx"].empty) else pd.Timestamp("2020-01-01")
+
+    # Determine which sub-tiers need updating right now
+    need_macro = force_refresh or force_backfill or old_tic.empty or old_fed.empty or ((now_ts - ts_macro) >= 43200.0)
+    need_dram = force_refresh or force_backfill or (old_dram is None) or ((now_ts - ts_dram) >= 21600.0)
+
+    if force_refresh or force_backfill or not has_kr_base:
+        need_kr_yf = True
+    elif kr_reg:
+        need_kr_yf = (now_ts - ts_kr_yf) >= 900.0
+    else:
+        need_kr_yf = (last_ks11_dt < kr_exp_dt) and ((now_ts - ts_kr_yf) >= 1800.0)
+
+    if force_refresh or force_backfill or not has_kofia_base:
+        need_kofia = True
+    elif kr_reg:
+        need_kofia = (now_ts - ts_kofia) >= 900.0
+    else:
+        need_kofia = (last_kofia_dt < kr_exp_dt) and ((now_ts - ts_kofia) >= 3600.0)
+
+    if force_refresh or force_backfill or len(old_inv) < 100:
+        need_inv = True
+    elif kr_reg:
+        need_inv = (now_ts - ts_inv) >= 900.0
+    else:
+        last_inv_dt = pd.to_datetime(max(old_inv.keys()), format="%Y%m%d", errors="coerce") if old_inv else pd.Timestamp("2020-01-01")
+        need_inv = (pd.isna(last_inv_dt) or last_inv_dt < kr_exp_dt) and ((now_ts - ts_inv) >= 1800.0)
+
+    if force_refresh or force_backfill or not has_breadth_base:
+        need_breadth = True
+    elif kr_reg or us_reg:
+        need_breadth = (now_ts - ts_breadth) >= 1800.0
+    else:
+        need_breadth = ((last_br_kr_dt < kr_exp_dt) or (last_br_us_dt < us_exp_dt)) and ((now_ts - ts_breadth) >= 3600.0)
+
+    # Live Naver KOSPI/KOSDAQ overlay ONLY during KRX regular hours or when refreshing
+    need_live_kr_idx = kr_reg or need_kr_yf
+
+    any_network = need_macro or need_dram or need_kr_yf or need_kofia or need_inv or need_breadth or need_live_kr_idx
+
+    if not any_network and cached is not None:
+        return {
+            "kr_yf": old_kr_yf,
+            "kofia": old_kofia,
+            "inv_history": old_inv,
+            "breadth": old_breadth,
+            "tic": old_tic,
+            "fed": old_fed,
+            "dram": old_dram,
+            "meta": {"mode": "mon_cache_hit", "kr_state": kr_mkt["state"], "cache_path": resolved_path},
+        }
+
+    sess = _make_keepalive_session(pool_size=24)
+    changed = False
+
+    # ── M5: Yahoo Korean Indices / Samsung / Hynix / USD-KRW (Dynamic Long-Gap Catch-Up!) ──
+    merged_kr_yf = dict(old_kr_yf)
+    if need_kr_yf:
+        today_norm = pd.Timestamp.now().normalize()
+        gap_kr = max(0, (today_norm - last_ks11_dt).days)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            futs = {}
+            for s in kr_syms:
+                s_ok = (s in old_kr_yf and isinstance(old_kr_yf[s], pd.DataFrame) and len(old_kr_yf[s]) > 200 and not force_backfill)
+                if has_kr_base and s_ok:
+                    s_last = pd.to_datetime(old_kr_yf[s].index.max()).normalize()
+                    use_rng = _pick_yahoo_range_for_gap(max(gap_kr, max(0, (today_norm - s_last).days)))
+                else:
+                    use_rng = "10y"
+                futs[ex.submit(fetch_yahoo_v8_ohlcv, s, "2018-01-01" if use_rng == "10y" else None, use_rng, sess, 8, True)] = (s, use_rng)
+            for fut, (s, use_rng) in futs.items():
+                try:
+                    fdf = fut.result()
+                except Exception:
+                    fdf = pd.DataFrame()
+                odf = old_kr_yf.get(s, pd.DataFrame())
+                if fdf is not None and not fdf.empty:
+                    keep_cols = ["Close"] if s == "KRW=X" else [c for c in ["Close", "Volume"] if c in fdf.columns]
+                    fdf = fdf[keep_cols]
+                    if use_rng == "10y" or odf.empty:
+                        mdf = fdf
+                    elif _check_split_overlap(odf, fdf):
+                        full_df = fetch_yahoo_v8_ohlcv(s, "2018-01-01", "10y", sess, 8, True)
+                        mdf = full_df[keep_cols] if not full_df.empty else fdf.combine_first(odf)
+                    else:
+                        mdf = fdf.combine_first(odf)
+                    mdf = mdf.loc[mdf.index >= pd.Timestamp("2018-01-01")]
+                    merged_kr_yf[s] = mdf[~mdf.index.duplicated(keep="last")].sort_index()
+        ts_kr_yf = now_ts
+        changed = True
+
+    # Live Naver KOSPI / KOSDAQ latest index close overlay (~0.2s)
+    latest_nav_kp_dt = None
+    if need_live_kr_idx:
+        for code, sym in (("KOSPI", "^KS11"), ("KOSDAQ", "^KQ11")):
+            try:
+                rn = sess.get(f"https://m.stock.naver.com/api/index/{code}/price?pageSize=10&page=1", headers=HEADERS, timeout=4)
+                if rn.status_code == 200:
+                    recs = {}
+                    for item in rn.json():
+                        dt_s = item.get("localTradedAt")
+                        cs = str(item.get("closePrice", "0")).replace(",", "").strip()
+                        if dt_s and cs:
+                            recs[pd.to_datetime(dt_s).normalize()] = float(cs)
+                    if recs:
+                        s_nav = pd.Series(recs).sort_index()
+                        if code == "KOSPI":
+                            latest_nav_kp_dt = s_nav.index[-1]
+                        base_df = merged_kr_yf.get(sym, pd.DataFrame(columns=["Close", "Volume"])).copy()
+                        for dt_k, val_k in s_nav.items():
+                            if dt_k in base_df.index:
+                                base_df.loc[dt_k, "Close"] = val_k
+                            else:
+                                base_df.loc[dt_k, "Close"] = val_k
+                                if "Volume" in base_df.columns:
+                                    base_df.loc[dt_k, "Volume"] = np.nan
+                        merged_kr_yf[sym] = base_df.sort_index()
+                        changed = True
+            except Exception:
+                pass
+
+    # ── M3: KOFIA FreeSIS (10d Incremental Delta) + Naver Global Fallback ──
+    merged_kofia = old_kofia.copy() if isinstance(old_kofia, pd.DataFrame) else pd.DataFrame()
+    if need_kofia:
+        kofia_ok = False
+        try_kofia_live = force_backfill or (not has_kofia_base) or ((now_ts - ts_kofia_fail) >= 3600.0)
+        if try_kofia_live:
+            kofia_url = "https://freesis.kofia.or.kr/meta/getMetaDataList.do"
+            kofia_headers = {
+                "User-Agent": HEADERS["User-Agent"],
+                "Content-Type": "application/json; charset=UTF-8",
+                "Referer": "https://freesis.kofia.or.kr/stat/FreeSIS.do",
+            }
+            is_delta_k = has_kofia_base and not force_backfill
+            k_start = (last_kofia_dt - pd.Timedelta(days=14)).strftime("%Y%m%d") if is_delta_k else "20200101"
+            k_end = datetime.date.today().strftime("%Y%m%d")
+            gap_kofia_days = max(0, (pd.Timestamp.now().normalize() - last_kofia_dt).days)
+            k_timeout = 12.0 if (is_delta_k and gap_kofia_days > 60) else (6.0 if is_delta_k else 15.0)
+
+            def _fetch_kofia_one(obj_nm):
+                try:
+                    payload = {"dmSearch": {"OBJ_NM": obj_nm, "tmpV1": "D", "tmpV45": k_start, "tmpV46": k_end, "tmpV40": "1000000", "tmpV41": "1"}}
+                    r = sess.post(kofia_url, headers=kofia_headers, json=payload, timeout=k_timeout)
+                    return pd.DataFrame(r.json().get("ds1", []))
+                except Exception:
+                    return pd.DataFrame()
+
+            k_codes = ["STATSCU0100000020BO", "STATSCU0100000060BO", "STATSCU0100000070BO", "STATSCU0100000140BO", "STATSCU0100000110BO"]
+            with ThreadPoolExecutor(max_workers=5) as ex:
+                k_res = dict(zip(k_codes, ex.map(_fetch_kofia_one, k_codes)))
+
+            df_k_new = pd.DataFrame()
+            d_kos = k_res.get("STATSCU0100000020BO", pd.DataFrame())
+            if not d_kos.empty and "TMPV1" in d_kos.columns:
+                d_kos["Date"] = pd.to_datetime(d_kos["TMPV1"], format="%Y%m%d", errors="coerce")
+                d_kos["KOSPI"] = pd.to_numeric(d_kos["TMPV2"], errors="coerce")
+                d_kos["TradingValue"] = pd.to_numeric(d_kos["TMPV4"], errors="coerce")
+                df_k_new = d_kos.dropna(subset=["Date"]).drop_duplicates("Date").set_index("Date")[["KOSPI", "TradingValue"]]
+            d_fnd = k_res.get("STATSCU0100000060BO", pd.DataFrame())
+            if not d_fnd.empty and "TMPV1" in d_fnd.columns:
+                d_fnd["Date"] = pd.to_datetime(d_fnd["TMPV1"], format="%Y%m%d", errors="coerce")
+                d_fnd["Deposit"] = pd.to_numeric(d_fnd["TMPV2"], errors="coerce") / 100.0
+                d_fnd["Margin_Liquidation_Ratio"] = pd.to_numeric(d_fnd["TMPV7"], errors="coerce")
+                sub = d_fnd.dropna(subset=["Date"]).drop_duplicates("Date").set_index("Date")[["Deposit", "Margin_Liquidation_Ratio"]]
+                df_k_new = df_k_new.join(sub, how="outer") if not df_k_new.empty else sub
+            d_mar = k_res.get("STATSCU0100000070BO", pd.DataFrame())
+            if not d_mar.empty and "TMPV1" in d_mar.columns:
+                d_mar["Date"] = pd.to_datetime(d_mar["TMPV1"], format="%Y%m%d", errors="coerce")
+                d_mar["Margin"] = pd.to_numeric(d_mar["TMPV2"], errors="coerce") / 100.0
+                sub = d_mar.dropna(subset=["Date"]).drop_duplicates("Date").set_index("Date")[["Margin"]]
+                df_k_new = df_k_new.join(sub, how="outer") if not df_k_new.empty else sub
+            d_ln = k_res.get("STATSCU0100000140BO", pd.DataFrame())
+            if not d_ln.empty and "TMPV1" in d_ln.columns:
+                d_ln["Date"] = pd.to_datetime(d_ln["TMPV1"], format="%Y%m%d", errors="coerce")
+                d_ln["Loan_Balance"] = pd.to_numeric(d_ln["TMPV6"], errors="coerce") / 1000000.0
+                sub = d_ln.dropna(subset=["Date"]).drop_duplicates("Date").set_index("Date")[["Loan_Balance"]]
+                df_k_new = df_k_new.join(sub, how="outer") if not df_k_new.empty else sub
+            d_cma = k_res.get("STATSCU0100000110BO", pd.DataFrame())
+            if not d_cma.empty and "TMPV1" in d_cma.columns:
+                d_cma["Date"] = pd.to_datetime(d_cma["TMPV1"], format="%Y%m%d", errors="coerce")
+                d_cma["CMA_Balance"] = pd.to_numeric(d_cma["TMPV7"], errors="coerce") / 1000000.0
+                sub = d_cma.dropna(subset=["Date"]).drop_duplicates("Date").set_index("Date")[["CMA_Balance"]]
+                df_k_new = df_k_new.join(sub, how="outer") if not df_k_new.empty else sub
+
+            if not df_k_new.empty:
+                kofia_ok = True
+                ts_kofia_fail = 0.0
+                merged_kofia = df_k_new.combine_first(merged_kofia).sort_index() if not merged_kofia.empty else df_k_new.sort_index()
+            else:
+                ts_kofia_fail = now_ts
+
+        # Always run dynamic multi-page global Naver trendDeposit fallback if KOFIA failed!
+        if not kofia_ok:
+            if not merged_kofia.empty and "Deposit" in merged_kofia.columns and merged_kofia["Deposit"].notna().any():
+                last_dep_dt = pd.to_datetime(merged_kofia["Deposit"].dropna().index.max()).normalize()
+            else:
+                last_dep_dt = pd.Timestamp("2020-01-01")
+            gap_dep_days = max(0, (pd.Timestamp.now().normalize() - last_dep_dt).days)
+            # Each page (`startIdx=0,1,...`, `pageSize=100`) spans 100 trading days (~145 cal days); up to 20 pages (~8 yrs!)
+            nav_max_pages = min(20, max(1, (gap_dep_days // 100) + 1))
+            nav_stop_dt = last_dep_dt - pd.Timedelta(days=7)
+            df_nav_dep = fetch_naver_trend_deposit(
+                page_size=100,
+                max_pages=nav_max_pages,
+                stop_date=nav_stop_dt,
+                session=sess,
+                timeout=5,
+            )
+            if not df_nav_dep.empty:
+                merged_kofia = df_nav_dep.combine_first(merged_kofia).sort_index() if not merged_kofia.empty else df_nav_dep.sort_index()
+
+        # Also patch latest KOSPI TradingValue from Naver integration API (global!)
+        try:
+            r_int = sess.get("https://m.stock.naver.com/api/index/KOSPI/integration", headers=HEADERS, timeout=4)
+            if r_int.status_code == 200:
+                tr_val_m = None
+                for info in r_int.json().get("totalInfos", []):
+                    if info.get("code") == "accumulatedTradingValue":
+                        v_str = str(info.get("value", "")).replace(",", "").replace("백만", "").replace("원", "").strip()
+                        if v_str:
+                            tr_val_m = float(v_str)
+                if tr_val_m is not None:
+                    use_dt = latest_nav_kp_dt if latest_nav_kp_dt is not None else (
+                        merged_kr_yf["^KS11"].index[-1] if ("^KS11" in merged_kr_yf and not merged_kr_yf["^KS11"].empty) else None
+                    )
+                    if use_dt is not None:
+                        if "TradingValue" not in merged_kofia.columns:
+                            merged_kofia["TradingValue"] = np.nan
+                        if use_dt not in merged_kofia.index or pd.isna(merged_kofia.loc[use_dt, "TradingValue"]):
+                            merged_kofia.loc[use_dt, "TradingValue"] = tr_val_m
+                            merged_kofia = merged_kofia.sort_index()
+        except Exception:
+            pass
+
+        ts_kofia = now_ts
+        changed = True
+
+    # ── M4: Naver KOSPI Investor Net-Buy (2020~Present Full Zero-Gap Incremental) ──
+    merged_inv = dict(old_inv)
+    merged_inv_no_data = set(old_inv_no_data)
+    if need_inv and "^KS11" in merged_kr_yf and not merged_kr_yf["^KS11"].empty:
+        ks_idx = merged_kr_yf["^KS11"].index
+        # Filter strictly to weekdays (>= 2020-01-01) so Yahoo timezone-shifted Sundays are skipped
+        ks_dates = [d for d in ks_idx if d >= pd.Timestamp("2020-01-01") and d.weekday() < 5]
+        all_d_strs = [d.strftime("%Y%m%d") for d in ks_dates]
+        # Compare EVERY cached trading day with local cache (NO 40-day cap -> 0 gaps even after 1+ year!)
+        missing_inv = [ds for ds in all_d_strs if ds not in merged_inv and ds not in merged_inv_no_data]
+        if kr_reg and all_d_strs:
+            today_kr_str = kr_mkt["kr_now"].strftime("%Y%m%d")
+            if today_kr_str in all_d_strs and today_kr_str not in missing_inv:
+                missing_inv.append(today_kr_str)
+
+        if missing_inv:
+            cutoff_holiday_str = (kr_mkt["kr_now"].date() - datetime.timedelta(days=3)).strftime("%Y%m%d")
+
+            def _fetch_inv_day(dt_str):
+                try:
+                    resp = sess.get(f"https://m.stock.naver.com/api/index/KOSPI/trend?bizdate={dt_str}", headers=HEADERS, timeout=4)
+                    if resp.status_code == 200:
+                        j = resp.json()
+                        if j and j.get("bizdate") == dt_str:
+                            def _pv(v):
+                                return float(str(v).replace(",", "").replace("+", "").strip()) if v else 0.0
+                            return dt_str, {
+                                "Retail": _pv(j.get("personalValue")),
+                                "Foreign": _pv(j.get("foreignValue")),
+                                "Institution": _pv(j.get("institutionalValue")),
+                            }, True
+                        return dt_str, None, True
+                except Exception:
+                    pass
+                return dt_str, None, False
+
+            with ThreadPoolExecutor(max_workers=16) as ex:
+                for k_dt, v_dict, http_ok in ex.map(_fetch_inv_day, missing_inv):
+                    if v_dict is not None:
+                        merged_inv[k_dt] = v_dict
+                        merged_inv_no_data.discard(k_dt)
+                    elif http_ok and k_dt < cutoff_holiday_str:
+                        # Confirmed past Korean market holiday (HTTP 200 with no bizdate) -> remember so not retried
+                        merged_inv_no_data.add(k_dt)
+        ts_inv = now_ts
+        changed = True
+
+    # ── M1: US Treasury TIC + NY Fed Official Target Rate (12h EOD) ──
+    merged_tic = old_tic
+    merged_fed = old_fed
+    if need_macro:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_tic = ex.submit(fetch_treasury_tic_equity, sess, 8)
+            f_fed = ex.submit(fetch_nyfed_target_rate, "2019-01-01", sess, 6)
+            try:
+                nt = f_tic.result()
+                if not nt.empty:
+                    merged_tic = nt.combine_first(old_tic).sort_index() if not old_tic.empty else nt
+            except Exception:
+                pass
+            try:
+                nf = f_fed.result()
+                if not nf.empty:
+                    merged_fed = nf.combine_first(old_fed).sort_index() if not old_fed.empty else nf
+            except Exception:
+                pass
+        ts_macro = now_ts
+        changed = True
+
+    # ── M2: MoneyLand DRAM/NAND Cumulative Merge (6h EOD) ──
+    merged_dram = old_dram
+    if need_dram:
+        try:
+            r_dr = sess.get("https://moneyland.co.kr/moneyweb/api/dram_dashboard.json", headers={**HEADERS, "Accept": "application/json, text/plain, */*"}, timeout=8)
+            if r_dr.status_code == 200:
+                merged_dram = _merge_dram_dashboard(old_dram, r_dr.json())
+        except Exception:
+            pass
+        ts_dram = now_ts
+        changed = True
+
+    # ── M6: 3-Market Historical Breadth (Dynamic Long-Gap Catch-Up via Keep-Alive Yahoo v8!) ──
+    merged_breadth = dict(old_breadth)
+    if need_breadth and tickers_json_path and os.path.exists(tickers_json_path):
+        try:
+            with open(tickers_json_path, "r", encoding="utf-8") as f:
+                tk_cfg = _json.load(f)
+            today_norm_b = pd.Timestamp.now().normalize()
+            market_specs = [
+                ("kospi", tk_cfg.get("kospi", []), False, kr_exp_dt, kr_reg),
+                ("kosdaq", tk_cfg.get("kosdaq", []), False, kr_exp_dt, kr_reg),
+                ("ndx", tk_cfg.get("ndx", []), True, us_exp_dt, us_reg),
+            ]
+            for mkey, tlist, is_us_m, m_exp_dt, m_is_reg in market_specs:
+                if not tlist:
+                    continue
+                ob = old_breadth.get(mkey, pd.DataFrame())
+                has_ob = (isinstance(ob, pd.DataFrame) and len(ob) > 200 and not force_backfill)
+                if has_ob:
+                    last_m_dt = pd.to_datetime(ob.index.max()).normalize()
+                    # Skip closed market that is already up-to-date unless force_refresh
+                    if (not force_refresh) and (not m_is_reg) and (last_m_dt >= m_exp_dt):
+                        continue
+                    gap_m = max(0, (today_norm_b - last_m_dt).days)
+                    # Minimum "1mo" so diff() always has clean overlap; automatically expands to 3mo/1y/10y!
+                    use_rng = "1mo" if gap_m <= 20 else _pick_yahoo_range_for_gap(gap_m)
+                    use_sd = "2019-12-20" if use_rng == "10y" else None
+                else:
+                    use_rng = "10y"
+                    use_sd = "2019-12-20"
+                close_map = {}
+                with ThreadPoolExecutor(max_workers=16) as ex:
+                    futs_b = {
+                        ex.submit(fetch_yahoo_v8_ohlcv, sym, use_sd, use_rng, sess, 6, False): sym
+                        for sym in tlist
+                    }
+                    for fut, sym in futs_b.items():
+                        try:
+                            d_sym = fut.result()
+                            if d_sym is not None and not d_sym.empty and "Close" in d_sym.columns:
+                                close_map[sym] = d_sym["Close"]
+                        except Exception:
+                            pass
+                if close_map:
+                    df_p = pd.DataFrame(close_map).sort_index()
+                    nb = _compute_breadth_from_closes(df_p, is_us=is_us_m)
+                    if not nb.empty:
+                        nb = nb.loc[nb.index >= pd.Timestamp("2020-01-01")]
+                        if has_ob:
+                            merged_breadth[mkey] = nb.combine_first(ob).sort_index()
+                        else:
+                            merged_breadth[mkey] = nb.sort_index()
+            ts_breadth = now_ts
+            changed = True
+        except Exception:
+            pass
+
+    sess.close()
+
+    if changed:
+        cache_out = {
+            "version": 1,
+            "saved_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "ts_macro": ts_macro,
+            "ts_dram": ts_dram,
+            "ts_kofia": ts_kofia,
+            "ts_kofia_fail": ts_kofia_fail,
+            "ts_kr_yf": ts_kr_yf,
+            "ts_inv": ts_inv,
+            "ts_breadth": ts_breadth,
+            "kr_yf": merged_kr_yf,
+            "kofia": merged_kofia,
+            "inv_history": merged_inv,
+            "inv_no_data": sorted(list(merged_inv_no_data)),
+            "breadth": merged_breadth,
+            "tic": merged_tic,
+            "fed": merged_fed,
+            "dram": merged_dram,
+        }
+        _atomic_save_gzip_pickle(resolved_path, cache_out)
+
+    return {
+        "kr_yf": merged_kr_yf,
+        "kofia": merged_kofia,
+        "inv_history": merged_inv,
+        "breadth": merged_breadth,
+        "tic": merged_tic,
+        "fed": merged_fed,
+        "dram": merged_dram,
+        "meta": {
+            "mode": "mon_backfill" if force_backfill else ("mon_delta" if changed else "mon_cache_hit"),
+            "kr_state": kr_mkt["state"],
+            "cache_path": resolved_path,
+        },
+    }
