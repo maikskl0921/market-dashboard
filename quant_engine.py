@@ -814,10 +814,15 @@ def compute_swing_ground_truth(df_target, price_col="QQQ"):
     n = len(lp)
 
     is_soxx = ("SOXX" in str(price_col).upper())
+    is_def = ("PORT_DEF" in str(price_col).upper())
     if is_soxx:
         prior_dd, prior_ru = 0.10, 0.12
         fwd_rev_b, fwd_rev_t = 0.11, 0.10
         tol_b, tol_t = 0.045, 0.040
+    elif is_def:
+        prior_dd, prior_ru = 0.04, 0.05
+        fwd_rev_b, fwd_rev_t = 0.045, 0.040
+        tol_b, tol_t = 0.020, 0.018
     else:
         prior_dd, prior_ru = 0.06, 0.08
         fwd_rev_b, fwd_rev_t = 0.07, 0.06
@@ -1016,7 +1021,12 @@ def enrich_asset_log_features(df_in, asset_col="QQQ"):
     neg_mf = rmf.where(tp < tp.shift(1), 0.0).rolling(14, min_periods=5).sum()
     _set("MFI_14", 100.0 - 100.0 / (1.0 + pos_mf / (neg_mf + 1e-9)))
 
-    mfm = ((P - L) - (H - P)) / (H - L + 1e-9)
+    if float((H - L).abs().max()) < 1e-9:
+        h_eff = P.rolling(3, min_periods=1).max()
+        l_eff = P.rolling(3, min_periods=1).min()
+        mfm = ((P - l_eff) - (h_eff - P)) / (h_eff - l_eff + 1e-9)
+    else:
+        mfm = ((P - L) - (H - P)) / (H - L + 1e-9)
     _set("CMF_20", (mfm * V).rolling(20, min_periods=5).sum() / (V.rolling(20, min_periods=5).sum() + 1e-9))
 
     lv = np.log(V + 1.0)
@@ -1504,11 +1514,11 @@ def compute_tight_price_range(series, pad_frac=0.02):
     return [pmin - pad, pmax + pad]
 
 
-def compute_pinned_band_axis(v_min, v_max, frac_lo=0.20, frac_hi=0.98, n_ticks=5, is_int=False, suffix=""):
+def compute_pinned_band_axis(v_min, v_max, frac_lo=0.18, frac_hi=0.98, n_ticks=5, is_int=False, suffix=""):
     """
-    Pin a secondary Y-axis strictly inside vertical screen fraction [frac_lo, frac_hi] (default 20%~98%),
+    Pin a secondary Y-axis strictly inside vertical screen fraction [frac_lo, frac_hi] (default 18%~98%),
     locked via fixedrange=True so panning/zooming the price Y-axis NEVER shifts the indicator band.
-    Lowest value maps to 20% (cleanly above 0~10% volume bars) and highest value maps to 98% (full height without top clipping).
+    Lowest value maps to 18% (cleanly above 0~10% volume bars) and highest value maps to 98% (full height without top clipping).
     """
     lo = float(v_min) if np.isfinite(v_min) else 0.0
     hi = float(v_max) if np.isfinite(v_max) else 1.0
@@ -1573,15 +1583,23 @@ def _get_primary_axes_info(fig):
     return resolved, max(used_y_nums) + 1
 
 
-def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, base_frac=0.20, top_frac=1.00, preserve_alpha=False):
+def add_detection_bars_to_chart(
+    fig, hd_dates, stage_conds, hover_fn, row=1,
+    base_frac=0.18, top_frac=0.58, preserve_alpha=False,
+    border_color="rgba(0, 0, 255, 0.3)", signal_prefix="", carrier_name="감지신호"
+):
     """
     Draw colored detection bars STRICTLY BEHIND all other chart traces (price, MAs, secondary lines, volume):
-    - Uses Plotly `shapes` (`type="rect"`, `layer="below"`, `yref="{ref_y} domain"`, `y0=0.20`, `y1=1.00`)
+    - Uses Plotly `shapes` (`type="rect"`, `layer="below"`, `yref="{ref_y} domain"`, `y0=base_frac`, `y1=top_frac`)
       so bars render in SVG's back-most `.layer-below`, completely behind every trace and immune to price Y-axis zoom/pan!
     - Styling: fill alpha `0.60` (or preserved per-stage alpha when `preserve_alpha=True`) embedded inside `fillcolor`,
-      with shape `opacity=1.0` so `line=dict(color="rgba(0, 0, 0, 0.3)", width=0.5)` has exact independent alpha 0.3!
-    - Adds zero-opacity hover carrier traces on a hidden overlay axis so `x unified` hover still shows stage alerts!
+      with shape `opacity=1.0` so `line=dict(color=border_color, width=0.5)` has exact independent alpha!
+    - Adds ONE single full-length hover carrier aligned 1:1 with `hd_dates` using per-point `hoverinfo`
+      (`"text"` on detected dates, `"none"` on non-detected dates) with finite `y=y_mid` everywhere:
+      this guarantees 0px exact-date snapping and ZERO adjacent-date bleed / duplicate signals in `x unified` hover!
     """
+    if hd_dates is None or len(hd_dates) == 0 or not stage_conds:
+        return
     primary_pairs, next_y = _get_primary_axes_info(fig)
     row_idx = max(0, min(len(primary_pairs) - 1, int(row) - 1))
     _, ref_y, ref_x = primary_pairs[row_idx]
@@ -1590,10 +1608,19 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
     det_y_key = f"yaxis{next_y}"
     y_domain_ref = f"{ref_y} domain"
 
+    n_dates = len(hd_dates)
+    y_mid = (float(base_frac) + float(top_frac)) * 0.5
+    hover_txt = [""] * n_dates
+    hover_info = ["none"] * n_dates
+    marker_colors = ["rgba(0, 0, 0, 0)"] * n_dates
     new_shapes = []
     added_any = False
-    for cond_arr, bar_rgba, _hex, lbl in stage_conds:
-        idx_d = np.flatnonzero(cond_arr)
+
+    for cond_arr, bar_rgba, bar_hex, lbl in stage_conds:
+        arr_bool = np.asarray(cond_arr, dtype=bool)
+        if len(arr_bool) > n_dates:
+            arr_bool = arr_bool[:n_dates]
+        idx_d = np.flatnonzero(arr_bool)
         if len(idx_d) > 0:
             added_any = True
             s_rgba = str(bar_rgba)
@@ -1601,6 +1628,11 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
                 fill_rgba = s_rgba
             else:
                 fill_rgba = re.sub(r",\s*[0-9.]+\s*\)$", ", 0.60)", s_rgba) if s_rgba.startswith("rgba(") else s_rgba
+            raw_tpl = hover_fn(bar_rgba, arr_bool) if callable(hover_fn) else str(lbl)
+            clean_msg = str(raw_tpl).replace("<extra></extra>", "").strip()
+            if signal_prefix and (signal_prefix.strip() not in clean_msg):
+                clean_msg = f"{signal_prefix}{clean_msg}"
+            dot_col = str(bar_hex) if bar_hex else s_rgba
             for i_pos in idx_d:
                 fi = float(i_pos)
                 new_shapes.append(
@@ -1614,27 +1646,31 @@ def add_detection_bars_to_chart(fig, hd_dates, stage_conds, hover_fn, row=1, bas
                         y1=float(top_frac),
                         fillcolor=fill_rgba,
                         opacity=1.0,
-                        line=dict(color="rgba(0, 0, 0, 0.3)", width=0.5),
+                        line=dict(color=str(border_color), width=0.5),
                         layer="below",
                     )
                 )
-            # Invisible hover carrier so x-unified tooltip still reports the exact stage color
-            h_tpl = hover_fn(bar_rgba, cond_arr) if callable(hover_fn) else f"{lbl}<extra></extra>"
-            fig.add_trace(
-                go.Scatter(
-                    x=[hd_dates[i] for i in idx_d],
-                    y=[0.60] * len(idx_d),
-                    mode="markers",
-                    name=lbl,
-                    xaxis=ref_x,
-                    yaxis=det_y_short,
-                    marker=dict(size=0.1, color=bar_rgba, opacity=0.0),
-                    showlegend=False,
-                    hovertemplate=h_tpl,
-                )
-            )
+                hover_txt[int(i_pos)] = clean_msg
+                hover_info[int(i_pos)] = "text"
+                marker_colors[int(i_pos)] = dot_col
 
     if added_any:
+        # Single full-length hover carrier: EVERY date has finite y=y_mid so distance=0px on exact date,
+        # and hoverinfo="none" cleanly drops non-detected dates in Plotly `x unified` mode (0 duplicates!).
+        fig.add_trace(
+            go.Scatter(
+                x=list(hd_dates),
+                y=[y_mid] * n_dates,
+                text=hover_txt,
+                hoverinfo=hover_info,
+                mode="markers",
+                name=str(carrier_name),
+                xaxis=ref_x,
+                yaxis=det_y_short,
+                marker=dict(size=0.1, color=marker_colors, opacity=0.0),
+                showlegend=False,
+            )
+        )
         existing_shapes = list(fig.layout.shapes) if fig.layout.shapes else []
         fig.update_layout(
             shapes=existing_shapes + new_shapes,
@@ -2023,6 +2059,41 @@ def _compute_breadth_from_closes(df_p, is_us=False):
     return df_b
 
 
+def fetch_naver_index_sise_ohlcv(code="KOSPI", start_date="2018-01-01", session=None, timeout=8):
+    """
+    Fetch 100% official KRX daily index Close & Volume (천주) from Naver `siseJson.naver`.
+    Guarantees exact KST trading dates (ZERO Yahoo UTC Sunday drift, ZERO missing/zero open-day volumes)
+    and works reliably from both domestic and overseas (Streamlit Cloud) servers.
+    """
+    import ast as _ast
+    s = session or _make_keepalive_session(pool_size=4)
+    st_ymd = pd.to_datetime(start_date).strftime("%Y%m%d")
+    ed_ymd = (datetime.date.today() + datetime.timedelta(days=2)).strftime("%Y%m%d")
+    url = f"https://api.finance.naver.com/siseJson.naver?symbol={code}&requestType=1&startTime={st_ymd}&endTime={ed_ymd}&timeframe=day"
+    try:
+        r = s.get(url, headers=HEADERS, timeout=timeout)
+        if r.status_code != 200 or not r.text.strip():
+            return pd.DataFrame()
+        rows = _ast.literal_eval(r.text.strip())
+        if not rows or len(rows) < 2:
+            return pd.DataFrame()
+        hdr = rows[0]
+        df_s = pd.DataFrame(rows[1:], columns=hdr)
+        dt_col = "날짜" if "날짜" in df_s.columns else df_s.columns[0]
+        c_col = "종가" if "종가" in df_s.columns else df_s.columns[4]
+        v_col = "거래량" if "거래량" in df_s.columns else df_s.columns[5]
+        df_out = pd.DataFrame({
+            "Date": pd.to_datetime(df_s[dt_col].astype(str).str.strip(), format="%Y%m%d", errors="coerce"),
+            "Close": pd.to_numeric(df_s[c_col], errors="coerce"),
+            "Volume": pd.to_numeric(df_s[v_col], errors="coerce"),
+        }).dropna(subset=["Date", "Close"])
+        df_out = df_out[(df_out["Close"] > 0) & (df_out["Date"].dt.weekday < 5)]
+        df_out = df_out.drop_duplicates("Date", keep="last").set_index("Date").sort_index()
+        return df_out
+    except Exception:
+        return pd.DataFrame()
+
+
 def fetch_incremental_monitoring_raw(
     cache_path,
     tickers_json_path=None,
@@ -2136,8 +2207,24 @@ def fetch_incremental_monitoring_raw(
     else:
         need_breadth = ((last_br_kr_dt < kr_exp_dt) or (last_br_us_dt < us_exp_dt)) and ((now_ts - ts_breadth) >= 3600.0)
 
-    # Live Naver KOSPI/KOSDAQ overlay ONLY during KRX regular hours or when refreshing
-    need_live_kr_idx = kr_reg or need_kr_yf
+    # Detect corrupted Yahoo UTC weekend rows or zero/NaN Volume on cached KOSPI/KOSDAQ -> trigger 0.3s Naver repair!
+    def _kr_idx_needs_repair(d_idx):
+        if not isinstance(d_idx, pd.DataFrame) or d_idx.empty or "Volume" not in d_idx.columns:
+            return True
+        d20 = d_idx.loc[d_idx.index >= pd.Timestamp("2020-01-01")]
+        if d20.empty:
+            return True
+        if (d20.index.weekday >= 5).any():
+            return True
+        v_s = pd.to_numeric(d20["Volume"], errors="coerce")
+        if (v_s.isna() | (v_s <= 0)).any():
+            return True
+        return False
+
+    need_kr_vol_repair = _kr_idx_needs_repair(old_kr_yf.get("^KS11")) or _kr_idx_needs_repair(old_kr_yf.get("^KQ11"))
+
+    # Live Naver KOSPI/KOSDAQ overlay ONLY during KRX regular hours, refreshing, or repairing volumes
+    need_live_kr_idx = kr_reg or need_kr_yf or need_kr_vol_repair
 
     any_network = need_macro or need_dram or need_kr_yf or need_kofia or need_inv or need_breadth or need_live_kr_idx
 
@@ -2156,14 +2243,15 @@ def fetch_incremental_monitoring_raw(
     sess = _make_keepalive_session(pool_size=24)
     changed = False
 
-    # ── M5: Yahoo Korean Indices / Samsung / Hynix / USD-KRW (Dynamic Long-Gap Catch-Up!) ──
+    # ── M5: Korean Indices (Official KRX/Naver siseJson: 0 UTC drift, 0 zero-volume!) + Samsung/Hynix/KRW=X ──
     merged_kr_yf = dict(old_kr_yf)
     if need_kr_yf:
         today_norm = pd.Timestamp.now().normalize()
         gap_kr = max(0, (today_norm - last_ks11_dt).days)
+        yf_only_kr_syms = ["005930.KS", "000660.KS", "KRW=X"]
         with ThreadPoolExecutor(max_workers=6) as ex:
             futs = {}
-            for s in kr_syms:
+            for s in yf_only_kr_syms:
                 s_ok = (s in old_kr_yf and isinstance(old_kr_yf[s], pd.DataFrame) and len(old_kr_yf[s]) > 200 and not force_backfill)
                 if has_kr_base and s_ok:
                     s_last = pd.to_datetime(old_kr_yf[s].index.max()).normalize()
@@ -2188,39 +2276,48 @@ def fetch_incremental_monitoring_raw(
                     else:
                         mdf = fdf.combine_first(odf)
                     mdf = mdf.loc[mdf.index >= pd.Timestamp("2018-01-01")]
+                    if s != "KRW=X":
+                        mdf = mdf[mdf.index.weekday < 5]
                     merged_kr_yf[s] = mdf[~mdf.index.duplicated(keep="last")].sort_index()
         ts_kr_yf = now_ts
         changed = True
 
-    # Live Naver KOSPI / KOSDAQ latest index close overlay (~0.2s)
+    # Official KRX/Naver siseJson for KOSPI (^KS11) & KOSDAQ (^KQ11): exact KST open days + real positive volumes!
     latest_nav_kp_dt = None
     if need_live_kr_idx:
         for code, sym in (("KOSPI", "^KS11"), ("KOSDAQ", "^KQ11")):
             try:
-                rn = sess.get(f"https://m.stock.naver.com/api/index/{code}/price?pageSize=10&page=1", headers=HEADERS, timeout=4)
-                if rn.status_code == 200:
-                    recs = {}
-                    for item in rn.json():
-                        dt_s = item.get("localTradedAt")
-                        cs = str(item.get("closePrice", "0")).replace(",", "").strip()
-                        if dt_s and cs:
-                            recs[pd.to_datetime(dt_s).normalize()] = float(cs)
-                    if recs:
-                        s_nav = pd.Series(recs).sort_index()
-                        if code == "KOSPI":
-                            latest_nav_kp_dt = s_nav.index[-1]
-                        base_df = merged_kr_yf.get(sym, pd.DataFrame(columns=["Close", "Volume"])).copy()
-                        for dt_k, val_k in s_nav.items():
-                            if dt_k in base_df.index:
-                                base_df.loc[dt_k, "Close"] = val_k
-                            else:
-                                base_df.loc[dt_k, "Close"] = val_k
-                                if "Volume" in base_df.columns:
-                                    base_df.loc[dt_k, "Volume"] = np.nan
-                        merged_kr_yf[sym] = base_df.sort_index()
-                        changed = True
+                old_idx_df = merged_kr_yf.get(sym, pd.DataFrame(columns=["Close", "Volume"]))
+                need_full_sise = force_backfill or _kr_idx_needs_repair(old_idx_df) or len(old_idx_df) < 200
+                if need_full_sise:
+                    st_fetch = "2018-01-01"
+                else:
+                    st_fetch = (pd.to_datetime(old_idx_df.index.max()).normalize() - pd.Timedelta(days=14)).strftime("%Y-%m-%d")
+                nav_df = fetch_naver_index_sise_ohlcv(code, start_date=st_fetch, session=sess, timeout=8)
+                if not nav_df.empty:
+                    if code == "KOSPI":
+                        latest_nav_kp_dt = nav_df.index[-1]
+                    if need_full_sise or old_idx_df.empty:
+                        merged_kr_yf[sym] = nav_df
+                    else:
+                        comb = nav_df.combine_first(old_idx_df)
+                        comb = comb[comb.index.weekday < 5]
+                        merged_kr_yf[sym] = comb[~comb.index.duplicated(keep="last")].sort_index()
+                    changed = True
             except Exception:
                 pass
+            # Fallback to Yahoo only if Naver failed completely and cache is empty
+            if sym not in merged_kr_yf or merged_kr_yf[sym].empty:
+                try:
+                    fb_df = fetch_yahoo_v8_ohlcv(sym, "2018-01-01", "10y", sess, 8, True)
+                    if not fb_df.empty:
+                        keep_c = [c for c in ["Close", "Volume"] if c in fb_df.columns]
+                        fb_df = fb_df[keep_c]
+                        fb_df = fb_df[fb_df.index.weekday < 5]
+                        merged_kr_yf[sym] = fb_df
+                        changed = True
+                except Exception:
+                    pass
 
     # ── M3: KOFIA FreeSIS (10d Incremental Delta) + Naver Global Fallback ──
     merged_kofia = old_kofia.copy() if isinstance(old_kofia, pd.DataFrame) else pd.DataFrame()
