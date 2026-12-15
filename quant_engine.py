@@ -35,6 +35,14 @@ def _make_keepalive_session(pool_size=20):
     sess.mount("http://", adapter)
     return sess
 
+DETECTION_FILL_ALPHA = 0.30
+DETECTION_BORDER_ALPHA = 0.15
+BOT_ACCENT_RGBA = f"rgba(0, 0, 255, {DETECTION_BORDER_ALPHA:.2f})"
+TOP_ACCENT_RGBA = f"rgba(255, 0, 0, {DETECTION_BORDER_ALPHA:.2f})"
+SCORE_BOT_RGBA = "rgba(0, 0, 255, 0.25)"
+SCORE_TOP_RGBA = "rgba(255, 0, 0, 0.25)"
+VOLUME_BAR_RGBA = "rgba(0, 0, 0, 0.10)"
+
 STAGE_HEX = {
     1: "#D50000",
     2: "#EF6C00",
@@ -53,6 +61,16 @@ STAGE_RGBA = {
     5: "rgba(129, 212, 250, 1.0)",
     6: "rgba(40, 53, 147, 1.0)",
     7: "rgba(156, 39, 176, 1.0)",
+}
+
+STAGE_FILL_RGBA = {
+    1: f"rgba(213, 0, 0, {DETECTION_FILL_ALPHA:.2f})",
+    2: f"rgba(239, 108, 0, {DETECTION_FILL_ALPHA:.2f})",
+    3: f"rgba(251, 192, 45, {DETECTION_FILL_ALPHA:.2f})",
+    4: f"rgba(76, 175, 80, {DETECTION_FILL_ALPHA:.2f})",
+    5: f"rgba(129, 212, 250, {DETECTION_FILL_ALPHA:.2f})",
+    6: f"rgba(40, 53, 147, {DETECTION_FILL_ALPHA:.2f})",
+    7: f"rgba(156, 39, 176, {DETECTION_FILL_ALPHA:.2f})",
 }
 
 STAGE_NAMES = {
@@ -1514,11 +1532,11 @@ def compute_tight_price_range(series, pad_frac=0.02):
     return [pmin - pad, pmax + pad]
 
 
-def compute_pinned_band_axis(v_min, v_max, frac_lo=0.18, frac_hi=0.98, n_ticks=5, is_int=False, suffix=""):
+def compute_pinned_band_axis(v_min, v_max, frac_lo=0.28, frac_hi=0.98, n_ticks=5, is_int=False, suffix=""):
     """
-    Pin a secondary Y-axis strictly inside vertical screen fraction [frac_lo, frac_hi] (default 18%~98%),
+    Pin a secondary Y-axis strictly inside vertical screen fraction [frac_lo, frac_hi] (default 28%~98%),
     locked via fixedrange=True so panning/zooming the price Y-axis NEVER shifts the indicator band.
-    Lowest value maps to 18% (cleanly above 0~10% volume bars) and highest value maps to 98% (full height without top clipping).
+    Lowest value maps to frac_lo and highest value maps to frac_hi (cleanly separated from 0~28% volume bars).
     """
     lo = float(v_min) if np.isfinite(v_min) else 0.0
     hi = float(v_max) if np.isfinite(v_max) else 1.0
@@ -1585,15 +1603,15 @@ def _get_primary_axes_info(fig):
 
 def add_detection_bars_to_chart(
     fig, hd_dates, stage_conds, hover_fn, row=1,
-    base_frac=0.18, top_frac=0.58, preserve_alpha=False,
-    border_color="rgba(0, 0, 255, 0.3)", signal_prefix="", carrier_name="감지신호"
+    base_frac=0.28, top_frac=0.63, preserve_alpha=False,
+    border_color=BOT_ACCENT_RGBA, signal_prefix="", carrier_name="감지신호"
 ):
     """
     Draw colored detection bars STRICTLY BEHIND all other chart traces (price, MAs, secondary lines, volume):
     - Uses Plotly `shapes` (`type="rect"`, `layer="below"`, `yref="{ref_y} domain"`, `y0=base_frac`, `y1=top_frac`)
       so bars render in SVG's back-most `.layer-below`, completely behind every trace and immune to price Y-axis zoom/pan!
-    - Styling: fill alpha `0.60` (or preserved per-stage alpha when `preserve_alpha=True`) embedded inside `fillcolor`,
-      with shape `opacity=1.0` so `line=dict(color=border_color, width=0.5)` has exact independent alpha!
+    - Styling: fill alpha `DETECTION_FILL_ALPHA` (`0.30`, 70% transparent; synced 1:1 with signal table date cells) embedded inside `fillcolor`,
+      with shape `opacity=1.0` so `line=dict(color=border_color, width=0.5)` has exact independent alpha (`0.30`)!
     - Adds ONE single full-length hover carrier aligned 1:1 with `hd_dates` using per-point `hoverinfo`
       (`"text"` on detected dates, `"none"` on non-detected dates) with finite `y=y_mid` everywhere:
       this guarantees 0px exact-date snapping and ZERO adjacent-date bleed / duplicate signals in `x unified` hover!
@@ -1627,7 +1645,7 @@ def add_detection_bars_to_chart(
             if preserve_alpha:
                 fill_rgba = s_rgba
             else:
-                fill_rgba = re.sub(r",\s*[0-9.]+\s*\)$", ", 0.60)", s_rgba) if s_rgba.startswith("rgba(") else s_rgba
+                fill_rgba = re.sub(r",\s*[0-9.]+\s*\)$", f", {DETECTION_FILL_ALPHA:.2f})", s_rgba) if s_rgba.startswith("rgba(") else s_rgba
             raw_tpl = hover_fn(bar_rgba, arr_bool) if callable(hover_fn) else str(lbl)
             clean_msg = str(raw_tpl).replace("<extra></extra>", "").strip()
             if signal_prefix and (signal_prefix.strip() not in clean_msg):
@@ -1689,20 +1707,20 @@ def add_detection_bars_to_chart(
         )
 
 
-def add_custom_volume_series_to_chart(fig, x_vals, vols, row=1, start_idx=0, max_frac=0.10, name="거래량"):
+def add_custom_volume_series_to_chart(fig, x_vals, vols, row=1, start_idx=0, max_frac=0.28, name="거래량"):
     """
     Add a volume bar overlay for a specific subplot row using an arbitrary aligned volume sequence,
-    pinned strictly to bottom 0~10% (`rgba(0, 0, 0, 0.20)`, white 0.5px border, `fixedrange=True`).
+    pinned strictly to bottom 0~max_frac using FULL-PERIOD max volume (`zorder=-10` back-most trace layer,
+    `VOLUME_BAR_RGBA = rgba(0, 0, 0, 0.10)`, white 0.5px border, `fixedrange=True`) so panning/zooming
+    into past crash periods NEVER invades the detection bar band above!
     """
     if x_vals is None or vols is None or len(x_vals) == 0 or len(vols) != len(x_vals):
         return
     v_arr = pd.to_numeric(pd.Series(vols), errors="coerce").fillna(0.0).values
-    if float(np.nanmax(v_arr)) <= 0:
+    v_max_all = float(np.nanmax(v_arr)) if len(v_arr) > 0 else 0.0
+    if v_max_all <= 0:
         return
-    s_i = max(0, min(len(v_arr) - 1, int(start_idx))) if start_idx else 0
-    v_slice = v_arr[s_i:] if s_i < len(v_arr) else v_arr
-    v_max = float(np.nanmax(v_slice)) if len(v_slice) > 0 and float(np.nanmax(v_slice)) > 0 else float(np.nanmax(v_arr))
-    v_top = v_max / max(0.05, float(max_frac))
+    v_top = v_max_all / max(0.05, float(max_frac))
 
     primary_pairs, next_y = _get_primary_axes_info(fig)
     row_idx = max(0, min(len(primary_pairs) - 1, int(row) - 1))
@@ -1717,7 +1735,8 @@ def add_custom_volume_series_to_chart(fig, x_vals, vols, row=1, start_idx=0, max
             name=name,
             xaxis=ref_x,
             yaxis=vol_y_short,
-            marker_color="rgba(0, 0, 0, 0.20)",
+            zorder=-10,
+            marker_color=VOLUME_BAR_RGBA,
             marker_line_width=0.5,
             marker_line_color="white",
             showlegend=False,
@@ -1741,12 +1760,13 @@ def add_custom_volume_series_to_chart(fig, x_vals, vols, row=1, start_idx=0, max
     )
 
 
-def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_idx=0, max_frac=0.10):
+def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_idx=0, max_frac=0.28):
     """
     Universal Plotly Volume Bar overlay helper:
-    - Draws real share Volume bars (`rgba(0, 0, 0, 0.20)`, white 0.5px border) on a dedicated invisible
-      overlaid Y-axis pinned strictly to bottom 0~10% (`range=[0, v_max / 0.10]`, `fixedrange=True`),
-      completely separated from 20~100% detection bars above!
+    - Draws real share Volume bars (`VOLUME_BAR_RGBA = rgba(0, 0, 0, 0.10)`, white 0.5px border, `zorder=-10`
+      back-most trace layer) on a dedicated invisible overlaid Y-axis pinned strictly to bottom 0~max_frac
+      using FULL-PERIOD (`2020~현재`) max volume (`range=[0, v_max_all / max_frac]`, `fixedrange=True`),
+      guaranteeing ZERO invasion into upper detection bar bands even when panning/zooming to past crashes!
     """
     if df_source is None or len(df_source) == 0:
         return
@@ -1756,10 +1776,8 @@ def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_id
     vols = pd.to_numeric(df_source[vol_col], errors="coerce").fillna(0.0).values
     if len(vols) != len(hd_dates):
         return
-    s_i = max(0, min(len(vols) - 1, int(start_idx))) if start_idx else 0
-    v_slice = vols[s_i:] if s_i < len(vols) else vols
-    v_max = float(np.nanmax(v_slice)) if len(v_slice) > 0 and np.nanmax(v_slice) > 0 else 1.0
-    v_top = v_max / max(0.05, float(max_frac))
+    v_max_all = float(np.nanmax(vols)) if len(vols) > 0 and float(np.nanmax(vols)) > 0 else 1.0
+    v_top = v_max_all / max(0.05, float(max_frac))
 
     primary_pairs, next_y = _get_primary_axes_info(fig)
     layout_upd = {"barmode": "overlay"}
@@ -1774,7 +1792,8 @@ def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_id
                 name="거래량",
                 xaxis=ref_x,
                 yaxis=vol_y_short,
-                marker_color="rgba(0, 0, 0, 0.20)",
+                zorder=-10,
+                marker_color=VOLUME_BAR_RGBA,
                 marker_line_width=0.5,
                 marker_line_color="white",
                 showlegend=False,
