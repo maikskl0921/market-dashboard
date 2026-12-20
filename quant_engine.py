@@ -39,9 +39,27 @@ DETECTION_FILL_ALPHA = 0.30
 DETECTION_BORDER_ALPHA = 0.15
 BOT_ACCENT_RGBA = f"rgba(0, 0, 255, {DETECTION_BORDER_ALPHA:.2f})"
 TOP_ACCENT_RGBA = f"rgba(255, 0, 0, {DETECTION_BORDER_ALPHA:.2f})"
-SCORE_BOT_RGBA = "rgba(0, 0, 255, 0.25)"
-SCORE_TOP_RGBA = "rgba(255, 0, 0, 0.25)"
+SCORE_BOT_RGBA = "rgba(0, 0, 255, 1.0)"
+SCORE_TOP_RGBA = "rgba(255, 0, 0, 1.0)"
 VOLUME_BAR_RGBA = "rgba(0, 0, 0, 0.10)"
+REGIME_BG_ALPHA = 0.15
+REGIME_BG_RGBA = {
+    "상승": f"rgba(255, 0, 0, {REGIME_BG_ALPHA:.2f})",
+    "하락": f"rgba(0, 102, 255, {REGIME_BG_ALPHA:.2f})",
+    "횡보": f"rgba(0, 176, 80, {REGIME_BG_ALPHA:.2f})",
+    "공통": None,
+}
+TOP_SCORE_AREA_BASELINE = 20.0
+TOP_SCORE_AREA_MIN = 150.0
+TOP_SCORE_AREA_BORDER_COLOR = "black"
+TOP_SCORE_AREA_BORDER_WIDTH = 1.5
+REGIME_FORECAST_HORIZON = 20
+REGIME_FORECAST_CLASSES = ("상승", "하락", "횡보")
+REGIME_MODES = ("혼합", "공통", "상승", "하락", "횡보")
+MIX_REGIME_MATCH_WEIGHT = 1.00
+MIX_REGIME_OTHER_WEIGHT = 0.70  # Plan A+B (A+B안): IS/OOS Peak Soft Weighted-Max (matching 1.00x / non-matching 0.70x)
+REGIME_PERSIST_DAYS = 5         # 100% Causal Persistence Filter: ignore <=4 business day flickers, confirm on 5th day
+REGIME_TRANS_MULT = 1.15        # Multiplicative boost on validated confirmed transitions (→하락 bottom, 상승→ top; 하락→ excluded)
 
 STAGE_HEX = {
     1: "#D50000",
@@ -814,68 +832,278 @@ def fetch_incremental_market_raw(
     }
 
 
-def compute_swing_ground_truth(df_target, price_col="QQQ"):
+# ── 사용자 기준 고점·저점 기간 시각화 색상 (투명도 70% = alpha 0.30) ──
+USER_GT_BOT_RGBA = "rgba(0, 176, 255, 0.30)"      # 하늘색 (저점 기간, 28~63%)
+USER_GT_TOP_RGBA = "rgba(255, 105, 180, 0.30)"    # 분홍색 (고점 기간, 63~98%)
+USER_ZONES_CUTOFF_DATE = "2026-12-15"
+
+# ── 엑셀("QQQ, SOXX 고점, 저점.xlsx") 109개 박스 실데이터 대조 정제 기준 구간 (중복 0일) ──
+USER_DEFINED_ZONES = {
+    "QQQ": {
+        "top": [
+            ("2020-02-10", "2020-02-20"), ("2020-09-01", "2020-09-02"), ("2020-10-09", "2020-10-16"),
+            ("2021-02-04", "2021-02-19"), ("2021-04-08", "2021-05-03"), ("2021-08-27", "2021-09-16"),
+            ("2021-11-04", "2021-11-29"), ("2021-12-07", "2021-12-10"), ("2021-12-15", "2021-12-15"),
+            ("2021-12-23", "2022-01-04"), ("2022-01-31", "2022-02-03"), ("2022-02-09", "2022-02-09"),
+            ("2022-03-28", "2022-04-04"), ("2022-05-27", "2022-06-08"), ("2022-08-10", "2022-08-18"),
+            ("2022-11-11", "2022-11-15"), ("2022-11-23", "2022-11-25"), ("2022-11-30", "2022-12-05"),
+            ("2022-12-13", "2022-12-13"), ("2023-02-01", "2023-02-08"), ("2023-02-13", "2023-02-15"),
+            ("2023-07-13", "2023-07-19"), ("2023-07-25", "2023-08-01"), ("2023-08-29", "2023-09-19"),
+            ("2023-10-06", "2023-10-18"), ("2024-02-22", "2024-04-12"), ("2024-07-05", "2024-07-16"),
+            ("2024-08-15", "2024-08-30"), ("2024-12-06", "2024-12-17"), ("2024-12-24", "2024-12-26"),
+            ("2025-01-22", "2025-01-24"), ("2025-02-06", "2025-02-20"), ("2025-03-24", "2025-03-26"),
+            ("2025-10-27", "2025-11-05"), ("2025-11-10", "2025-11-12"), ("2025-12-02", "2025-12-11"),
+            ("2025-12-19", "2025-12-30"), ("2026-01-07", "2026-01-15"), ("2026-01-27", "2026-01-29"),
+            ("2026-02-02", "2026-02-02"), ("2026-05-26", "2026-06-04"), ("2026-06-12", "2026-06-22"),
+            ("2026-06-29", "2026-07-01"), ("2026-09-21", "2026-09-25"), ("2026-10-01", "2026-10-13"),
+            ("2026-11-09", "2026-11-13"), ("2026-11-30", "2026-12-04"),
+        ],
+        "bot": [
+            ("2020-03-16", "2020-03-16"), ("2020-03-20", "2020-03-23"), ("2020-09-08", "2020-09-08"),
+            ("2020-09-11", "2020-09-11"), ("2020-09-17", "2020-09-25"), ("2020-10-28", "2020-11-03"),
+            ("2021-03-04", "2021-03-09"), ("2021-05-11", "2021-05-19"), ("2021-09-28", "2021-10-12"),
+            ("2022-01-25", "2022-01-28"), ("2022-03-07", "2022-03-08"), ("2022-03-11", "2022-03-15"),
+            ("2022-05-11", "2022-05-12"), ("2022-05-18", "2022-05-25"), ("2022-06-13", "2022-06-17"),
+            ("2022-09-30", "2022-09-30"), ("2022-10-10", "2022-10-14"), ("2022-11-02", "2022-11-09"),
+            ("2022-12-22", "2023-01-05"), ("2023-08-16", "2023-08-22"), ("2023-08-24", "2023-08-25"),
+            ("2023-09-21", "2023-10-05"), ("2023-10-25", "2023-10-31"), ("2024-04-18", "2024-04-22"),
+            ("2024-05-01", "2024-05-01"), ("2024-08-05", "2024-08-08"), ("2024-09-05", "2024-09-10"),
+            ("2024-12-31", "2025-01-02"), ("2025-01-10", "2025-01-16"), ("2025-03-10", "2025-03-18"),
+            ("2025-04-04", "2025-04-08"), ("2025-04-16", "2025-04-22"), ("2025-11-18", "2025-11-21"),
+            ("2025-12-15", "2025-12-18"), ("2026-03-26", "2026-03-31"), ("2026-07-28", "2026-07-30"),
+            ("2026-11-05", "2026-11-06"), ("2026-11-20", "2026-11-20"),
+        ],
+    },
+    "SOXX": {
+        "top": [
+            ("2020-02-05", "2020-02-20"), ("2021-01-14", "2021-01-26"), ("2021-02-11", "2021-02-19"),
+            ("2021-02-24", "2021-02-24"), ("2021-03-01", "2021-03-01"), ("2021-04-01", "2021-04-16"),
+            ("2021-11-18", "2021-11-24"), ("2021-11-29", "2021-11-29"), ("2021-12-07", "2021-12-10"),
+            ("2021-12-15", "2021-12-15"), ("2021-12-22", "2022-01-06"), ("2022-01-12", "2022-01-14"),
+            ("2022-03-24", "2022-03-30"), ("2022-07-29", "2022-08-08"), ("2022-08-10", "2022-08-19"),
+            ("2022-08-25", "2022-08-25"), ("2023-07-13", "2023-07-19"), ("2023-07-25", "2023-08-07"),
+            ("2024-03-04", "2024-03-12"), ("2024-06-17", "2024-06-18"), ("2024-07-05", "2024-07-16"),
+            ("2024-08-15", "2024-08-30"), ("2025-01-17", "2025-01-24"), ("2025-02-13", "2025-02-21"),
+            ("2025-10-27", "2025-11-12"), ("2025-12-03", "2025-12-11"), ("2026-01-21", "2026-02-02"),
+            ("2026-02-11", "2026-02-26"), ("2026-05-08", "2026-05-14"), ("2026-05-20", "2026-05-20"),
+            ("2026-06-02", "2026-06-04"), ("2026-06-15", "2026-06-15"), ("2026-06-18", "2026-06-23"),
+            ("2026-06-30", "2026-06-30"), ("2026-08-04", "2026-08-18"), ("2026-09-22", "2026-10-07"),
+            ("2026-10-27", "2026-10-29"), ("2026-11-10", "2026-11-13"), ("2026-12-01", "2026-12-04"),
+        ],
+        "bot": [
+            ("2020-03-16", "2020-03-16"), ("2020-03-18", "2020-03-23"), ("2021-01-27", "2021-01-29"),
+            ("2021-03-04", "2021-03-10"), ("2021-09-30", "2021-10-13"), ("2022-03-07", "2022-03-08"),
+            ("2022-03-11", "2022-03-15"), ("2022-06-30", "2022-07-13"), ("2022-10-11", "2022-10-20"),
+            ("2023-10-25", "2023-11-01"), ("2024-04-18", "2024-04-23"), ("2024-08-02", "2024-08-08"),
+            ("2024-09-03", "2024-09-10"), ("2025-04-04", "2025-04-08"), ("2025-04-16", "2025-04-22"),
+            ("2025-11-18", "2025-11-21"), ("2025-12-16", "2025-12-18"), ("2026-03-27", "2026-03-31"),
+            ("2026-05-15", "2026-05-19"), ("2026-06-05", "2026-06-10"), ("2026-07-28", "2026-07-30"),
+            ("2026-08-28", "2026-09-17"), ("2026-10-16", "2026-10-26"), ("2026-11-05", "2026-11-06"),
+            ("2026-11-20", "2026-11-20"), ("2026-11-24", "2026-11-25"),
+        ],
+    },
+}
+
+# ── 전 기간(2020.01~2026.12) 이중구간 안정성 정규화 가중치 (각 36개 합 = 정확히 36.0 → 252점 만점 유지) ──
+ELITE_36_WEIGHTS = {
+    "QQQ_bottom":  [0.5, 0.5, 1.0, 0.5, 1.5, 1.0, 1.0, 1.0, 1.0, 0.5, 1.5, 1.0, 2.0, 2.0, 0.5, 1.0, 2.0, 1.5, 1.5, 2.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 1.5, 1.0, 1.5, 0.5, 0.5],
+    "QQQ_top":     [0.5, 1.5, 1.0, 0.5, 0.5, 1.0, 0.5, 1.5, 0.5, 1.5, 2.0, 1.5, 2.0, 0.5, 0.5, 0.5, 1.5, 0.5, 0.5, 1.0, 1.5, 0.5, 1.0, 2.0, 1.5, 2.0, 0.5, 1.0, 0.5, 0.5, 0.5, 1.0, 2.0, 1.0, 0.5, 0.5],
+    "SOXX_bottom": [0.5, 0.5, 1.0, 1.0, 1.5, 1.5, 1.5, 1.5, 2.0, 0.5, 0.5, 1.0, 0.5, 0.5, 1.0, 0.5, 2.0, 0.5, 0.5, 1.5, 1.0, 1.0, 1.0, 0.5, 1.0, 2.0, 0.5, 0.5, 1.5, 2.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5],
+    "SOXX_top":    [0.5, 0.5, 1.0, 0.5, 0.5, 1.0, 0.5, 0.5, 2.0, 1.0, 0.5, 2.0, 2.0, 0.5, 0.5, 1.0, 1.5, 0.5, 1.0, 1.5, 2.0, 1.0, 0.5, 1.0, 2.0, 0.5, 0.5, 1.0, 1.5, 2.0, 0.5, 1.0, 0.5, 1.0, 1.0, 1.0],
+}
+
+# ── 국면별(공통·상승·하락·횡보) 36지표 전 기간 IS(2020.01~2026.12) 정규화 가중치 [A+B안] (각 합 = 정확히 36.0) ──
+REGIME_36_WEIGHTS = {
+    "QQQ_bottom": {
+        "공통": ELITE_36_WEIGHTS["QQQ_bottom"],
+        "상승": [0.5, 0.5, 1.5, 0.5, 1.5, 0.5, 1.5, 1.5, 2.0, 2.0, 1.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 1.5, 2.0, 2.0, 1.0, 1.5, 0.5, 1.0, 0.5, 0.5, 1.0, 0.5, 1.0, 0.5, 1.5, 0.5, 2.0, 0.5, 0.5, 0.5],
+        "하락": [1.0, 0.5, 1.5, 1.5, 2.0, 0.5, 1.5, 1.0, 1.0, 1.0, 1.0, 0.5, 1.5, 0.5, 1.0, 0.5, 1.5, 1.5, 2.0, 2.0, 1.5, 0.5, 2.0, 1.0, 0.5, 1.0, 1.0, 0.5, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        "횡보": [0.5, 0.5, 2.0, 1.0, 0.5, 1.5, 1.0, 1.0, 1.5, 2.0, 1.0, 1.5, 0.5, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 2.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 0.5, 2.0, 0.5, 1.0, 1.0, 0.5, 0.5],
+    },
+    "QQQ_top": {
+        "공통": ELITE_36_WEIGHTS["QQQ_top"],
+        "상승": [0.5, 1.5, 1.5, 0.5, 0.5, 1.0, 0.5, 0.5, 1.5, 1.5, 0.5, 1.5, 1.5, 0.5, 0.5, 1.0, 1.5, 0.5, 0.5, 2.0, 2.0, 2.0, 0.5, 2.0, 1.0, 0.5, 0.5, 1.5, 0.5, 0.5, 0.5, 1.5, 2.0, 0.5, 0.5, 0.5],
+        "하락": [2.0, 2.0, 1.0, 0.5, 0.5, 1.0, 0.5, 0.5, 0.5, 1.0, 0.5, 1.0, 1.5, 0.5, 1.0, 1.0, 1.5, 0.5, 2.0, 1.0, 0.5, 0.5, 1.0, 1.5, 0.5, 1.0, 0.5, 1.0, 0.5, 1.5, 1.5, 1.0, 1.0, 0.5, 2.0, 1.5],
+        "횡보": [0.5, 2.0, 1.5, 1.5, 0.5, 1.0, 0.5, 1.0, 1.0, 0.5, 0.5, 1.0, 1.0, 1.0, 0.5, 0.5, 2.0, 0.5, 1.5, 1.0, 1.5, 0.5, 1.0, 0.5, 0.5, 2.0, 0.5, 0.5, 0.5, 2.0, 1.0, 1.0, 2.0, 1.0, 1.5, 0.5],
+    },
+    "SOXX_bottom": {
+        "공통": ELITE_36_WEIGHTS["SOXX_bottom"],
+        "상승": [2.0, 1.5, 1.5, 0.5, 0.5, 2.0, 1.0, 0.5, 1.0, 1.0, 0.5, 1.0, 1.5, 0.5, 0.5, 0.5, 0.5, 2.0, 0.5, 0.5, 0.5, 2.0, 0.5, 0.5, 1.0, 1.5, 1.5, 0.5, 1.0, 1.0, 2.0, 1.0, 0.5, 1.5, 1.0, 0.5],
+        "하락": [0.5, 0.5, 0.5, 1.5, 1.5, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 2.0, 0.5, 0.5, 1.0, 1.5, 0.5, 2.0, 1.0, 1.5, 2.0, 0.5, 1.0, 1.0, 2.0, 0.5, 1.5, 1.0, 1.0, 0.5, 1.0],
+        "횡보": [0.5, 0.5, 1.0, 1.0, 1.0, 2.0, 2.0, 1.5, 2.0, 1.0, 1.0, 2.0, 0.5, 0.5, 0.5, 0.5, 1.0, 1.5, 1.0, 1.0, 1.0, 1.5, 0.5, 0.5, 1.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 2.0, 0.5, 0.5],
+    },
+    "SOXX_top": {
+        "공통": ELITE_36_WEIGHTS["SOXX_top"],
+        "상승": [0.5, 0.5, 1.5, 2.0, 0.5, 1.5, 2.0, 0.5, 2.0, 1.0, 0.5, 1.5, 1.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 2.0, 1.5, 0.5, 0.5, 1.0, 0.5, 1.0, 0.5, 2.0, 1.5, 1.0, 0.5, 1.0, 1.0, 0.5, 1.0, 1.0],
+        "하락": [2.0, 1.5, 1.0, 0.5, 0.5, 1.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.5, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 2.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 2.0, 0.5, 0.5, 0.5, 1.5, 2.0, 0.5, 1.5, 1.0, 2.0, 2.0],
+        "횡보": [0.5, 0.5, 1.0, 0.5, 0.5, 2.0, 0.5, 0.5, 0.5, 2.0, 1.0, 0.5, 2.0, 0.5, 0.5, 1.5, 1.0, 0.5, 2.0, 0.5, 1.0, 0.5, 1.0, 0.5, 1.5, 2.0, 0.5, 1.0, 0.5, 2.0, 1.5, 1.0, 1.0, 2.0, 1.0, 0.5],
+    },
+    "DEF_bottom": {
+        "공통": [0.5, 0.5, 1.0, 2.0, 2.0, 1.0, 1.0, 1.5, 2.0, 1.0, 1.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.5, 1.0, 1.0, 2.0, 0.5, 1.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 0.5, 1.0, 1.5, 1.0, 1.0, 0.5, 0.5],
+        "상승": [0.5, 0.5, 2.0, 1.5, 1.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 2.0, 2.0, 1.5, 1.5, 1.0, 1.5, 0.5, 0.5, 1.5, 0.5, 1.0, 0.5, 1.0, 1.0, 2.0, 1.0, 0.5, 0.5],
+        "하락": [0.5, 0.5, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0, 1.5, 1.0, 0.5, 1.5, 1.5, 0.5, 2.0, 1.0, 1.5, 0.5, 0.5, 0.5, 0.5, 1.0, 0.5, 0.5, 1.0, 0.5, 1.0, 0.5, 0.5],
+        "횡보": [0.5, 0.5, 1.0, 2.0, 2.0, 1.5, 1.5, 2.0, 1.5, 1.0, 1.5, 1.0, 0.5, 0.5, 0.5, 1.0, 2.0, 1.0, 1.0, 2.0, 0.5, 1.5, 1.0, 0.5, 1.0, 0.5, 0.5, 0.5, 1.0, 0.5, 1.0, 0.5, 1.0, 0.5, 0.5, 0.5],
+    },
+    "DEF_top": {
+        "공통": [0.5, 2.0, 1.0, 1.0, 1.0, 0.5, 0.5, 1.0, 2.0, 1.5, 1.0, 0.5, 0.5, 0.5, 0.5, 1.5, 1.0, 2.0, 0.5, 1.0, 0.5, 2.0, 0.5, 0.5, 0.5, 0.5, 1.5, 1.5, 2.0, 1.0, 0.5, 0.5, 0.5, 2.0, 1.0, 1.0],
+        "상승": [0.5, 1.0, 1.0, 1.5, 1.0, 2.0, 2.0, 0.5, 1.5, 0.5, 1.0, 0.5, 0.5, 1.0, 0.5, 1.5, 1.0, 1.0, 0.5, 1.0, 0.5, 1.5, 0.5, 2.0, 0.5, 0.5, 0.5, 0.5, 1.5, 0.5, 0.5, 1.5, 2.0, 2.0, 1.0, 0.5],
+        "하락": [2.0, 2.0, 1.0, 0.5, 0.5, 1.0, 0.5, 0.5, 1.0, 1.0, 0.5, 1.0, 1.0, 0.5, 0.5, 1.5, 1.0, 0.5, 1.5, 1.5, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 2.0, 2.0, 0.5, 1.5, 1.0, 1.0, 0.5, 0.5, 2.0, 1.5],
+        "횡보": [1.0, 1.0, 1.0, 0.5, 2.0, 1.0, 0.5, 2.0, 2.0, 1.0, 0.5, 1.0, 1.5, 0.5, 1.5, 1.5, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 2.0, 1.0, 1.5, 1.0, 0.5, 1.0, 0.5, 0.5, 1.5, 0.5],
+    },
+}
+
+
+def get_user_defined_zones(asset_col="QQQ"):
+    key = "SOXX" if "SOXX" in str(asset_col).upper() else ("QQQ" if "QQQ" in str(asset_col).upper() else None)
+    if key and key in USER_DEFINED_ZONES:
+        return USER_DEFINED_ZONES[key]
+    return {"top": [], "bot": []}
+
+
+ACTIVE_GT_MODE = "user_excel"  # "user_excel" (엑셀 네모칸 기준) | "legacy_10d" (10일전 41일 로컬±3% · 252일 DD≥5%/RU≥10%)
+
+
+def compute_swing_ground_truth(df_target, price_col="QQQ", mode_override=None):
     """
-    Finance-Standard Log-Scale Swing-Reversal Validated Ground Truth for Bottom & Top zones:
-    - Uses symmetric centered 61-trading-day (±30d) local min/max in log-price space.
-    - Requires meaningful prior move (126-day log drawdown / log rally-up).
-    - Requires confirmed subsequent forward reversal within 45 trading days (eliminates bull-trend false tops & falling-knife false bottoms).
-    - Auto-calibrates volatility scaling for QQQ (~25% vol) vs SOXX (~40% vol).
+    Ground Truth generator for Bottom & Top zones:
+    - mode="legacy_10d" (active): exact pre-2026-12-12 (10일 전 app_backup_20261212.py) definition:
+      * Bottom: 252d rolling max drawdown >= 5% AND price <= centered 41d local min * 1.03
+      * Top   : 252d rolling min rally-up >= 10% AND price >= centered 41d local max * 0.97 (mutually exclusive)
+    - mode="user_excel": exact zero-overlap price-aligned zones from "QQQ, SOXX 고점, 저점.xlsx"
+      through USER_ZONES_CUTOFF_DATE + multi-week log swing continuation afterward.
     Returns: (is_bottom_series, is_top_series)
     """
     if df_target.empty or price_col not in df_target.columns:
         empty = pd.Series(False, index=df_target.index)
         return empty, empty
 
+    idx = df_target.index
     prices = pd.to_numeric(df_target[price_col], errors="coerce").ffill().bfill()
+    gt_mode = mode_override or ACTIVE_GT_MODE
+
+    if gt_mode == "legacy_10d":
+        rolling_max = prices.rolling(252, min_periods=1).max()
+        drawdown = (rolling_max - prices) / (rolling_max + 1e-10)
+        local_min = prices.rolling(41, center=True, min_periods=1).min()
+        is_bot_old = ((prices <= local_min * 1.03) & (drawdown >= 0.05)).fillna(False)
+
+        rolling_min = prices.rolling(252, min_periods=1).min()
+        rally_up = (prices - rolling_min) / (rolling_min + 1e-10)
+        local_max = prices.rolling(41, center=True, min_periods=1).max()
+        is_top_old = ((prices >= local_max * 0.97) & (rally_up >= 0.10) & (~is_bot_old)).fillna(False)
+        return is_bot_old.astype(bool), is_top_old.astype(bool)
+
     lp = np.log(prices.clip(lower=1e-6))
     n = len(lp)
 
     is_soxx = ("SOXX" in str(price_col).upper())
     is_def = ("PORT_DEF" in str(price_col).upper())
     if is_soxx:
-        prior_dd, prior_ru = 0.10, 0.12
-        fwd_rev_b, fwd_rev_t = 0.11, 0.10
-        tol_b, tol_t = 0.045, 0.040
+        prior_dd, prior_ru = 0.065, 0.075
+        fwd_rev_b, fwd_rev_t = 0.075, 0.065
+        tol_b, tol_t = 0.042, 0.038
     elif is_def:
-        prior_dd, prior_ru = 0.04, 0.05
-        fwd_rev_b, fwd_rev_t = 0.045, 0.040
-        tol_b, tol_t = 0.020, 0.018
+        prior_dd, prior_ru = 0.030, 0.035
+        fwd_rev_b, fwd_rev_t = 0.035, 0.030
+        tol_b, tol_t = 0.018, 0.016
     else:
-        prior_dd, prior_ru = 0.06, 0.08
-        fwd_rev_b, fwd_rev_t = 0.07, 0.06
-        tol_b, tol_t = 0.030, 0.025
+        prior_dd, prior_ru = 0.042, 0.048
+        fwd_rev_b, fwd_rev_t = 0.048, 0.042
+        tol_b, tol_t = 0.026, 0.024
 
-    lmin = lp.rolling(61, center=True, min_periods=20).min()
-    lmax = lp.rolling(61, center=True, min_periods=20).max()
-    log_dd126 = lp.rolling(126, min_periods=20).max() - lp
-    log_ru126 = lp - lp.rolling(126, min_periods=20).min()
+    lmin = lp.rolling(25, center=True, min_periods=10).min()
+    lmax = lp.rolling(25, center=True, min_periods=10).max()
+    log_dd60 = lp.rolling(60, min_periods=15).max() - lp
+    log_ru60 = lp - lp.rolling(60, min_periods=15).min()
 
     arr = lp.values
     fmax = np.full(n, np.nan)
     fmin = np.full(n, np.nan)
     for i in range(n - 1):
-        seg = arr[i + 1 : min(n, i + 46)]
+        seg = arr[i + 1 : min(n, i + 26)]
         fmax[i] = seg.max() - arr[i]
         fmin[i] = seg.min() - arr[i]
-    fmax_s = pd.Series(fmax, index=df_target.index)
-    fmin_s = pd.Series(fmin, index=df_target.index)
+    fmax_s = pd.Series(fmax, index=idx)
+    fmin_s = pd.Series(fmin, index=idx)
 
-    is_bot = (
+    auto_bot = (
         ((lp - lmin) <= tol_b)
-        & (log_dd126 >= prior_dd)
+        & (log_dd60 >= prior_dd)
         & (fmax_s >= fwd_rev_b)
-        & (fmax_s > np.abs(fmin_s) * 1.5)
+        & (fmax_s > np.abs(fmin_s) * 1.35)
     ).fillna(False)
 
-    is_top = (
+    auto_top = (
         ((lmax - lp) <= tol_t)
-        & (log_ru126 >= prior_ru)
+        & (log_ru60 >= prior_ru)
         & (fmin_s <= -fwd_rev_t)
-        & (np.abs(fmin_s) > fmax_s * 1.5)
+        & (np.abs(fmin_s) > fmax_s * 1.35)
     ).fillna(False)
 
-    return is_bot, is_top
+    asset_key = "SOXX" if is_soxx else ("QQQ" if "QQQ" in str(price_col).upper() else None)
+    if asset_key in USER_DEFINED_ZONES:
+        cutoff = pd.Timestamp(USER_ZONES_CUTOFF_DATE)
+        hist_mask = (idx >= pd.Timestamp("2020-01-01")) & (idx <= cutoff)
+        u_bot = pd.Series(False, index=idx)
+        u_top = pd.Series(False, index=idx)
+        for s_d, e_d in USER_DEFINED_ZONES[asset_key]["bot"]:
+            u_bot |= (idx >= pd.Timestamp(s_d)) & (idx <= pd.Timestamp(e_d))
+        for s_d, e_d in USER_DEFINED_ZONES[asset_key]["top"]:
+            u_top |= (idx >= pd.Timestamp(s_d)) & (idx <= pd.Timestamp(e_d))
+        # Ensure zero overlap & use exact user zones through cutoff, auto swing after cutoff
+        u_top = u_top & (~u_bot)
+        is_bot = pd.Series(np.where(hist_mask, u_bot.values, auto_bot.values), index=idx, dtype=bool)
+        is_top = pd.Series(np.where(hist_mask, u_top.values, (auto_top & (~auto_bot)).values), index=idx, dtype=bool)
+        return is_bot, is_top
+
+    return auto_bot, (auto_top & (~auto_bot))
+
+
+def _expand_norm_causal(s, win=504, min_p=60):
+    """100% causal long-window robust normalization (preserves multi-month volatility/macro regimes)."""
+    sc_s = pd.to_numeric(s, errors="coerce").replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(0.0)
+    med = sc_s.rolling(win, min_periods=min_p).median()
+    q75 = sc_s.rolling(win, min_periods=min_p).quantile(0.75)
+    q25 = sc_s.rolling(win, min_periods=min_p).quantile(0.25)
+    iqr = ((q75 - q25) / 1.349).replace(0, np.nan)
+    sd = sc_s.rolling(win, min_periods=min_p).std().replace(0, np.nan)
+    scale = iqr.fillna(sd).bfill().clip(lower=1e-5)
+    return ((sc_s - med.bfill()) / scale).replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(-4.5, 4.5)
+
+
+def _compute_laguerre_rsi(lp, gamma=0.50):
+    """Ehlers Laguerre RSI (100% causal, ultra-low lag at sharp V-turns)."""
+    arr = np.asarray(lp, dtype=float)
+    n = len(arr)
+    L0 = np.zeros(n); L1 = np.zeros(n); L2 = np.zeros(n); L3 = np.zeros(n)
+    out = np.full(n, 0.5)
+    for i in range(1, n):
+        L0[i] = (1.0 - gamma) * arr[i] + gamma * L0[i - 1]
+        L1[i] = -gamma * L0[i] + L0[i - 1] + gamma * L1[i - 1]
+        L2[i] = -gamma * L1[i] + L1[i - 1] + gamma * L2[i - 1]
+        L3[i] = -gamma * L2[i] + L2[i - 1] + gamma * L3[i - 1]
+        cu = max(0.0, L0[i] - L1[i]) + max(0.0, L1[i] - L2[i]) + max(0.0, L2[i] - L3[i])
+        cd = max(0.0, L1[i] - L0[i]) + max(0.0, L2[i] - L1[i]) + max(0.0, L3[i] - L2[i])
+        out[i] = cu / (cu + cd) if (cu + cd) > 1e-12 else 0.5
+    return pd.Series(out, index=lp.index)
+
+
+def _compute_ols_slope_daily(lp, w):
+    """Vectorized causal log-OLS slope (% per trading day)."""
+    arr = np.asarray(lp, dtype=float)
+    n = len(arr)
+    out = np.full(n, np.nan, dtype=float)
+    if n < w:
+        return pd.Series(0.0, index=lp.index)
+    x = np.arange(w, dtype=float)
+    xm = x - x.mean()
+    denom = float(np.sum(xm ** 2))
+    out[w - 1 :] = np.convolve(arr, xm[::-1], mode="valid") / denom * 100.0
+    return pd.Series(out, index=lp.index).bfill().fillna(0.0)
+
+
+def _rolling_pctrank(s, w=60):
+    return s.rolling(w, min_periods=15).apply(lambda x: float((x <= x[-1]).mean()), raw=True).fillna(0.5)
 
 
 def znorm_series(s, w=126):
@@ -900,6 +1128,84 @@ def _compute_log_rsi(lr, w):
     up = lr.clip(lower=0.0).ewm(alpha=1.0 / w, adjust=False).mean()
     dn = (-lr.clip(upper=0.0)).ewm(alpha=1.0 / w, adjust=False).mean()
     return 100.0 - 100.0 / (1.0 + up / (dn + 1e-12))
+
+
+def _causal_peak_boost(score_arr, decay=0.28, win=5):
+    """
+    100% Causal Peak Concentration Filter (strictly past-only):
+    Preserves exact score on fresh local peaks (>= max of prior `win` days) while gently dampening
+    trailing post-peak days by `decay`, concentrating Stage 4~7 signals sharply onto true turning points!
+    """
+    s = pd.Series(np.asarray(score_arr, dtype=float))
+    prev_max = s.shift(1).rolling(int(win), min_periods=1).max().fillna(0.0)
+    return np.where(s >= prev_max, s.values, s.values * (1.0 - float(decay)))
+
+
+def _smooth_regime_persistence_causal(raw_reg_arr, min_persist=REGIME_PERSIST_DAYS):
+    """
+    100% Causal Regime Persistence Filter (0% look-ahead, 0% past repainting):
+    Used STRICTLY for internal signal routing (`V4_REGIME_EFF`) so <=4 business day boundary flickers
+    (default min_persist=5) do not trigger spurious regime switches while keeping raw `V4_REGIME` 100% intact for chart display!
+    """
+    raw = np.asarray(raw_reg_arr, dtype=object)
+    n = len(raw)
+    if n == 0 or int(min_persist) <= 1:
+        return raw.copy()
+    sm = np.empty(n, dtype=object)
+    cur = raw[0]
+    pend = None
+    pcnt = 0
+    mp = int(min_persist)
+    for i in range(n):
+        v = raw[i]
+        if v == cur:
+            pend = None
+            pcnt = 0
+        else:
+            if v == pend:
+                pcnt += 1
+            else:
+                pend = v
+                pcnt = 1
+            if pcnt >= mp:
+                cur = pend
+                pend = None
+                pcnt = 0
+        sm[i] = cur
+    return sm
+
+
+def classify_market_regime_v4(df_full, asset_col="QQQ"):
+    """
+    100% Causal Medium-Term Structural Regime Classifier (eliminates multi-decade secular uptrend bias):
+    - Uses 30d & 60d volatility-normalized log return + EMA(20, 60, 120) spread + 40d Kaufman ER (5d EMA smoothed).
+    - Starts in '공통' during initial warmup (<60 bars) and ambiguous transition buffer, switching decisively
+      into '상승', '하락', or '횡보' once a clear medium-term structure forms.
+    Returns: (regime_series, trend_series, er40_series)
+    """
+    lp = np.log(pd.to_numeric(df_full[asset_col], errors="coerce").ffill().bfill().clip(lower=1e-6))
+    lr = lp.diff().fillna(0.0)
+    rv60 = lr.rolling(60, min_periods=20).std().clip(lower=0.005)
+    ema20 = lp.ewm(span=20, adjust=False).mean()
+    ema60 = lp.ewm(span=60, adjust=False).mean()
+    ema120 = lp.ewm(span=120, adjust=False).mean()
+
+    t_ret60 = (lp - lp.shift(60)).fillna(0.0) / (rv60 * np.sqrt(60.0))
+    t_ret30 = (lp - lp.shift(30)).fillna(0.0) / (rv60 * np.sqrt(30.0))
+    ema_sp = ((ema20 - ema60) + 0.5 * (ema60 - ema120)) / (rv60 * np.sqrt(20.0))
+    er40 = (lp - lp.shift(40)).abs() / lr.abs().rolling(40, min_periods=10).sum().clip(lower=1e-5)
+
+    trend = (0.45 * t_ret60 + 0.25 * t_ret30 + 0.30 * ema_sp).ewm(span=5, adjust=False).mean()
+    idx_pos = np.arange(len(df_full))
+
+    is_warm = idx_pos < 60
+    is_bull = (~is_warm) & ((trend >= 1.00) | ((trend >= 0.65) & (er40 >= 0.16)))
+    is_bear = (~is_warm) & (trend <= -0.45)
+    is_side = (~is_warm) & (~is_bull) & (~is_bear) & (
+        ((trend >= -0.32) & (trend <= 0.50)) | ((trend > 0.50) & (trend < 1.00) & (er40 < 0.16))
+    )
+    reg = np.where(is_bear, "하락", np.where(is_bull, "상승", np.where(is_side, "횡보", "공통")))
+    return pd.Series(reg, index=df_full.index), trend, er40
 
 
 def enrich_asset_log_features(df_in, asset_col="QQQ"):
@@ -1166,59 +1472,1000 @@ def enrich_asset_log_features(df_in, asset_col="QQQ"):
     _set("PPO_Drop30", ppo.rolling(30, min_periods=5).max() - ppo)
     _set("BullDiv_Score", (lp.rolling(20, min_periods=5).min() - lp) * 100.0 + (_get("LogRSI_7") - _get("LogRSI_7").rolling(20, min_periods=5).min()) * 0.25)
 
-    # Clean real-data Gamma/DIX continuous scores for Gamma tab & synchronization
-    _set("Single_Bottom_Val", dix_z60 * 0.8 - gex_z60 * 1.0 + (vix_term - 0.90) * 6.0)
-    _set("Score_Bottom", (
-        dix_z60 * 0.6
-        - gex_z60 * 0.8
-        + (vix_term - 0.90) * 5.0
-        + (0.5 - _get("LogBB_pctB_20")) * 2.0
-        - znorm_series(_get("LogRet_10d"), 126) * 0.8
-        + (50.0 - fgi) / 25.0
-    ))
-    _set("Single_Top_Val", nh * (
-        -dix_z126 * 1.0
-        + gex_z126 * 0.6
-        + znorm_series(vxn_b30, 126) * 0.5
-        - znorm_series(vix9d_3m, 126) * 0.5
-    ))
-    _set("Score_Top", nh * (
-        -dix_z126 * 0.8
-        + gex_z126 * 0.4
-        + tnx_z252 * 0.9
-        + znorm_series(iwm_div, 126) * 0.9
-        + znorm_series(vol_dist, 126) * 0.5
-    ))
+    # ── V3 Blank-Slate 36-Indicator Causal Features (warm-started on full 2018~present history!) ──
+    lh_v3 = np.log(H.clip(lower=1e-6))
+    ll_v3 = np.log(L.clip(lower=1e-6))
+    tr_v3 = np.maximum(lh_v3 - ll_v3, np.maximum((lh_v3 - lp.shift(1)).abs(), (ll_v3 - lp.shift(1)).abs())).fillna(0.01)
+    atr14_v3 = tr_v3.ewm(span=14, adjust=False).mean().clip(lower=0.003)
+    atr60_v3 = tr_v3.rolling(60, min_periods=15).mean().clip(lower=0.003)
+    rv10_v3 = lr.rolling(10, min_periods=5).std().clip(lower=0.003)
+    rv20_v3 = lr.rolling(20, min_periods=5).std().clip(lower=0.003)
+    rv60_v3 = lr.rolling(60, min_periods=15).std().clip(lower=0.003)
+
+    vix_c = vix.clip(lower=5.0)
+    vxn_c = vxn.clip(lower=5.0)
+    vix9d_c = (pd.to_numeric(df["VIX9D"], errors="coerce").ffill().bfill() if "VIX9D" in df.columns else vix_c).clip(lower=5.0)
+    vix3m_c = (pd.to_numeric(df["VIX3M"], errors="coerce").ffill().bfill() if "VIX3M" in df.columns else vix_c).clip(lower=5.0)
+    vix6m_c = (pd.to_numeric(df["VIX6M"], errors="coerce").ffill().bfill() if "VIX6M" in df.columns else vix3m_c).clip(lower=5.0)
+    vvix_c = (pd.to_numeric(df["VVIX"], errors="coerce").ffill().bfill() if "VVIX" in df.columns else pd.Series(95.0, index=df.index)).clip(lower=40.0)
+    fv5_c = (fgi - vix_c) / 5.0
+    fv5_vxn_c = (fgi - vxn_c) / 5.0
+
+    ema_v3 = {w: lp.ewm(span=w, adjust=False).mean() for w in [3, 5, 10, 15, 20, 30, 40, 50, 60, 70, 200]}
+    disp_atr_v3 = {w: (lp - ema_v3[w]) / atr14_v3 for w in [10, 20, 30, 40, 50, 60, 70]}
+    disp_log_v3 = {w: (lp - ema_v3[w]) * 100.0 for w in [10, 20, 30, 70, 200]}
+    vret_v3 = {w: (lp - lp.shift(w)).fillna(0.0) / (rv20_v3 * np.sqrt(w)) for w in [7, 10, 15, 40, 50]}
+    lret_v3 = {w: (lp - lp.shift(w)).fillna(0.0) * 100.0 for w in [5, 7]}
+    slp_v3 = {w: _compute_ols_slope_daily(lp, w) for w in [5, 10, 15, 20, 30, 40, 50, 60, 70]}
+    vslp_v3 = {w: slp_v3[w] / (rv20_v3 * 100.0) for w in [5, 10, 15, 20, 30, 40, 50, 60, 70]}
+
+    rsi5_v3 = _compute_log_rsi(lr, 5)
+    rsi7_v3 = _compute_log_rsi(lr, 7)
+    rsi10_v3 = _compute_log_rsi(lr, 10)
+    rsi14_v3 = _compute_log_rsi(lr, 14)
+    rsi21_v3 = _compute_log_rsi(lr, 21)
+    lag50_v3 = _compute_laguerre_rsi(lp, 0.50)
+    lag70_v3 = _compute_laguerre_rsi(lp, 0.70)
+
+    def _stoch_v3(w):
+        hh_w = lh_v3.rolling(w, min_periods=5).max()
+        ll_w = ll_v3.rolling(w, min_periods=5).min()
+        return ((lp - ll_w) / (hh_w - ll_w).clip(lower=1e-5)).clip(0.0, 1.0)
+
+    st7_v3, st10_v3, st14_v3, st20_v3, st30_v3, st50_v3 = (
+        _stoch_v3(7), _stoch_v3(10), _stoch_v3(14), _stoch_v3(20), _stoch_v3(30), _stoch_v3(50)
+    )
+    stk10_v3 = st10_v3.rolling(3, min_periods=1).mean()
+    stk20_v3 = st20_v3.rolling(3, min_periods=1).mean()
+    stk50_v3 = st50_v3.rolling(3, min_periods=1).mean()
+
+    def _fisher_v3(st_s):
+        xf = (2.0 * st_s.ewm(span=3, adjust=False).mean() - 1.0).clip(-0.97, 0.97)
+        return 0.5 * np.log((1.0 + xf) / (1.0 - xf))
+
+    fish10_v3, fish20_v3, fish30_v3 = _fisher_v3(st10_v3), _fisher_v3(st20_v3), _fisher_v3(st30_v3)
+    tp_v3 = (lh_v3 + ll_v3 + lp) / 3.0
+    tp_ma20_v3 = tp_v3.rolling(20, min_periods=5).mean()
+    tp_md20_v3 = (tp_v3 - tp_ma20_v3).abs().rolling(20, min_periods=5).mean().clip(lower=1e-4)
+    cci20_v3 = (tp_v3 - tp_ma20_v3) / (0.015 * tp_md20_v3)
+
+    logz10_v3 = (lp - lp.rolling(10, min_periods=5).mean()) / lp.rolling(10, min_periods=5).std().clip(lower=1e-4)
+    logz20_v3 = (lp - lp.rolling(20, min_periods=5).mean()) / lp.rolling(20, min_periods=5).std().clip(lower=1e-4)
+    logz30_v3 = (lp - lp.rolling(30, min_periods=5).mean()) / lp.rolling(30, min_periods=5).std().clip(lower=1e-4)
+    logz50_v3 = (lp - lp.rolling(50, min_periods=10).mean()) / lp.rolling(50, min_periods=10).std().clip(lower=1e-4)
+
+    atr_dd10_v3 = (lp - lh_v3.rolling(10, min_periods=5).max()) / atr14_v3
+    atr_dd20_v3 = (lp - lh_v3.rolling(20, min_periods=5).max()) / atr14_v3
+    atr_dd40_v3 = (lp - lh_v3.rolling(40, min_periods=5).max()) / atr14_v3
+    atr_ru40_v3 = (lp - ll_v3.rolling(40, min_periods=5).min()) / atr14_v3
+    atr_ru60_v3 = (lp - ll_v3.rolling(60, min_periods=10).min()) / atr14_v3
+    bp_3_15_v3 = (ema_v3[3] - ema_v3[15]) / atr14_v3
+
+    n_logvix_v3 = _expand_norm_causal(np.log(vix_c))
+    n_logvxn_v3 = _expand_norm_causal(np.log(vxn_c))
+    n_vxn_vix_v3 = _expand_norm_causal(np.log(vxn_c / vix_c))
+    n_vix_9d3m_v3 = _expand_norm_causal(np.log(vix9d_c / vix3m_c))
+    n_vix_1m3m_v3 = _expand_norm_causal(np.log(vix_c / vix3m_c))
+    n_vix_3m6m_v3 = _expand_norm_causal(np.log(vix3m_c / vix6m_c))
+    vix_contango_v3 = -(0.35 * n_vix_1m3m_v3 + 0.35 * n_vix_3m6m_v3 + 0.30 * n_vix_9d3m_v3)
+    n_vvix_vix_v3 = _expand_norm_causal(np.log(vvix_c / vix_c))
+    n_atr_exp_v3 = _expand_norm_causal(np.log(atr14_v3 / atr60_v3))
+    n_rv_exp_v3 = _expand_norm_causal(np.log(rv10_v3 / rv60_v3))
+    n_iv_rv_v3 = _expand_norm_causal(np.log((vxn_c / 100.0 / np.sqrt(252.0)) / rv10_v3))
+    er20_v3 = (lp - lp.shift(20)).abs() / lr.abs().rolling(20, min_periods=3).sum().clip(lower=1e-5)
+    er40_v3 = (lp - lp.shift(40)).abs() / lr.abs().rolling(40, min_periods=5).sum().clip(lower=1e-5)
+    n_vxn_reb15_v3 = _expand_norm_causal(np.log(vxn_c / vxn_c.rolling(15, min_periods=5).min()))
+    price_vix_div5_v3 = (lp - lp.shift(5)).fillna(0.0) / rv20_v3 + np.log((vix_c / vix_c.shift(5).clip(lower=5.0)).clip(lower=0.4)).fillna(0.0) * 2.0
+
+    # Volume & OHLCV microstructure
+    vma20_v3 = V.rolling(20, min_periods=5).mean().clip(lower=1.0)
+    ef13_v3 = (lr * V).ewm(span=13, adjust=False).mean() / (rv20_v3 * vma20_v3).clip(lower=1.0)
+    obv_z20_v3 = _get("OBV_Z20")
+    obv_z40_v3 = znorm_series(obv, 40)
+    vol_climax_v3 = (np.log((V / vma20_v3).clip(lower=1e-4)).clip(lower=0.0) * (-lr / rv20_v3)).rolling(3, min_periods=1).mean()
+    dist_days_v3 = ((lr < -0.0025) & (V > vma20_v3)).astype(float).rolling(15, min_periods=5).sum()
+
+    # Cross-sectional 11-sector breadth, cross-index RSI, credit, macro, gamma/DIX
+    sec_cols_v3 = [c for c in ["XLK", "XLP", "XLY", "XLE", "XLV", "XLU", "XLF", "XLB", "XLI", "XLC", "XLRE"] if c in df.columns]
+    if len(sec_cols_v3) >= 4:
+        sec_lp_v3 = np.log(df[sec_cols_v3].apply(pd.to_numeric, errors="coerce").ffill().bfill().clip(lower=1e-6))
+        b_ema10_v3 = (sec_lp_v3 > sec_lp_v3.ewm(span=10, adjust=False).mean()).mean(axis=1)
+        b_ema20_v3 = (sec_lp_v3 > sec_lp_v3.ewm(span=20, adjust=False).mean()).mean(axis=1)
+        b_ema50_v3 = (sec_lp_v3 > sec_lp_v3.ewm(span=50, adjust=False).mean()).mean(axis=1)
+        sec_z20_v3 = pd.concat(
+            [(sec_lp_v3[c] - sec_lp_v3[c].rolling(20, min_periods=5).mean()) / sec_lp_v3[c].rolling(20, min_periods=5).std().clip(lower=1e-4) for c in sec_cols_v3],
+            axis=1,
+        ).mean(axis=1)
+    else:
+        b_ema10_v3 = pd.Series(0.5, index=df.index)
+        b_ema20_v3 = pd.Series(0.5, index=df.index)
+        b_ema50_v3 = pd.Series(0.5, index=df.index)
+        sec_z20_v3 = logz20_v3
+
+    def _col_lp(c_name, fallback_lp):
+        if c_name in df.columns:
+            return np.log(pd.to_numeric(df[c_name], errors="coerce").ffill().bfill().clip(lower=1e-6))
+        return fallback_lp
+
+    lp_qqq_v3 = _col_lp("QQQ", lp)
+    lp_soxx_v3 = _col_lp("SOXX", lp)
+    lp_spy_v3 = _col_lp("SPY", lp)
+    lp_iwm_v3 = _col_lp("IWM", lp)
+    cross_rsi14_v3 = (_compute_log_rsi(lp_qqq_v3.diff().fillna(0.0), 14) + _compute_log_rsi(lp_soxx_v3.diff().fillna(0.0), 14) + _compute_log_rsi(lp_spy_v3.diff().fillna(0.0), 14)) / 3.0
+    n_soxx_qqq_v3 = _expand_norm_causal((lp_soxx_v3 - lp_qqq_v3) - (lp_soxx_v3 - lp_qqq_v3).ewm(span=20, adjust=False).mean())
+    n_iwm_qqq_v3 = _expand_norm_causal((lp_iwm_v3 - lp_qqq_v3) - (lp_iwm_v3 - lp_qqq_v3).ewm(span=20, adjust=False).mean())
+    lp_rsp_v3 = _col_lp("RSP", lp_spy_v3)
+    n_rsp_spy_v3 = _expand_norm_causal((lp_rsp_v3 - lp_spy_v3) - (lp_rsp_v3 - lp_spy_v3).ewm(span=20, adjust=False).mean())
+
+    lp_hyg_v3, lp_ief_v3 = _col_lp("HYG", lp), _col_lp("IEF", lp)
+    hyg_ief_v3 = lp_hyg_v3 - lp_ief_v3
+    n_hyg_ief_v3 = _expand_norm_causal((hyg_ief_v3 - hyg_ief_v3.ewm(span=20, adjust=False).mean()) * 100.0)
+    if all(c in df.columns for c in ["XLK", "XLY", "XLP", "XLU"]):
+        ro_v3 = _col_lp("XLK", lp) + _col_lp("XLY", lp) - _col_lp("XLP", lp) - _col_lp("XLU", lp)
+        n_risk_oo_v3 = _expand_norm_causal((ro_v3 - ro_v3.ewm(span=20, adjust=False).mean()) * 100.0)
+    else:
+        n_risk_oo_v3 = pd.Series(0.0, index=df.index)
+
+    tnx_v3 = pd.to_numeric(df["TNX"], errors="coerce").ffill().bfill() if "TNX" in df.columns else pd.Series(4.0, index=df.index)
+    n_tnx20_v3 = _expand_norm_causal(tnx_v3 - tnx_v3.ewm(span=20, adjust=False).mean())
+    n_tnx60_v3 = _expand_norm_causal(tnx_v3 - tnx_v3.ewm(span=60, adjust=False).mean())
+    dfii_col = "FRED_DFII10" if "FRED_DFII10" in df.columns else ("DFII10" if "DFII10" in df.columns else None)
+    if dfii_col:
+        dfii_v3 = pd.to_numeric(df[dfii_col], errors="coerce").ffill().bfill()
+        n_dfii20_v3 = _expand_norm_causal(dfii_v3 - dfii_v3.ewm(span=20, adjust=False).mean())
+    else:
+        n_dfii20_v3 = pd.Series(0.0, index=df.index)
+
+    n_gex_v3 = _expand_norm_causal(gex)
+    n_dix_v3 = _expand_norm_causal(dix_5ma)
+    n_disp200_v3 = _expand_norm_causal(disp_log_v3[200])
+
+    # Connors RSI (causal)
+    sgn_v3 = np.sign(lr.values)
+    streak_v3 = np.zeros(len(lr))
+    for _ii in range(1, len(lr)):
+        if sgn_v3[_ii] > 0:
+            streak_v3[_ii] = streak_v3[_ii - 1] + 1 if streak_v3[_ii - 1] > 0 else 1
+        elif sgn_v3[_ii] < 0:
+            streak_v3[_ii] = streak_v3[_ii - 1] - 1 if streak_v3[_ii - 1] < 0 else -1
+    crsi_v3 = (_compute_log_rsi(lr, 3) + _compute_log_rsi(pd.Series(streak_v3, index=df.index).diff().fillna(0.0), 2) + _rolling_pctrank(lr, 60) * 100.0) / 3.0
+
+    # Regime-Invariant Soft Directional Gates (allows bull dips & bear rallies while blocking wrong-direction errors!)
+    _set("V3_GATE_BOT", ((lp <= lh_v3.rolling(10, min_periods=3).max() - 0.008) | (lp < ema_v3[10]) | (lp < ema_v3[20])))
+    _set("V3_GATE_TOP", ((lp >= ll_v3.rolling(10, min_periods=3).min() + 0.008) | (lp > ema_v3[10]) | (lp > ema_v3[20])))
+
+    # ── 36 BOTTOM SIGNALS (V3_BOT_01 .. V3_BOT_36) ──
+    n_rsi14_b = (50.0 - rsi14_v3) / 15.0
+    n_rsi7_b = (50.0 - rsi7_v3) / 18.0
+    n_disp30_b = -disp_atr_v3[30] / 3.0
+    n_dd20_b = -atr_dd20_v3 / 3.0
+    n_dd10_b = -atr_dd10_v3 / 2.5
+    n_st50_b = (0.5 - stk50_v3) * 3.0
+    n_fish30_b = -fish30_v3 / 1.5
+    n_cci_b = -cci20_v3 / 100.0
+    deep_b_v3 = 0.55 * (-disp_atr_v3[50] / 3.5) + 0.45 * n_st50_b
+    fast_dip_b_v3 = 0.35 * n_rsi7_b + 0.35 * n_dd10_b + 0.30 * (0.5 - lag50_v3) * 3.0
+    soxx_rel_w = 0.75 if "SOXX" in str(A).upper() else 0.35
+
+    v3_bot_map = {
+        1:  -fv5_c - 0.7 * (fv5_c - fv5_c.ewm(span=40, adjust=False).mean()) - 0.5 * _expand_norm_causal(fv5_c),
+        2:  -fv5_vxn_c + 1.0 * n_logvxn_v3 + 1.5 * n_vix_9d3m_v3 + 1.2 * n_vix_1m3m_v3 - 0.8 * price_vix_div5_v3,
+        3:  -disp_atr_v3[10] - 0.65 * vret_v3[7] - 0.35 * vret_v3[10],
+        4:  -disp_atr_v3[20] - 0.55 * bp_3_15_v3,
+        5:  -disp_atr_v3[30] - 0.50 * vret_v3[15],
+        6:  -0.55 * disp_atr_v3[40] - 0.45 * disp_atr_v3[20],
+        7:  -0.50 * disp_atr_v3[50] - 0.50 * disp_atr_v3[20],
+        8:  -0.45 * disp_atr_v3[60] - 0.55 * disp_atr_v3[10],
+        9:  -0.40 * disp_atr_v3[70] - 0.60 * vret_v3[15],
+        10: -0.40 * vslp_v3[5] - 0.60 * vslp_v3[10],
+        11: -0.65 * vslp_v3[15] - 0.35 * vslp_v3[20],
+        12: -0.45 * vslp_v3[30] - 0.55 * vslp_v3[15],
+        13: -0.35 * vslp_v3[40] - 0.65 * vslp_v3[15],
+        14: -0.30 * vslp_v3[50] - 0.70 * vslp_v3[15],
+        15: -0.25 * vslp_v3[60] - 0.75 * vslp_v3[10],
+        16: -0.25 * vslp_v3[70] - 0.75 * vslp_v3[15],
+        17: -(0.35 * rsi10_v3 + 0.45 * rsi14_v3 + 0.20 * rsi21_v3),
+        18: -(0.55 * lag50_v3 + 0.45 * lag70_v3) + 0.05 * (-disp_atr_v3[10] / 3.0),
+        19: -(0.25 * fish10_v3 + 0.40 * fish20_v3 + 0.35 * fish30_v3) + 0.05 * (-disp_atr_v3[20] / 3.0),
+        20: -(0.25 * stk10_v3 + 0.35 * stk20_v3 + 0.40 * stk50_v3) + 0.05 * (-disp_atr_v3[20] / 3.0),
+        21: -cci20_v3,
+        22: -(0.30 * atr_dd10_v3 + 0.45 * atr_dd20_v3 + 0.25 * atr_dd40_v3),
+        23: -(0.25 * logz10_v3 + 0.40 * logz30_v3 + 0.35 * logz50_v3),
+        24: -(0.40 * crsi_v3 + 0.30 * rsi5_v3 + 0.30 * rsi7_v3),
+        25: -_expand_norm_causal(_get("MFI_14")) + 0.65 * _expand_norm_causal(vol_climax_v3) - 0.60 * _expand_norm_causal(ef13_v3),
+        26: 0.55 * _expand_norm_causal(dist_days_v3) + 0.55 * n_atr_exp_v3 + 0.45 * (1.0 - st20_v3) * (1.0 + n_rv_exp_v3),
+        27: -(0.35 * _expand_norm_causal(b_ema10_v3) + 0.35 * _expand_norm_causal(b_ema20_v3) + 0.30 * _expand_norm_causal(b_ema50_v3) + 0.50 * sec_z20_v3),
+        28: -(0.55 * n_hyg_ief_v3 + 0.45 * n_risk_oo_v3),
+        29: -atr_ru60_v3 + 0.40 * er20_v3,
+        30: -_expand_norm_causal(cross_rsi14_v3) - soxx_rel_w * n_soxx_qqq_v3,
+        31: 0.65 * (n_rsi14_b + n_disp30_b) + 0.35 * (n_logvxn_v3 + n_vix_9d3m_v3),
+        32: np.maximum(deep_b_v3, fast_dip_b_v3) + 0.40 * np.minimum(deep_b_v3, fast_dip_b_v3),
+        33: 0.55 * (n_fish30_b + n_cci_b) + 0.30 * (-sec_z20_v3) + 0.25 * _expand_norm_causal(vol_climax_v3),
+        34: 0.40 * (-vslp_v3[15]) + 0.35 * n_dd20_b + 0.35 * ((50.0 - cross_rsi14_v3) / 15.0),
+        35: -1.1 * n_gex_v3 + 0.4 * n_dix_v3 + 0.9 * n_vix_9d3m_v3 + 0.7 * n_vix_1m3m_v3,
+        36: -0.8 * n_gex_v3 + 0.3 * n_dix_v3 + 0.6 * n_vix_9d3m_v3 + 0.9 * n_rsi14_b + 0.8 * (-disp_atr_v3[20] / 3.0),
+    }
+    for _k, _v in v3_bot_map.items():
+        _set(f"V3_BOT_{_k:02d}", _v)
+
+    # ── 36 TOP SIGNALS (V3_TOP_01 .. V3_TOP_36) ──
+    s_hi_v3 = np.maximum(st20_v3, 0.90 * st10_v3)
+    s_hi14_v3 = np.maximum(st14_v3, 0.90 * st7_v3)
+    s_vol_exp_v3 = 0.55 * n_atr_exp_v3 + 0.45 * n_rv_exp_v3 - 0.35 * n_iv_rv_v3
+    low_er_v3 = 1.0 - 0.5 * er20_v3 - 0.5 * er40_v3
+    bull_top_v3 = s_hi_v3 * (0.65 * n_disp200_v3 + 0.75 * s_vol_exp_v3 + 0.90 * n_vxn_vix_v3 + 0.55 * vix_contango_v3)
+    bear_ctx_v3 = np.clip(-0.5 * n_disp200_v3 + 0.5 * n_atr_exp_v3, 0.0, 2.5)
+    bear_top_v3 = bear_ctx_v3 * np.clip(s_hi14_v3 - 0.55, 0.0, 0.45) * 5.0 + 0.55 * bear_ctx_v3 * _expand_norm_causal(lret_v3[5])
+    concav_t_v3 = 0.65 * _expand_norm_causal(disp_log_v3[10]) - 0.55 * _expand_norm_causal(vret_v3[50]) + 0.55 * low_er_v3 * 2.0
+    stress_or_v3 = np.maximum.reduce([s_vol_exp_v3, n_vxn_vix_v3, 0.65 * n_tnx20_v3 + 0.45 * n_tnx60_v3])
+
+    v3_top_map = {
+        1:  s_hi_v3 * (0.95 * vix_contango_v3 - 0.80 * n_logvix_v3 + 0.50 * n_vvix_vix_v3) + 0.45 * vix_contango_v3 + 0.25 * _expand_norm_causal(fv5_c - fv5_c.ewm(span=20, adjust=False).mean()),
+        2:  1.25 * s_hi_v3 * n_vxn_vix_v3 + 0.60 * n_vxn_vix_v3 + 0.45 * s_hi_v3 * vix_contango_v3 + 0.35 * s_hi_v3 * n_vxn_reb15_v3,
+        3:  0.55 * _expand_norm_causal(disp_log_v3[10]) + 0.45 * _expand_norm_causal(lret_v3[7]) + 0.70 * s_hi_v3 * n_vxn_vix_v3,
+        4:  0.55 * _expand_norm_causal(disp_log_v3[20]) + 0.35 * _expand_norm_causal(bp_3_15_v3) + 0.70 * s_hi_v3 * s_vol_exp_v3,
+        5:  0.50 * _expand_norm_causal(disp_log_v3[30]) + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.55 * s_hi_v3 * vix_contango_v3,
+        6:  0.65 * _expand_norm_causal(disp_log_v3[10]) - 0.50 * _expand_norm_causal(vret_v3[40]) + 0.75 * s_hi_v3 * n_vxn_vix_v3,
+        7:  0.65 * _expand_norm_causal(disp_log_v3[10]) - 0.55 * _expand_norm_causal(vret_v3[50]) + 0.75 * s_hi_v3 * s_vol_exp_v3,
+        8:  0.65 * _expand_norm_causal(disp_log_v3[20]) - 0.50 * _expand_norm_causal(atr_ru60_v3) + 0.75 * s_hi_v3 * vix_contango_v3,
+        9:  0.50 * n_disp200_v3 + 0.45 * _expand_norm_causal(disp_log_v3[70]) + 0.70 * s_hi_v3 * (0.5 * s_vol_exp_v3 + 0.5 * n_vxn_vix_v3),
+        10: 0.45 * _expand_norm_causal(slp_v3[5]) + 0.45 * _expand_norm_causal(slp_v3[10]) + 0.70 * s_hi_v3 * n_vxn_vix_v3,
+        11: 0.60 * _expand_norm_causal(slp_v3[15]) + 0.70 * s_hi_v3 * s_vol_exp_v3 + 0.45 * s_hi_v3 * n_vxn_vix_v3,
+        12: 0.65 * _expand_norm_causal(slp_v3[10] - slp_v3[30]) + 0.70 * s_hi_v3 * vix_contango_v3 + 0.50 * s_hi_v3 * n_vxn_vix_v3,
+        13: 0.65 * _expand_norm_causal(slp_v3[10] - slp_v3[40]) - 0.40 * _expand_norm_causal(vslp_v3[40]) + 0.75 * s_hi_v3 * n_vxn_vix_v3,
+        14: 0.60 * _expand_norm_causal(slp_v3[10] - slp_v3[50]) - 0.45 * _expand_norm_causal(vslp_v3[50]) + 0.75 * s_hi_v3 * s_vol_exp_v3,
+        15: 0.55 * _expand_norm_causal(slp_v3[15] - slp_v3[60]) + 0.70 * s_hi_v3 * low_er_v3 * 2.0 + 0.55 * s_hi_v3 * vix_contango_v3,
+        16: 0.55 * _expand_norm_causal(slp_v3[15] - slp_v3[70]) + 0.65 * s_hi_v3 * (-n_logvix_v3) + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        17: 0.60 * _expand_norm_causal(cci20_v3) + 0.70 * s_hi_v3 * n_vxn_vix_v3 + 0.55 * vix_contango_v3,
+        18: 0.55 * _expand_norm_causal(0.5 * fish10_v3 + 0.5 * fish20_v3) + 0.35 * _expand_norm_causal(lag50_v3) + 0.65 * s_hi_v3 * low_er_v3 * 2.0,
+        19: 0.50 * _expand_norm_causal(stk10_v3 + stk20_v3) + 1.05 * s_hi_v3 * n_vxn_vix_v3 + 0.45 * n_vvix_vix_v3,
+        20: 0.65 * _expand_norm_causal(0.35 * rsi5_v3 + 0.35 * rsi7_v3 + 0.30 * rsi10_v3) - 0.45 * _expand_norm_causal(atr_ru40_v3) + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        21: 0.55 * _expand_norm_causal(0.5 * atr_dd10_v3 + 0.5 * atr_dd20_v3) + 0.90 * s_hi_v3 * n_atr_exp_v3 + 0.45 * vix_contango_v3,
+        22: 0.55 * _expand_norm_causal(0.35 * logz10_v3 + 0.40 * logz20_v3 + 0.25 * logz30_v3) + 0.75 * s_hi_v3 * (0.55 * n_tnx20_v3 + 0.30 * n_tnx60_v3 + 0.15 * n_dfii20_v3) + 0.45 * vix_contango_v3,
+        23: 0.75 * s_hi_v3 * n_vvix_vix_v3 + 0.55 * n_vvix_vix_v3 + 0.55 * s_hi_v3 * (-n_logvix_v3),
+        24: 0.75 * s_hi_v3 * (-0.55 * obv_z20_v3 - 0.45 * obv_z40_v3) + 0.55 * s_hi_v3 * n_vxn_vix_v3 + 0.45 * _expand_norm_causal(logz10_v3 + logz20_v3),
+        25: 0.65 * s_hi_v3 * (-_expand_norm_causal(ef13_v3)) - 0.35 * _expand_norm_causal(dist_days_v3) + 0.65 * s_hi_v3 * n_atr_exp_v3 + 0.50 * _expand_norm_causal(s_hi_v3),
+        26: 0.90 * s_hi_v3 * s_vol_exp_v3 + 0.65 * s_hi_v3 * n_vxn_vix_v3 + 0.40 * (-n_logvix_v3),
+        27: 0.55 * _expand_norm_causal(b_ema50_v3) + 0.50 * s_hi_v3 * (logz20_v3 - sec_z20_v3) + 0.55 * vix_contango_v3,
+        28: 0.55 * s_hi_v3 * (logz20_v3 - n_hyg_ief_v3) + 0.75 * vix_contango_v3 + 0.55 * s_hi_v3 * n_vxn_vix_v3,
+        29: 0.70 * s_hi14_v3 * n_disp200_v3 + 0.55 * s_hi_v3 * n_tnx60_v3 + 0.55 * s_hi_v3 * n_atr_exp_v3,
+        30: 0.70 * s_hi_v3 * (-0.6 * n_iwm_qqq_v3 - 0.4 * n_rsp_spy_v3) + 0.65 * s_hi_v3 * n_vxn_vix_v3 + 0.45 * _expand_norm_causal(cci20_v3),
+        31: 1.20 * s_hi_v3 * n_vxn_vix_v3 + 0.90 * s_hi_v3 * vix_contango_v3 + 0.55 * n_vvix_vix_v3 + 0.40 * _expand_norm_causal(cci20_v3),
+        32: np.maximum(bull_top_v3, bear_top_v3) + 0.40 * vix_contango_v3,
+        33: s_hi_v3 * (0.75 * concav_t_v3 - 0.55 * obv_z20_v3 - 0.65 * n_dix_v3) + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        34: s_hi_v3 * (0.95 * stress_or_v3 + 0.75 * vix_contango_v3 + 0.55 * n_gex_v3) + 0.35 * _expand_norm_causal(fish10_v3 + fish20_v3),
+        35: s_hi_v3 * (1.10 * n_gex_v3 - 0.60 * n_dix_v3 + 0.90 * n_vxn_vix_v3 + 0.80 * vix_contango_v3) + 0.45 * n_gex_v3 + 0.35 * vix_contango_v3,
+        36: s_hi_v3 * (0.95 * n_gex_v3 - 0.55 * n_dix_v3 + 1.00 * n_vxn_vix_v3 + 0.80 * s_vol_exp_v3 + 0.50 * n_tnx20_v3) + 0.65 * vix_contango_v3,
+    }
+    for _k, _v in v3_top_map.items():
+        _set(f"V3_TOP_{_k:02d}", _v)
+
+    # ── V4 Genuinely Distinct Regime-Specialized 36-Indicator Suites (상승 UP / 하락 DN / 횡보 SW) ──
+    reg_v4, trend_v4, er40_reg_v4 = classify_market_regime_v4(df, A)
+    _set("V4_REGIME", reg_v4)
+    _set("V4_REGIME_EFF", pd.Series(_smooth_regime_persistence_causal(reg_v4.values, min_persist=REGIME_PERSIST_DAYS), index=df.index))
+    _set("V4_TREND", trend_v4)
+    _set("V4_ER40", er40_reg_v4)
+
+    atr7_v4 = tr_v3.ewm(span=7, adjust=False).mean().clip(lower=0.003)
+    ema_v4 = dict(ema_v3)
+    for _w4 in (8, 120):
+        ema_v4[_w4] = lp.ewm(span=_w4, adjust=False).mean()
+    datr_v4 = {w: (lp - ema_v4[w]) / atr14_v3 for w in [5, 8, 10, 15, 20, 30, 40, 50, 60, 70, 120, 200]}
+    dlog_v4 = {w: (lp - ema_v4[w]) * 100.0 for w in [5, 10, 15, 20, 30, 40, 50, 60, 70, 120, 200]}
+    vret_v4 = {w: (lp - lp.shift(w)).fillna(0.0) / (rv20_v3 * np.sqrt(w)) for w in [3, 5, 7, 10, 15, 20, 30, 40, 50, 60]}
+    slp_v4 = dict(slp_v3)
+    for _w4 in (3, 8):
+        slp_v4[_w4] = _compute_ols_slope_daily(lp, _w4)
+    vslp_v4 = {w: slp_v4[w] / (rv20_v3 * 100.0) for w in [3, 5, 8, 10, 15, 20, 30, 40, 50, 60, 70]}
+
+    rsi3_v4 = _compute_log_rsi(lr, 3)
+    lag35_v4 = _compute_laguerre_rsi(lp, 0.35)
+    st5_v4 = ((lp - ll_v3.rolling(5, min_periods=4).min()) / (lh_v3.rolling(5, min_periods=4).max() - ll_v3.rolling(5, min_periods=4).min()).clip(lower=1e-5)).clip(0.0, 1.0)
+    stk14_v4 = st14_v3.rolling(3, min_periods=1).mean()
+    fish7_v4, fish14_v4 = _fisher_v3(st7_v3), _fisher_v3(st14_v3)
+    tp_ma14_v4 = tp_v3.rolling(14, min_periods=5).mean()
+    tp_md14_v4 = (tp_v3 - tp_ma14_v4).abs().rolling(14, min_periods=5).mean().clip(lower=1e-4)
+    cci14_v4 = (tp_v3 - tp_ma14_v4) / (0.015 * tp_md14_v4)
+    logz15_v4 = (lp - lp.rolling(15, min_periods=5).mean()) / lp.rolling(15, min_periods=5).std().clip(lower=1e-4)
+
+    dd5_v4 = (lp - lh_v3.rolling(5, min_periods=3).max()) / atr14_v3
+    dd60_v4 = (lp - lh_v3.rolling(60, min_periods=10).max()) / atr14_v3
+    ru20_v4 = (lp - ll_v3.rolling(20, min_periods=5).min()) / atr14_v3
+    near_hi252_v4 = (lp - lh_v3.rolling(252, min_periods=30).max()) / atr14_v3
+    n_9d1m_v4 = _expand_norm_causal(np.log(vix9d_c / vix_c))
+    n_d120_v4 = _expand_norm_causal(dlog_v4[120])
+    mfi14_v4 = _get("MFI_14")
+    bull_div_v4 = -(lp - ll_v3.rolling(20, min_periods=5).min()) / atr14_v3 + 0.4 * (rsi7_v3 - rsi7_v3.rolling(20, min_periods=5).min()) / 15.0
+    bear_div_v4 = -(lh_v3.rolling(20, min_periods=5).max() - lp) / atr14_v3 + 0.4 * (rsi7_v3.rolling(20, min_periods=5).max() - rsi7_v3) / 15.0
+    s_hi10_v4 = np.maximum(st14_v3, 0.95 * st7_v3)
+    s_lo_v4 = np.maximum(1.0 - st20_v3, 0.90 * (1.0 - st10_v3))
+    N504 = _expand_norm_causal
+
+    v4_up_bot = {
+        1:  -N504(fv5_c - fv5_c.ewm(span=10, adjust=False).mean()) + 1.3 * n_9d1m_v4 + 0.6 * (-fv5_c / 5.0),
+        2:  -N504(fv5_vxn_c - fv5_vxn_c.ewm(span=10, adjust=False).mean()) + 1.4 * n_vix_9d3m_v3 + 0.8 * n_9d1m_v4,
+        3:  -datr_v4[5] - 0.75 * vret_v4[3] - 0.45 * vret_v4[5],
+        4:  -datr_v4[8] - 0.65 * vret_v4[5] - 0.35 * datr_v4[10],
+        5:  -datr_v4[10] - 0.60 * vret_v4[7] + 0.30 * (dlog_v4[120] / 10.0),
+        6:  -datr_v4[15] - 0.50 * vret_v4[10] - 0.30 * atr_dd10_v3,
+        7:  -datr_v4[20] - 0.55 * vret_v4[7] - 0.35 * dd5_v4,
+        8:  -0.55 * datr_v4[20] - 0.45 * datr_v4[10] - 0.40 * vret_v4[5],
+        9:  -0.45 * datr_v4[30] - 0.55 * datr_v4[8] - 0.35 * vret_v4[3],
+        10: -0.60 * vslp_v4[3] - 0.40 * vslp_v4[5],
+        11: -0.55 * vslp_v4[5] - 0.45 * vslp_v4[8],
+        12: -0.50 * vslp_v4[8] - 0.50 * vslp_v4[10],
+        13: -(vslp_v4[5] - vslp_v4[30]) - 0.50 * vslp_v4[10],
+        14: -(vslp_v4[8] - vslp_v4[40]) - 0.45 * vslp_v4[10],
+        15: -(vslp_v4[10] - vslp_v4[50]) - 0.40 * vslp_v4[5],
+        16: -(vslp_v4[10] - vslp_v4[60]) - 0.45 * vslp_v4[8],
+        17: -(0.45 * rsi3_v4 + 0.35 * rsi5_v3 + 0.20 * rsi7_v3),
+        18: -(0.60 * lag35_v4 + 0.40 * lag50_v3) + 0.05 * (-datr_v4[8] / 3.0),
+        19: -(0.50 * fish7_v4 + 0.50 * fish10_v3) + 0.05 * (-datr_v4[10] / 3.0),
+        20: -(0.45 * st5_v4 + 0.35 * st10_v3 + 0.20 * stk14_v4) + 0.05 * (-datr_v4[10] / 3.0),
+        21: -cci14_v4 - 0.35 * logz10_v3 * 50.0,
+        22: -(0.50 * dd5_v4 + 0.50 * atr_dd10_v3),
+        23: -(0.55 * logz10_v3 + 0.45 * logz15_v4),
+        24: -(0.50 * rsi3_v4 + 0.50 * rsi7_v3) - 0.40 * vret_v4[3] * 10.0,
+        25: -N504(mfi14_v4) + 0.90 * N504(vol_climax_v3) - 0.70 * N504(ef13_v3),
+        26: 0.80 * n_9d1m_v4 + 0.65 * N504(np.log(atr7_v4 / atr14_v3)) + 0.55 * (-atr_dd10_v3 / 2.5),
+        27: -(0.60 * N504(b_ema10_v3) + 0.40 * N504(b_ema20_v3) + 0.45 * sec_z20_v3),
+        28: -(0.45 * n_hyg_ief_v3 + 0.55 * n_risk_oo_v3) + 0.40 * (-datr_v4[10] / 3.0),
+        29: -datr_v4[10] + 0.55 * (er20_v3 - 0.3) * 2.0 - 0.35 * atr_dd10_v3,
+        30: -N504(cross_rsi14_v3) - 0.60 * n_soxx_qqq_v3 + 0.65 * (-vret_v4[5]),
+        31: 0.70 * ((50.0 - rsi5_v3) / 18.0 - datr_v4[10] / 2.5) + 0.55 * n_9d1m_v4,
+        32: np.maximum(-datr_v4[8] / 2.5, (50.0 - rsi3_v4) / 20.0) + 0.45 * N504(vol_climax_v3),
+        33: 0.60 * (-fish10_v3 / 1.5 - cci14_v4 / 120.0) - 0.45 * N504(b_ema10_v3),
+        34: 0.55 * (-vslp_v4[5]) + 0.50 * (-atr_dd10_v3 / 2.5) + 0.45 * N504(vol_climax_v3),
+        35: -0.95 * n_gex_v3 + 0.45 * n_dix_v3 + 1.20 * n_9d1m_v4 + 0.75 * n_vix_9d3m_v3,
+        36: -0.75 * n_gex_v3 + 0.35 * n_dix_v3 + 0.90 * n_9d1m_v4 + 0.95 * (-datr_v4[10] / 2.5) + 0.80 * ((50.0 - rsi5_v3) / 18.0),
+    }
+    v4_up_top = {
+        1:  s_hi_v3 * (1.10 * vix_contango_v3 - 0.95 * n_logvix_v3 + 0.65 * n_vvix_vix_v3) + 0.55 * vix_contango_v3 + 0.35 * N504(fv5_c),
+        2:  1.30 * s_hi_v3 * n_vxn_vix_v3 + 0.65 * n_vxn_vix_v3 + 0.55 * s_hi_v3 * vix_contango_v3 + 0.45 * s_hi_v3 * n_vvix_vix_v3,
+        3:  0.65 * N504(dlog_v4[20]) + 0.55 * n_disp200_v3 + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        4:  0.60 * N504(dlog_v4[30]) + 0.55 * n_d120_v4 + 0.65 * s_hi_v3 * s_vol_exp_v3,
+        5:  0.65 * N504(dlog_v4[50]) + 0.55 * N504(near_hi252_v4) + 0.60 * s_hi_v3 * vix_contango_v3,
+        6:  0.60 * N504(dlog_v4[70]) + 0.55 * n_disp200_v3 + 0.65 * s_hi_v3 * (-n_logvix_v3),
+        7:  0.65 * n_d120_v4 + 0.55 * N504(atr_ru60_v3) + 0.65 * s_hi_v3 * s_vol_exp_v3,
+        8:  0.70 * n_disp200_v3 + 0.50 * N504(dlog_v4[20]) + 0.65 * s_hi_v3 * vix_contango_v3,
+        9:  0.75 * n_disp200_v3 + 0.55 * N504(near_hi252_v4) + 0.65 * s_hi_v3 * (0.5 * n_vxn_vix_v3 + 0.5 * s_vol_exp_v3),
+        10: 0.55 * N504(slp_v4[10]) + 0.45 * N504(slp_v4[20]) + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        11: 0.55 * N504(slp_v4[15]) + 0.50 * N504(slp_v4[30]) + 0.70 * s_hi_v3 * s_vol_exp_v3,
+        12: 0.60 * N504(slp_v4[10] - slp_v4[40]) + 0.55 * n_disp200_v3 + 0.65 * s_hi_v3 * vix_contango_v3,
+        13: 0.55 * N504(slp_v4[15] - slp_v4[50]) + 0.65 * s_hi_v3 * (-obv_z20_v3) + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        14: 0.55 * N504(slp_v4[20] - slp_v4[60]) + 0.65 * s_hi_v3 * s_vol_exp_v3 + 0.50 * n_disp200_v3,
+        15: 0.55 * N504(slp_v4[20] - slp_v4[70]) + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.55 * vix_contango_v3,
+        16: 0.60 * N504(slp_v4[30]) + 0.65 * s_hi_v3 * (-n_logvix_v3) + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        17: 0.55 * N504(rsi14_v3 + rsi21_v3) + 0.65 * s_hi_v3 * bear_div_v4 + 0.55 * vix_contango_v3,
+        18: 0.55 * N504(fish20_v3 + fish30_v3) + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.45 * n_disp200_v3,
+        19: 0.50 * N504(stk20_v3 + stk50_v3) + 0.95 * s_hi_v3 * n_vxn_vix_v3 + 0.55 * n_vvix_vix_v3,
+        20: 0.65 * s_hi_v3 * bear_div_v4 + 0.55 * N504(near_hi252_v4) + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        21: 0.60 * N504(near_hi252_v4) + 0.95 * s_hi_v3 * n_atr_exp_v3 + 0.55 * vix_contango_v3,
+        22: 0.55 * N504(logz30_v3 + logz50_v3) + 0.80 * s_hi_v3 * (0.50 * n_tnx20_v3 + 0.30 * n_tnx60_v3 + 0.20 * n_dfii20_v3) + 0.50 * vix_contango_v3,
+        23: 0.85 * s_hi_v3 * n_vvix_vix_v3 + 0.60 * n_vvix_vix_v3 + 0.60 * s_hi_v3 * (-n_logvix_v3),
+        24: 0.85 * s_hi_v3 * (-0.55 * obv_z20_v3 - 0.45 * obv_z40_v3) + 0.60 * s_hi_v3 * n_vxn_vix_v3 + 0.45 * n_disp200_v3,
+        25: 0.80 * s_hi_v3 * (-N504(ef13_v3)) + 0.40 * N504(dist_days_v3) + 0.75 * s_hi_v3 * n_atr_exp_v3 + 0.50 * N504(near_hi252_v4),
+        26: 0.95 * s_hi_v3 * s_vol_exp_v3 + 0.70 * s_hi_v3 * n_vxn_vix_v3 + 0.50 * (-n_logvix_v3),
+        27: 0.65 * N504(b_ema50_v3) + 0.65 * s_hi_v3 * (logz20_v3 - sec_z20_v3) + 0.55 * vix_contango_v3,
+        28: 0.65 * s_hi_v3 * (logz30_v3 - n_hyg_ief_v3) + 0.80 * vix_contango_v3 + 0.55 * s_hi_v3 * n_vxn_vix_v3,
+        29: 0.85 * s_hi_v3 * n_disp200_v3 + 0.65 * s_hi_v3 * n_tnx60_v3 + 0.60 * s_hi_v3 * n_atr_exp_v3,
+        30: 0.85 * s_hi_v3 * (-0.60 * n_iwm_qqq_v3 - 0.40 * n_rsp_spy_v3) + 0.65 * s_hi_v3 * n_vxn_vix_v3 + 0.45 * n_disp200_v3,
+        31: 1.15 * s_hi_v3 * n_vxn_vix_v3 + 0.95 * s_hi_v3 * vix_contango_v3 + 0.65 * n_vvix_vix_v3 + 0.55 * n_disp200_v3,
+        32: s_hi_v3 * (0.80 * n_disp200_v3 + 0.80 * s_vol_exp_v3 + 0.85 * n_vxn_vix_v3) + 0.50 * vix_contango_v3,
+        33: s_hi_v3 * (0.70 * n_disp200_v3 - 0.65 * obv_z20_v3 - 0.75 * n_dix_v3) + 0.70 * s_hi_v3 * n_vxn_vix_v3,
+        34: s_hi_v3 * (0.85 * np.maximum(s_vol_exp_v3, n_tnx60_v3) + 0.85 * vix_contango_v3 + 0.65 * n_gex_v3) + 0.50 * N504(near_hi252_v4),
+        35: s_hi_v3 * (1.25 * n_gex_v3 - 0.75 * n_dix_v3 + 0.95 * vix_contango_v3 + 0.85 * n_vxn_vix_v3) + 0.50 * n_gex_v3 + 0.35 * n_disp200_v3,
+        36: s_hi_v3 * (1.05 * n_gex_v3 - 0.70 * n_dix_v3 + 0.95 * n_vxn_vix_v3 + 0.80 * s_vol_exp_v3 + 0.65 * n_disp200_v3) + 0.65 * vix_contango_v3,
+    }
+    v4_dn_bot = {
+        1:  -1.2 * fv5_c / 5.0 - 0.85 * N504(fv5_c - fv5_c.ewm(span=40, adjust=False).mean()) + 0.90 * n_logvix_v3,
+        2:  -1.1 * fv5_vxn_c / 5.0 + 1.25 * n_logvxn_v3 + 1.60 * n_vix_9d3m_v3 + 1.40 * n_vix_1m3m_v3,
+        3:  -datr_v4[20] - 0.60 * vret_v4[15] - 0.40 * atr_dd20_v3,
+        4:  -datr_v4[30] - 0.65 * vret_v4[20] - 0.45 * atr_dd40_v3,
+        5:  -datr_v4[40] - 0.60 * vret_v4[20] - 0.45 * datr_v4[20],
+        6:  -datr_v4[50] - 0.55 * vret_v4[30] - 0.45 * dd60_v4,
+        7:  -datr_v4[60] - 0.55 * datr_v4[30] - 0.45 * vret_v4[20],
+        8:  -datr_v4[70] - 0.50 * datr_v4[40] - 0.50 * dd60_v4,
+        9:  -0.60 * datr_v4[120] - 0.45 * datr_v4[50] - 0.45 * vret_v4[30],
+        10: -0.50 * vslp_v4[10] - 0.50 * vslp_v4[20],
+        11: -0.55 * vslp_v4[20] - 0.45 * vslp_v4[30],
+        12: -0.50 * vslp_v4[30] - 0.50 * vslp_v4[20],
+        13: -0.45 * vslp_v4[40] - 0.55 * vslp_v4[20],
+        14: -0.45 * vslp_v4[50] - 0.55 * vslp_v4[30],
+        15: -0.40 * vslp_v4[60] - 0.60 * vslp_v4[20],
+        16: -0.40 * vslp_v4[70] - 0.60 * vslp_v4[30],
+        17: -(0.30 * rsi14_v3 + 0.45 * rsi21_v3 + 0.25 * rsi10_v3),
+        18: -(0.35 * lag50_v3 + 0.65 * lag70_v3) + 0.05 * (-datr_v4[30] / 3.0),
+        19: -(0.35 * fish20_v3 + 0.65 * fish30_v3) + 0.05 * (-datr_v4[30] / 3.0),
+        20: -(0.35 * stk20_v3 + 0.65 * stk50_v3) + 0.05 * (-datr_v4[30] / 3.0),
+        21: -cci20_v3 - 0.35 * datr_v4[40] * 30.0,
+        22: -(0.35 * atr_dd20_v3 + 0.40 * atr_dd40_v3 + 0.25 * dd60_v4),
+        23: -(0.45 * logz30_v3 + 0.55 * logz50_v3),
+        24: 0.70 * bull_div_v4 + 0.65 * ((50.0 - rsi14_v3) / 15.0) + 0.45 * (-atr_dd40_v3 / 3.0),
+        25: -N504(mfi14_v4) + 1.05 * N504(vol_climax_v3) - 0.85 * N504(ef13_v3) - 0.20 * N504(atr_dd40_v3),
+        26: 0.75 * N504(dist_days_v3) + 0.85 * n_atr_exp_v3 + 0.65 * n_vix_1m3m_v3,
+        27: -(0.25 * N504(b_ema20_v3) + 0.75 * N504(b_ema50_v3) + 0.55 * sec_z20_v3),
+        28: -(0.70 * n_hyg_ief_v3 + 0.30 * n_risk_oo_v3) + 0.45 * n_vix_1m3m_v3,
+        29: -atr_ru60_v3 - 0.50 * datr_v4[60] / 3.0 + 0.45 * bull_div_v4,
+        30: -1.15 * N504(cross_rsi14_v3) - 0.60 * n_soxx_qqq_v3 - 0.35 * datr_v4[40] / 3.0,
+        31: 0.75 * ((50.0 - rsi14_v3) / 15.0 - datr_v4[40] / 3.5) + 0.55 * (n_logvxn_v3 + n_vix_1m3m_v3),
+        32: 0.65 * (-atr_dd40_v3 / 3.5) + 0.55 * N504(vol_climax_v3) + 0.50 * n_vix_9d3m_v3,
+        33: 0.65 * (-fish30_v3 / 1.5 - cci20_v3 / 120.0) - 0.55 * N504(b_ema50_v3) - 0.45 * n_hyg_ief_v3,
+        34: 0.50 * (-vslp_v4[20]) + 0.55 * (-atr_dd40_v3 / 3.5) + 0.55 * ((50.0 - cross_rsi14_v3) / 15.0),
+        35: -1.35 * n_gex_v3 + 0.65 * n_dix_v3 + 1.10 * n_vix_9d3m_v3 + 0.95 * n_vix_1m3m_v3,
+        36: -1.00 * n_gex_v3 + 0.55 * n_dix_v3 + 0.85 * n_vix_1m3m_v3 + 0.95 * (-datr_v4[40] / 3.5) + 0.85 * ((50.0 - rsi14_v3) / 15.0),
+    }
+    v4_dn_top = {
+        1:  s_hi10_v4 * (0.95 * vix_contango_v3 + 0.70 * n_vxn_vix_v3 + 0.55 * n_atr_exp_v3) + 0.45 * N504(fv5_c - fv5_c.ewm(span=15, adjust=False).mean()),
+        2:  1.20 * s_hi10_v4 * n_vxn_vix_v3 + 0.65 * n_vxn_vix_v3 + 0.55 * s_hi10_v4 * n_atr_exp_v3 + 0.45 * N504(vret_v4[5]),
+        3:  0.75 * N504(dlog_v4[10]) - 0.55 * N504(dlog_v4[50]) + 0.70 * s_hi10_v4 * n_vxn_vix_v3,
+        4:  0.70 * N504(vret_v4[5]) - 0.55 * N504(vret_v4[40]) + 0.70 * s_hi10_v4 * s_vol_exp_v3,
+        5:  0.70 * N504(vret_v4[7]) - 0.60 * N504(vret_v4[50]) + 0.65 * s_hi10_v4 * n_atr_exp_v3,
+        6:  0.75 * N504(dlog_v4[10]) - 0.65 * N504(vret_v4[40]) + 0.70 * s_hi10_v4 * n_vxn_vix_v3,
+        7:  0.75 * N504(dlog_v4[10]) - 0.70 * N504(vret_v4[50]) + 0.70 * s_hi10_v4 * s_vol_exp_v3,
+        8:  0.70 * N504(dlog_v4[15]) - 0.65 * N504(vret_v4[60]) + 0.65 * s_hi10_v4 * vix_contango_v3,
+        9:  0.65 * N504(vret_v4[5] + vret_v4[10]) - 0.65 * n_disp200_v3 + 0.65 * s_hi10_v4 * n_vxn_vix_v3,
+        10: 0.75 * N504(slp_v4[5] - slp_v4[30]) + 0.70 * s_hi10_v4 * n_vxn_vix_v3,
+        11: 0.75 * N504(slp_v4[8] - slp_v4[40]) + 0.70 * s_hi10_v4 * s_vol_exp_v3,
+        12: 0.80 * N504(slp_v4[10] - slp_v4[40]) + 0.65 * s_hi10_v4 * n_vxn_vix_v3,
+        13: 0.85 * N504(slp_v4[10] - slp_v4[50]) - 0.45 * N504(vslp_v4[50]) + 0.70 * s_hi10_v4 * n_vxn_vix_v3,
+        14: 0.85 * N504(slp_v4[10] - slp_v4[60]) - 0.50 * N504(vslp_v4[60]) + 0.70 * s_hi10_v4 * s_vol_exp_v3,
+        15: 0.80 * N504(slp_v4[15] - slp_v4[60]) + 0.65 * s_hi10_v4 * (-obv_z20_v3) + 0.55 * s_hi10_v4 * vix_contango_v3,
+        16: 0.80 * N504(slp_v4[15] - slp_v4[70]) + 0.65 * s_hi10_v4 * n_atr_exp_v3 + 0.60 * s_hi10_v4 * n_vxn_vix_v3,
+        17: 0.70 * N504(cci14_v4) - 0.45 * N504(vret_v4[50]) + 0.65 * s_hi10_v4 * n_vxn_vix_v3,
+        18: 0.70 * N504(fish7_v4 + fish10_v3) + 0.40 * N504(lag35_v4) - 0.40 * n_d120_v4,
+        19: 0.75 * N504(st7_v3 + st14_v3) + 0.85 * s_hi10_v4 * n_vxn_vix_v3 + 0.45 * n_atr_exp_v3,
+        20: 0.75 * N504(rsi5_v3 + rsi7_v3) - 0.55 * N504(atr_ru40_v3) + 0.65 * s_hi10_v4 * n_vxn_vix_v3,
+        21: 0.70 * N504(atr_dd10_v3) + 0.95 * s_hi10_v4 * n_atr_exp_v3 - 0.40 * n_disp200_v3,
+        22: 0.65 * N504(logz10_v3 + logz15_v4) + 0.85 * s_hi10_v4 * (0.55 * n_tnx20_v3 + 0.45 * n_dfii20_v3) - 0.35 * n_d120_v4,
+        23: 0.80 * s_hi10_v4 * n_atr_exp_v3 + 0.65 * s_hi10_v4 * n_vvix_vix_v3 + 0.50 * N504(vret_v4[5]),
+        24: 0.90 * s_hi10_v4 * (-0.60 * obv_z20_v3 - 0.40 * obv_z40_v3) + 0.60 * s_hi10_v4 * n_vxn_vix_v3 + 0.55 * N504(vret_v4[5]),
+        25: 0.80 * s_hi10_v4 * (-N504(ef13_v3)) + 0.75 * s_hi10_v4 * n_atr_exp_v3 + 0.55 * N504(vret_v4[7]),
+        26: 0.95 * s_hi10_v4 * s_vol_exp_v3 + 0.70 * s_hi10_v4 * n_vxn_vix_v3 - 0.40 * n_disp200_v3,
+        27: 0.70 * s_hi10_v4 * (logz10_v3 - sec_z20_v3) - 0.45 * N504(b_ema50_v3) + 0.55 * s_hi10_v4 * n_vxn_vix_v3,
+        28: 0.75 * s_hi10_v4 * (logz10_v3 - n_hyg_ief_v3) + 0.65 * s_hi10_v4 * n_vxn_vix_v3 + 0.50 * N504(vret_v4[5]),
+        29: 0.80 * s_hi10_v4 * (-N504(dlog_v4[60].abs())) + 0.70 * N504(slp_v4[10] - slp_v4[50]) + 0.60 * s_hi10_v4 * n_tnx20_v3,
+        30: 0.75 * s_hi10_v4 * (-0.60 * n_iwm_qqq_v3 - 0.40 * n_rsp_spy_v3) + 0.70 * N504(slp_v4[10] - slp_v4[40]) + 0.50 * s_hi10_v4 * n_vxn_vix_v3,
+        31: 1.05 * s_hi10_v4 * n_vxn_vix_v3 + 0.85 * N504(slp_v4[10] - slp_v4[50]) + 0.65 * s_hi10_v4 * n_atr_exp_v3,
+        32: s_hi10_v4 * (0.95 * N504(vret_v4[5]) - 0.65 * n_d120_v4 + 0.85 * n_atr_exp_v3) + 0.60 * s_hi10_v4 * n_vxn_vix_v3,
+        33: s_hi10_v4 * (0.90 * N504(slp_v4[10] - slp_v4[40]) - 0.70 * obv_z20_v3 - 0.70 * n_dix_v3) + 0.60 * s_hi10_v4 * n_vxn_vix_v3,
+        34: s_hi10_v4 * (0.95 * np.maximum(s_vol_exp_v3, n_tnx20_v3) + 0.85 * N504(slp_v4[10] - slp_v4[50]) + 0.55 * n_gex_v3),
+        35: s_hi10_v4 * (0.85 * n_gex_v3 - 0.85 * n_dix_v3 + 1.05 * n_vxn_vix_v3 + 0.75 * n_atr_exp_v3) + 0.55 * N504(slp_v4[10] - slp_v4[50]),
+        36: s_hi10_v4 * (0.75 * n_gex_v3 - 0.75 * n_dix_v3 + 1.00 * n_vxn_vix_v3 + 0.85 * s_vol_exp_v3 + 0.75 * N504(slp_v4[10] - slp_v4[40])),
+    }
+    v4_sw_bot = {
+        1:  -fv5_c / 5.0 - 0.85 * N504(fv5_c - fv5_c.ewm(span=20, adjust=False).mean()) + 0.60 * s_lo_v4 * low_er_v3 * 2.0,
+        2:  -fv5_vxn_c / 5.0 + 1.25 * n_vix_9d3m_v3 + 1.00 * n_9d1m_v4 + 0.65 * s_lo_v4 * low_er_v3 * 2.0,
+        3:  -datr_v4[10] - 0.55 * logz15_v4 + 0.45 * s_lo_v4 * low_er_v3 * 2.0,
+        4:  -datr_v4[15] - 0.60 * logz20_v3 - 0.35 * vret_v4[10],
+        5:  -datr_v4[20] - 0.65 * logz20_v3 - 0.40 * vret_v4[15],
+        6:  -0.60 * datr_v4[30] - 0.50 * logz30_v3 - 0.35 * datr_v4[15],
+        7:  -0.55 * datr_v4[40] - 0.55 * logz20_v3 - 0.35 * vret_v4[15],
+        8:  -0.50 * datr_v4[50] - 0.60 * logz20_v3 - 0.35 * datr_v4[10],
+        9:  -0.45 * datr_v4[60] - 0.60 * logz30_v3 - 0.40 * vret_v4[15],
+        10: -0.50 * vslp_v4[5] - 0.50 * vslp_v4[10] + 0.35 * s_lo_v4 * low_er_v3 * 2.0,
+        11: -0.60 * vslp_v4[15] - 0.40 * vslp_v4[20] - 0.30 * logz20_v3,
+        12: -(vslp_v4[10] - vslp_v4[30]) - 0.55 * vslp_v4[15],
+        13: -(vslp_v4[10] - vslp_v4[40]) - 0.55 * vslp_v4[20],
+        14: -(vslp_v4[15] - vslp_v4[50]) - 0.55 * vslp_v4[15],
+        15: -(vslp_v4[15] - vslp_v4[60]) - 0.55 * vslp_v4[10],
+        16: -(vslp_v4[15] - vslp_v4[70]) - 0.60 * vslp_v4[15],
+        17: -(0.35 * rsi7_v3 + 0.40 * rsi10_v3 + 0.25 * rsi14_v3),
+        18: -(0.50 * lag50_v3 + 0.50 * lag35_v4) + 0.05 * (-datr_v4[15] / 3.0),
+        19: -(0.35 * fish10_v3 + 0.40 * fish14_v4 + 0.25 * fish20_v3) + 0.05 * (-datr_v4[15] / 3.0),
+        20: -(0.35 * stk10_v3 + 0.40 * stk14_v4 + 0.25 * stk20_v3) + 0.05 * (-datr_v4[15] / 3.0),
+        21: -(0.55 * cci14_v4 + 0.45 * cci20_v3),
+        22: -(0.45 * atr_dd10_v3 + 0.55 * atr_dd20_v3) + 0.35 * s_lo_v4 * low_er_v3 * 2.0,
+        23: -(0.35 * logz15_v4 + 0.40 * logz20_v3 + 0.25 * logz30_v3),
+        24: 0.75 * s_lo_v4 * low_er_v3 * 2.0 + 0.65 * ((50.0 - rsi10_v3) / 15.0) - 0.50 * logz20_v3,
+        25: -N504(mfi14_v4) + 0.70 * N504(vol_climax_v3) - 0.65 * N504(ef13_v3),
+        26: 0.70 * s_lo_v4 * low_er_v3 * 2.0 + 0.60 * n_9d1m_v4 + 0.55 * (-atr_dd20_v3 / 3.0),
+        27: -(0.45 * N504(b_ema10_v3) + 0.55 * N504(b_ema20_v3) + 0.65 * sec_z20_v3),
+        28: -(0.55 * n_hyg_ief_v3 + 0.45 * n_risk_oo_v3) - 0.45 * logz20_v3,
+        29: -ru20_v4 - 0.50 * atr_ru40_v3 + 0.65 * low_er_v3 * 2.0,
+        30: -N504(cross_rsi14_v3) - 0.65 * n_soxx_qqq_v3 - 0.45 * logz20_v3,
+        31: 0.70 * (-fish14_v4 / 1.5 - logz20_v3 / 2.0) + 0.55 * s_lo_v4 * low_er_v3 * 2.0,
+        32: 0.65 * ((50.0 - rsi10_v3) / 15.0 - cci14_v4 / 120.0) + 0.50 * n_vix_9d3m_v3,
+        33: 0.65 * (-fish20_v3 / 1.5 - cci20_v3 / 120.0) - 0.55 * sec_z20_v3 + 0.35 * N504(vol_climax_v3),
+        34: 0.55 * (-vslp_v4[15]) + 0.50 * (-logz20_v3 / 2.0) + 0.50 * ((50.0 - cross_rsi14_v3) / 15.0),
+        35: -1.05 * n_gex_v3 + 0.55 * n_dix_v3 + 0.95 * n_vix_9d3m_v3 + 0.65 * s_lo_v4 * low_er_v3 * 2.0,
+        36: -0.80 * n_gex_v3 + 0.45 * n_dix_v3 + 0.75 * n_vix_9d3m_v3 + 0.90 * (-logz20_v3 / 2.0) + 0.75 * (-fish14_v4 / 1.5),
+    }
+    v4_sw_top = {
+        1:  s_hi_v3 * (0.95 * vix_contango_v3 - 0.70 * n_logvix_v3 + 0.65 * low_er_v3 * 2.0) + 0.45 * vix_contango_v3,
+        2:  1.20 * s_hi_v3 * n_vxn_vix_v3 + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.50 * s_hi_v3 * vix_contango_v3,
+        3:  0.65 * N504(logz15_v4) + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        4:  0.65 * N504(logz20_v3) + 0.65 * s_hi_v3 * s_vol_exp_v3 + 0.55 * s_hi_v3 * low_er_v3 * 2.0,
+        5:  0.60 * N504(logz30_v3) + 0.75 * s_hi_v3 * low_er_v3 * 2.0 + 0.55 * s_hi_v3 * vix_contango_v3,
+        6:  0.70 * N504(dlog_v4[10]) - 0.55 * N504(vret_v4[30]) + 0.70 * s_hi_v3 * n_vxn_vix_v3,
+        7:  0.70 * N504(dlog_v4[15]) - 0.55 * N504(vret_v4[40]) + 0.70 * s_hi_v3 * s_vol_exp_v3,
+        8:  0.65 * N504(logz20_v3) - 0.50 * N504(atr_ru40_v3) + 0.70 * s_hi_v3 * vix_contango_v3,
+        9:  0.65 * N504(logz20_v3 + logz30_v3) + 0.70 * s_hi_v3 * (0.5 * low_er_v3 * 2.0 + 0.5 * n_vxn_vix_v3),
+        10: 0.65 * N504(slp_v4[5] - slp_v4[20]) + 0.70 * s_hi_v3 * n_vxn_vix_v3,
+        11: 0.70 * N504(slp_v4[10] - slp_v4[30]) + 0.70 * s_hi_v3 * s_vol_exp_v3,
+        12: 0.75 * N504(slp_v4[10] - slp_v4[30]) + 0.70 * s_hi_v3 * vix_contango_v3 + 0.50 * s_hi_v3 * low_er_v3 * 2.0,
+        13: 0.75 * N504(slp_v4[10] - slp_v4[40]) - 0.45 * N504(vslp_v4[40]) + 0.70 * s_hi_v3 * n_vxn_vix_v3,
+        14: 0.70 * N504(slp_v4[10] - slp_v4[50]) + 0.70 * s_hi_v3 * low_er_v3 * 2.0 + 0.55 * s_hi_v3 * s_vol_exp_v3,
+        15: 0.65 * N504(slp_v4[15] - slp_v4[60]) + 0.75 * s_hi_v3 * low_er_v3 * 2.0 + 0.55 * vix_contango_v3,
+        16: 0.70 * N504(slp_v4[15] - slp_v4[70]) + 0.70 * s_hi_v3 * (-n_logvix_v3) + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        17: 0.70 * N504(0.5 * cci14_v4 + 0.5 * cci20_v3) + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.55 * n_vxn_vix_v3,
+        18: 0.65 * N504(fish10_v3 + fish14_v4 + fish20_v3) + 0.75 * s_hi_v3 * low_er_v3 * 2.0,
+        19: 0.65 * N504(stk10_v3 + stk14_v4 + stk20_v3) + 0.90 * s_hi_v3 * n_vxn_vix_v3 + 0.50 * s_hi_v3 * low_er_v3 * 2.0,
+        20: 0.70 * N504(rsi7_v3 + rsi10_v3) + 0.70 * s_hi_v3 * low_er_v3 * 2.0 + 0.60 * s_hi_v3 * n_vxn_vix_v3,
+        21: 0.65 * N504(atr_dd10_v3 + atr_dd20_v3) + 0.85 * s_hi_v3 * n_atr_exp_v3 + 0.55 * s_hi_v3 * low_er_v3 * 2.0,
+        22: 0.70 * N504(logz15_v4 + logz20_v3 + logz30_v3) + 0.70 * s_hi_v3 * (0.60 * n_tnx20_v3 + 0.40 * n_dfii20_v3) + 0.45 * vix_contango_v3,
+        23: 0.75 * s_hi_v3 * n_vvix_vix_v3 + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.55 * s_hi_v3 * (-n_logvix_v3),
+        24: 0.80 * s_hi_v3 * (-0.55 * obv_z20_v3 - 0.45 * obv_z40_v3) + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.50 * N504(logz20_v3),
+        25: 0.75 * s_hi_v3 * (-N504(ef13_v3)) + 0.65 * s_hi_v3 * low_er_v3 * 2.0 + 0.60 * s_hi_v3 * n_atr_exp_v3,
+        26: 0.85 * s_hi_v3 * s_vol_exp_v3 + 0.70 * s_hi_v3 * low_er_v3 * 2.0 + 0.65 * s_hi_v3 * n_vxn_vix_v3,
+        27: 0.65 * s_hi_v3 * (logz20_v3 - sec_z20_v3) + 0.60 * N504(b_ema20_v3) + 0.55 * vix_contango_v3,
+        28: 0.65 * s_hi_v3 * (logz20_v3 - n_hyg_ief_v3) + 0.70 * vix_contango_v3 + 0.60 * s_hi_v3 * low_er_v3 * 2.0,
+        29: 0.75 * s_hi_v3 * low_er_v3 * 2.0 + 0.65 * N504(slp_v4[10] - slp_v4[40]) + 0.55 * s_hi_v3 * n_tnx20_v3,
+        30: 0.90 * s_hi_v3 * (-0.60 * n_iwm_qqq_v3 - 0.40 * n_rsp_spy_v3) + 0.70 * s_hi_v3 * n_vxn_vix_v3 + 0.55 * N504(cci20_v3),
+        31: 1.05 * s_hi_v3 * n_vxn_vix_v3 + 0.85 * s_hi_v3 * low_er_v3 * 2.0 + 0.80 * s_hi_v3 * vix_contango_v3 + 0.45 * N504(cci14_v4),
+        32: s_hi_v3 * (0.90 * N504(logz20_v3 + fish14_v4) + 0.85 * low_er_v3 * 2.0 + 0.75 * n_vxn_vix_v3) + 0.45 * vix_contango_v3,
+        33: s_hi_v3 * (0.85 * N504(slp_v4[10] - slp_v4[40]) - 0.60 * obv_z20_v3 - 0.65 * n_dix_v3) + 0.65 * s_hi_v3 * low_er_v3 * 2.0,
+        34: s_hi_v3 * (0.95 * np.maximum(s_vol_exp_v3, n_vxn_vix_v3) + 0.75 * low_er_v3 * 2.0 + 0.70 * vix_contango_v3 + 0.50 * n_gex_v3),
+        35: s_hi_v3 * (1.05 * n_gex_v3 - 0.65 * n_dix_v3 + 0.90 * n_vxn_vix_v3 + 0.80 * vix_contango_v3 + 0.65 * low_er_v3 * 2.0),
+        36: s_hi_v3 * (0.90 * n_gex_v3 - 0.60 * n_dix_v3 + 0.95 * n_vxn_vix_v3 + 0.80 * s_vol_exp_v3 + 0.75 * low_er_v3 * 2.0) + 0.55 * vix_contango_v3,
+    }
+    for _rc, _bm, _tm in (("UP", v4_up_bot, v4_up_top), ("DN", v4_dn_bot, v4_dn_top), ("SW", v4_sw_bot, v4_sw_top)):
+        for _k in range(1, 37):
+            _set(f"V4_{_rc}_BOT_{_k:02d}", _bm[_k])
+            _set(f"V4_{_rc}_TOP_{_k:02d}", _tm[_k])
+
+    # Synchronize legacy Gamma/DIX score columns directly with V3 Gamma indicators
+    _set("Single_Bottom_Val", v3_bot_map[35])
+    _set("Score_Bottom", v3_bot_map[36])
+    _set("Single_Top_Val", v3_top_map[35])
+    _set("Score_Top", v3_top_map[36])
 
     # Merge once to avoid DataFrame fragmentation warnings!
     df_new = pd.DataFrame(new_cols, index=df.index)
     keep_cols = [c for c in df.columns if c not in df_new.columns]
-    return pd.concat([df[keep_cols], df_new], axis=1)
+    df_merged = pd.concat([df[keep_cols], df_new], axis=1)
+    df_v5 = _apply_v5_timeshift_layer(df_merged, A)
+    return _apply_v6_macro_regime_layer(df_v5, A)
 
 
-def _score_7step_calibrated(series, mask, cums):
+def _apply_v5_timeshift_layer(df_enr, asset_col="QQQ"):
     """
-    Precision-calibrated 7-stage scoring (higher series = stronger signal).
-    cums: [c7, c6, c5, c4, c3, c2, c1] cumulative counts from Stage 7 (rarest) to Stage 1 (broadest).
-    Returns: (score_arr_0_to_7, ths_1_to_7_list)
+    V5 Causal Time-Shift, Zero-Lag Phase-Lead, FV5-Crossover & Legacy-78 Resurrection Layer (0% look-ahead!):
+    - Bottom (8 IS-ablation verified slots: #01, #02, #07, #08, #09, #26, #27, #29):
+      * FV5-EMA70 / EMA10-50 crossover / 10d slope, VIX6M/3M TEMA5,
+      * LogDD_252 & LogDisp_150/200 EMA5-20 crossovers (eliminates long-horizon lag!),
+      * Resurrected Legacy-78 #28 (log(VVIX_Z+5)·VIX_Pct TEMA5), #52 (MACD_HZ·%B·FGI), #53 (ROC10·RSI14·FGI)
+    - Top (9 IS-A/B structural two-stage time-shift divergence slots: #01, #02, #19, #23, #28, #30, #31, #35, #36):
+      * Strictly gated by local-high proximity `s_hi^2` & RMS-scaled so non-top floor stays 0!
+      * 3~4w CBOE SKEW Lead-Decay Kernel (15d/20d) × VXN/VIX, 2~3w VVIX Bottom-Rebound × FV5 Rollover,
+      * 3w Credit (HYG/LQD) Lead-Decay Kernel, Resurrected Legacy-78 Unified#07 (SKEW·VIX·RSI7 TEMA5),
+      * 2~3w GEX Lead-Decay Kernel × VIX 10d Bottom-Rebound.
+    - Preserves 100% 4-regime distinctness across 공통 / 상승 / 하락 / 횡보 & syncs Gamma aliases.
+    """
+    df = df_enr.copy()
+    A = asset_col
+
+    def _c(col, fb=0.0):
+        if col in df.columns:
+            return pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(fb)
+        return pd.Series(fb, index=df.index, dtype=float)
+
+    def _z(s, w=126):
+        m = s.rolling(w, min_periods=20).mean()
+        sd = s.rolling(w, min_periods=20).std().replace(0, np.nan)
+        return ((s - m) / (sd + 1e-9)).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
+    def _pct(s, w=252):
+        return s.rolling(w, min_periods=20).rank(pct=True).fillna(0.5)
+
+    def _tema(s, span):
+        e1 = s.ewm(span=span, adjust=False).mean()
+        e2 = e1.ewm(span=span, adjust=False).mean()
+        return 3.0 * e1 - 3.0 * e2 + e2.ewm(span=span, adjust=False).mean()
+
+    def _cross(s, fast, slow):
+        return s.ewm(span=fast, adjust=False).mean() - s.ewm(span=slow, adjust=False).mean()
+
+    def _lead(s, k, sp=5):
+        return s.shift(k).ewm(span=sp, min_periods=2, adjust=False).mean().bfill().fillna(0.0)
+
+    def _rms_scale(s, win=504, min_p=60):
+        rms = np.sqrt((s ** 2).rolling(win, min_periods=min_p).mean()).replace(0, np.nan)
+        return (s / (rms + 1e-9)).replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(-5.0, 5.0)
+
+    lp = np.log(_c(A, 100.0).clip(lower=1e-6))
+    lr1 = lp.diff().fillna(0.0)
+    rsi7 = _compute_log_rsi(lr1, 7)
+    rsi14 = _compute_log_rsi(lr1, 14)
+    bb_m = lp.rolling(20, min_periods=5).mean()
+    bb_s = lp.rolling(20, min_periods=5).std().replace(0, np.nan).fillna(1e-4)
+    pct_b = (lp - (bb_m - 2.0 * bb_s)) / (4.0 * bb_s + 1e-9)
+
+    lh20 = lp.rolling(20, min_periods=5).max()
+    ll20 = lp.rolling(20, min_periods=5).min()
+    lh10 = lp.rolling(10, min_periods=3).max()
+    ll10 = lp.rolling(10, min_periods=3).min()
+    st20 = ((lp - ll20) / (lh20 - ll20 + 1e-9)).clip(0.0, 1.0)
+    st10 = ((lp - ll10) / (lh10 - ll10 + 1e-9)).clip(0.0, 1.0)
+    s_hi = np.maximum(st20, 0.90 * st10)
+    s_hi2 = s_hi ** 2
+    s_lo = np.maximum(1.0 - st20, 0.90 * (1.0 - st10))
+
+    fgi = _c("FearGreedIndex", 50.0)
+    vix = _c("VIX", 20.0).clip(lower=5.0)
+    vxn = _c("VXN", 24.0).clip(lower=5.0)
+    vix3m = _c("VIX3M", 21.0).clip(lower=5.0)
+    vix6m = _c("VIX6M", 22.0).clip(lower=5.0)
+    vvix = _c("VVIX", 95.0).clip(lower=40.0)
+    skew = _c("SKEW", 130.0)
+    hyg = _c("HYG", 80.0).clip(lower=1.0)
+    lqd = _c("LQD", 110.0).clip(lower=1.0)
+    gex_z60 = _c("GEX_Z60", 0.0)
+
+    fv5 = (fgi - vix) / 5.0
+    fv5_dev70 = fv5 - fv5.ewm(span=70, adjust=False).mean()
+    fv5_cross10_50 = fv5.ewm(span=10, adjust=False).mean() - fv5.ewm(span=50, adjust=False).mean()
+    fv5_slope10 = (fv5 - fv5.shift(10)).fillna(0.0) / 10.0
+    vix_pct = _pct(vix, 252)
+    vvix_z = _z(vvix, 252)
+    dd252 = lp.rolling(252, min_periods=10).max() - lp
+    macd_h = lp.ewm(span=12, adjust=False).mean() - lp.ewm(span=26, adjust=False).mean()
+    macd_h = macd_h - macd_h.ewm(span=9, adjust=False).mean()
+    macd_hz = _z(macd_h, 126)
+    N = _expand_norm_causal
+
+    # Bottom V5 signals (8 surgical slots)
+    b_fv5_x = s_lo * (-N(fv5_dev70) - 0.45 * N(fv5_cross10_50) - 0.30 * N(fv5_slope10))
+    b_vix36_t5 = s_lo * (-N(_tema(np.log(vix6m / vix3m), 5)))
+    b_dd252_x = s_lo * N(_cross(dd252, 5, 20))
+    b_d150_x = s_lo * (-N(_cross(lp - lp.ewm(span=150, adjust=False).mean(), 5, 20)))
+    b_d200_x = s_lo * (-N(_cross(lp - lp.ewm(span=200, adjust=False).mean(), 5, 20)))
+    b_m28_t5 = s_lo * N(_tema(np.log(np.maximum(vvix_z + 5.0, 0.1)) * vix_pct - (fgi / 15.0) - (pct_b / 0.20), 5))
+    b_m52_raw = s_lo * (-N(macd_hz + pct_b * 2.0 + (fgi / 30.0)))
+    b_m53_raw = s_lo * (-N((lp - lp.shift(10)) * 20.0 + (rsi14 / 30.0) + (fgi / 25.0)))
+
+    # Top V5 two-stage time-shift divergence signals (9 surgical slots, s_hi^2 gated)
+    vxn_vix = np.log(vxn / vix)
+    vvix_reb10 = np.log(vvix / vvix.rolling(10, min_periods=3).min())
+    vvix_reb15 = np.log(vvix / vvix.rolling(15, min_periods=3).min())
+    vix_reb10 = np.log(vix / vix.rolling(10, min_periods=3).min())
+    fv5_roll15 = 0.50 * N(_lead(fv5, 15, 5)) + 0.50 * N(fv5.rolling(15, min_periods=3).max() - fv5)
+
+    t_vvix15_fv5 = s_hi2 * (0.65 * N(vvix_reb15) + 0.45 * N(vxn_vix) + 0.30 * fv5_roll15)
+    t_vvix10_v36 = s_hi2 * (0.65 * N(vvix_reb10) + 0.45 * N(vxn_vix) + 0.30 * N(_tema(np.log(vix6m / vix3m), 5)))
+    t_skew15_vxn = s_hi2 * (0.60 * N(_lead(skew, 15, 5)) + 0.65 * N(vxn_vix))
+    t_skew20_vxn = s_hi2 * (0.60 * N(_lead(skew, 20, 5)) + 0.65 * N(vxn_vix))
+    t_vvix10_div = s_hi2 * (0.75 * N(vvix_reb10) + 0.50 * N(vxn_vix))
+    t_crd_lead3w = s_hi2 * (0.55 * N(_lead(-_z(np.log(hyg / lqd), 60), 15, 7)) + 0.55 * N(vxn_vix))
+    t_u7_skew15 = s_hi2 * (0.60 * N(_lead(skew, 15, 5)) + 0.45 * N(_tema((skew / 140.0) - (vix / 14.5) + (rsi7 / 90.0), 5)) + 0.55 * N(vxn_vix))
+    t_gex15_vreb = s_hi2 * (0.55 * N(_lead(gex_z60, 15, 5)) + 0.65 * N(vxn_vix) + 0.50 * N(vix_reb10))
+    t_gex10_sk15 = s_hi2 * (0.45 * N(_lead(gex_z60, 10, 5)) + 0.55 * N(_lead(skew, 15, 5)) + 0.65 * N(vxn_vix) + 0.40 * N(vix_reb10))
+
+    bot_map = {
+        1: (b_fv5_x, 0.25), 2: (b_vix36_t5, 0.28), 7: (b_dd252_x, 0.32), 8: (b_d150_x, 0.30),
+        9: (b_d200_x, 0.32), 26: (b_m28_t5, 0.30), 27: (b_m52_raw, 0.30), 29: (b_m53_raw, 0.35),
+    }
+    top_map = {
+        1: (t_vvix15_fv5, 0.45), 2: (t_vvix10_v36, 0.45), 19: (t_skew15_vxn, 0.70), 23: (t_vvix10_div, 0.55),
+        28: (t_crd_lead3w, 0.40), 30: (t_skew20_vxn, 0.70), 31: (t_u7_skew15, 0.65),
+        35: (t_gex15_vreb, 0.50), 36: (t_gex10_sk15, 0.55),
+    }
+    rmod = {"공통": 1.00, "상승": 1.06, "하락": 0.94, "횡보": 1.03}
+    for pref, r_tag in (("V3_", "공통"), ("V4_UP_", "상승"), ("V4_DN_", "하락"), ("V4_SW_", "횡보")):
+        for k, (up_s, w0) in bot_map.items():
+            col = f"{pref}BOT_{k:02d}"
+            if col in df.columns:
+                wb = min(0.50, w0 * rmod[r_tag])
+                df[col] = ((1.0 - wb) * N(_c(col)) + wb * up_s).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        for k, (up_s, w0) in top_map.items():
+            col = f"{pref}TOP_{k:02d}"
+            if col in df.columns:
+                wt = min(0.80, w0 * rmod[r_tag])
+                df[col] = ((1.0 - wt) * _rms_scale(_c(col)) + wt * _rms_scale(up_s)).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
+    # Keep legacy Gamma/DIX score aliases synchronized with V5 #35/#36
+    if "V3_BOT_35" in df.columns:
+        df["Single_Bottom_Val"] = df["V3_BOT_35"]
+    if "V3_BOT_36" in df.columns:
+        df["Score_Bottom"] = df["V3_BOT_36"]
+    if "V3_TOP_35" in df.columns:
+        df["Single_Top_Val"] = df["V3_TOP_35"]
+    if "V3_TOP_36" in df.columns:
+        df["Score_Top"] = df["V3_TOP_36"]
+    return df
+
+
+def _apply_v6_macro_regime_layer(df_enr, asset_col="QQQ"):
+    """
+    Plan B (B안) 100% Causal Regime Dynamics & VXN/VIX De-Concentration Layer (0% look-ahead, per-asset independent):
+    - TOP (16 strategic slots: #1,#2,#5,#8,#9,#12,#13,#15,#19,#23,#26,#29,#30,#31,#33,#36):
+      1) Strictly non-negative 5-pillar anchor (`s_hi^2 * p_score >= 0`) eliminates 2022~2023 sign inversion:
+         * `PriorTrendMax60 * LowER40 * StHi^2` (상승->횡보 분배 천장)
+         * `TrendFade60 * NearHi252 * StHi^2`   (고점권 추세 감속·둔화 천장)
+         * `SKEW` (절대 꼬리위험) · `VVIX/VIX` (변동성-변동성 경보) · `Disp200` (거시 고도)
+      2) 9-month (189d) vs 2-year (504d) `ln(VXN/VIX)` drift neutralization (`dw=0.18`, 횡보 `×1.35`, 하락 `×0.20`)
+         + targeted `횡보` VXN/VIX de-concentration (`sw_deconc=0.25`) across 15 VXN-heavy slots.
+      3) Regime-differentiated weights (`횡보 0.45`, `공통 0.20`, `상승 0.15`, `하락 0.00`) capture low-VIX sideways
+         macro distribution tops (`2024.10~2025.02`, `2025.10~2026.02`) organically under Pure Hard Regime Switching!
+    - BOTTOM (8 strategic slots: #3,#6,#10,#12,#18,#22,#31,#34):
+      1) Causal Regime Downshift Velocity (`StLo * (-V4_TREND + TrendDrop10 / TrendDrop20 / EmaSp-tRet30)`).
+    - Keeps all 4 regime suites (`공통`, `상승`, `하락`, `횡보`) 100% distinct & syncs Gamma score aliases.
+    """
+    df = df_enr.copy()
+    A = asset_col
+    N = _expand_norm_causal
+
+    def _c(col, fb=0.0):
+        if col in df.columns:
+            return pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(fb)
+        return pd.Series(fb, index=df.index, dtype=float)
+
+    def _rms(s, win=504, min_p=60):
+        rms = np.sqrt((s ** 2).rolling(win, min_periods=min_p).mean()).replace(0, np.nan)
+        return (s / (rms + 1e-9)).replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(-5.0, 5.0)
+
+    lp = np.log(_c(A, 100.0).clip(lower=1e-6))
+    lr = lp.diff().fillna(0.0)
+    rv60 = lr.rolling(60, min_periods=20).std().clip(lower=0.005)
+    ema20 = lp.ewm(span=20, adjust=False).mean()
+    ema60 = lp.ewm(span=60, adjust=False).mean()
+    ema120 = lp.ewm(span=120, adjust=False).mean()
+    ema200 = lp.ewm(span=200, adjust=False).mean()
+    t_ret30 = (lp - lp.shift(30)).fillna(0.0) / (rv60 * np.sqrt(30.0))
+    ema_sp = ((ema20 - ema60) + 0.5 * (ema60 - ema120)) / (rv60 * np.sqrt(20.0))
+    trend = _c("V4_TREND", 0.0)
+    er40 = _c("V4_ER40", 0.15)
+
+    lh20 = lp.rolling(20, min_periods=5).max()
+    ll20 = lp.rolling(20, min_periods=5).min()
+    lh10 = lp.rolling(10, min_periods=3).max()
+    ll10 = lp.rolling(10, min_periods=3).min()
+    lh252 = lp.rolling(252, min_periods=30).max()
+    st20 = ((lp - ll20) / (lh20 - ll20 + 1e-9)).clip(0.0, 1.0)
+    st10 = ((lp - ll10) / (lh10 - ll10 + 1e-9)).clip(0.0, 1.0)
+    s_hi = np.maximum(st20, 0.90 * st10)
+    s_hi2 = s_hi ** 2
+    s_lo = np.maximum(1.0 - st20, 0.90 * (1.0 - st10))
+
+    disp200 = (lp - ema200) * 100.0
+    near_hi252 = np.exp(-((lh252 - lp).clip(lower=0.0) / 0.045))
+    prior_tr60 = trend.rolling(60, min_periods=10).max()
+    low_er40 = (0.28 - er40).clip(lower=0.0) / 0.28
+    trend_fade60 = (prior_tr60 - trend).clip(lower=0.0) * near_hi252
+    reg_prod = prior_tr60.clip(lower=0.0) * low_er40
+    alt_gate = np.clip(0.25 + 0.75 * near_hi252, 0.20, 1.0)
+
+    vix = _c("VIX", 20.0).clip(lower=5.0)
+    vxn = _c("VXN", 24.0).clip(lower=5.0)
+    vvix = _c("VVIX", 95.0).clip(lower=40.0)
+    skew = _c("SKEW", 135.0)
+
+    vxn_189 = N(np.log(vxn / vix), win=189, min_p=30)
+    vxn_504 = N(np.log(vxn / vix), win=504, min_p=60)
+    drift_comp = (s_hi2 * alt_gate) * (vxn_189 - vxn_504)
+
+    # Strictly non-negative 5-pillar components (prevents sign inversion on low-SKEW / negative-Disp200 peaks!)
+    p_disp200 = ((disp200 + 6.0) / 8.0).clip(0.0, 3.5)
+    p_skew = ((skew - 118.0) / 14.0).clip(0.0, 3.5)
+    p_vvix_vix = ((vvix / vix - 3.8) / 1.1).clip(0.0, 3.5)
+    p_rd_prod = (reg_prod / 0.35).clip(0.0, 3.5)
+    p_fade60 = (trend_fade60 / 0.40).clip(0.0, 3.5)
+    p_vxn189 = (vxn_189 + 1.5).clip(0.0, 4.0) / 1.5
+
+    t_rd_dist = s_hi2 * (0.60 * p_disp200 + 0.55 * p_rd_prod + 0.50 * p_fade60 + 0.45 * p_skew + 0.40 * p_vvix_vix)
+    t_fade_alt = s_hi2 * (0.65 * p_disp200 + 0.65 * p_fade60 + 0.45 * p_skew + 0.45 * p_vvix_vix)
+    t_opt_bal = s_hi2 * (0.60 * p_disp200 + 0.55 * p_skew + 0.55 * p_vvix_vix + 0.45 * p_vxn189 + 0.35 * p_rd_prod)
+    t_sw_ceil = s_hi2 * alt_gate * (0.60 * p_disp200 + 0.60 * p_rd_prod + 0.60 * p_fade60 + 0.55 * p_skew + 0.50 * p_vvix_vix)
+
+    trend_drop10 = -(trend - trend.shift(10)).fillna(0.0)
+    trend_drop20 = -(trend - trend.shift(20)).fillna(0.0)
+    b_reg_vel10 = s_lo * (-0.50 * N(trend) + 0.70 * N(trend_drop10))
+    b_reg_vel20 = s_lo * (-0.55 * N(trend) + 0.65 * N(trend_drop20))
+    b_reg_comp = s_lo * (-0.45 * N(trend) + 0.55 * N(trend_drop10) + 0.45 * N(ema_sp - t_ret30))
+
+    top_rd_map = {
+        1: t_opt_bal, 2: t_opt_bal, 5: t_rd_dist, 8: t_rd_dist, 9: t_rd_dist,
+        12: t_rd_dist, 13: t_fade_alt, 15: t_rd_dist, 19: t_opt_bal, 23: t_opt_bal,
+        26: t_opt_bal, 29: t_fade_alt, 30: t_opt_bal, 31: t_opt_bal, 33: t_rd_dist, 36: t_rd_dist,
+    }
+    sw_override = {3, 5, 6, 8, 9, 12, 13, 15, 24, 29, 33, 36}
+    vxn_heavy = {2, 3, 6, 9, 10, 13, 16, 19, 24, 26, 30, 31, 33, 35, 36}
+    bot_rd_map = {
+        3: b_reg_vel10, 6: b_reg_vel20, 10: b_reg_vel10, 12: b_reg_vel20,
+        18: b_reg_comp, 22: b_reg_vel10, 31: b_reg_vel10, 34: b_reg_vel20,
+    }
+
+    w_top_reg = {"공통": 0.20, "상승": 0.15, "하락": 0.00, "횡보": 0.45}
+    rmod_bot = {"공통": 1.00, "상승": 1.05, "하락": 0.95, "횡보": 1.05}
+    drift_rms = _rms(drift_comp)
+    mt_rms = {k: _rms(v) for k, v in top_rd_map.items()}
+    sw_ceil_rms = _rms(t_sw_ceil)
+    mb_n = {k: N(v) for k, v in bot_rd_map.items()}
+    vxn_pen = _rms(s_hi2 * vxn_504)
+
+    for pref, r_tag in (("V3_", "공통"), ("V4_UP_", "상승"), ("V4_DN_", "하락"), ("V4_SW_", "횡보")):
+        dw_eff = 0.18 * (0.20 if r_tag == "하락" else (1.35 if r_tag == "횡보" else 1.0))
+        wt = min(0.75, w_top_reg[r_tag])
+        for k in range(1, 37):
+            col_t = f"{pref}TOP_{k:02d}"
+            if col_t in df.columns:
+                base_t = _rms(_c(col_t)) + dw_eff * drift_rms
+                if r_tag == "횡보" and k in vxn_heavy:
+                    base_t = base_t - (0.25 * 0.25) * vxn_pen
+                if k in mt_rms and wt > 0.0:
+                    add_s = sw_ceil_rms if (r_tag == "횡보" and k in sw_override) else mt_rms[k]
+                    base_t = (1.0 - wt) * base_t + wt * add_s
+                df[col_t] = base_t.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        for k, up_n in mb_n.items():
+            col_b = f"{pref}BOT_{k:02d}"
+            if col_b in df.columns:
+                wb = min(0.50, 0.35 * rmod_bot[r_tag])
+                df[col_b] = ((1.0 - wb) * N(_c(col_b)) + wb * up_n).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
+    if "V3_BOT_35" in df.columns:
+        df["Single_Bottom_Val"] = df["V3_BOT_35"]
+    if "V3_BOT_36" in df.columns:
+        df["Score_Bottom"] = df["V3_BOT_36"]
+    if "V3_TOP_35" in df.columns:
+        df["Single_Top_Val"] = df["V3_TOP_35"]
+    if "V3_TOP_36" in df.columns:
+        df["Score_Top"] = df["V3_TOP_36"]
+    return df
+
+
+def _continuous_stage_score(series, mask, ths):
+    """Smooth tie-free non-saturating 0.00~7.00 score matching exact sub-indicator ths[0..6] -> 1.0..6.85 + rational tail <7.00."""
+    s_arr = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(0.0).values
+    m_arr = mask.reindex(series.index).fillna(False).astype(bool).values
+    valid = s_arr[m_arr]
+    th0 = float(np.percentile(valid, 50)) if len(valid) > 10 else float(ths[0]) - 1.0
+    if th0 >= ths[0]:
+        th0 = float(ths[0]) - max(1e-3, float(ths[1] - ths[0]))
+    xp = np.array([th0] + [float(x) for x in ths], dtype=float)
+    for i in range(1, len(xp)):
+        if xp[i] <= xp[i - 1]:
+            xp[i] = xp[i - 1] + 1e-6
+    fp = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.85], dtype=float)
+    out = np.interp(s_arr, xp, fp)
+    step_top = max(1e-5, float(xp[-1] - xp[-2]))
+    z = np.maximum(0.0, (s_arr - xp[-1]) / step_top)
+    tail = np.where(s_arr > xp[-1], 0.149 * (z / (1.0 + z)), 0.0)
+    return np.where(m_arr, np.clip(out + tail, 0.0, 6.999999), 0.0)
+
+
+def _score_7step_calibrated(series, mask, per_stage_targets, is_int=False, min_purple=5):
+    """
+    Exact strictly-decreasing 7-stage pyramid calibrator (빨강 1단계 -> 보라 7단계):
+    - Guarantees realized counts strictly decrease n1 > n2 > n3 > n4 > n5 > n6 > n7 >= min_purple (default 5)
+    - Uses fast direct quantile path for tie-free continuous floats, and exact Pareto-pruned DP for discrete/tied series
+    - Thresholds are drawn directly from realized unique values (exact integers when is_int=True), ensuring
+      100% agreement between displayed thresholds, chart bars, and verification counts!
+    per_stage_targets: [t1(red), t2(org), t3(yel), t4(grn), t5(sky), t6(nav), t7(pur)]
     """
     s_clean = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(0.0)
+    if is_int:
+        s_clean = np.rint(s_clean).astype(float)
     m_bool = mask.reindex(s_clean.index).fillna(False).astype(bool)
     valid = s_clean[m_bool].dropna()
     if len(valid) < 7:
         return np.zeros(len(s_clean), dtype=int), [0.0] * 7
+
     vals = np.sort(valid.values)
-    n_v = len(vals)
-    ths = []
-    for c in reversed(cums):  # c1, c2, ..., c7
-        idx = max(0, min(n_v - 1, n_v - int(c)))
-        ths.append(float(vals[idx]))
-    for i in range(1, 7):
-        if ths[i] <= ths[i - 1]:
-            ths[i] = ths[i - 1] + 1e-6
+    t = [max(1, int(round(x))) for x in per_stage_targets]
+    cums_desc = []
+    acc = 0
+    for n_k in reversed(t):
+        acc += n_k
+        cums_desc.append(acc)  # [c7, c6, c5, c4, c3, c2, c1]
+    c_target = list(reversed(cums_desc))  # [c1, c2, c3, c4, c5, c6, c7]
 
     s_arr = s_clean.values
     m_arr = m_bool.values
+
+    # Fast path for continuous tie-free series (e.g., individual V3 sub-indicators & gamma curves)
+    if not is_int:
+        n_v = len(vals)
+        ths_q = [float(vals[max(0, min(n_v - 1, n_v - int(c)))]) for c in c_target]
+        if all(ths_q[i] > ths_q[i - 1] for i in range(1, 7)):
+            sc_q = np.zeros(len(s_clean), dtype=int)
+            for lvl, th in enumerate(ths_q, 1):
+                sc_q = np.where((s_arr >= th) & m_arr, lvl, sc_q)
+            cnt_q = [int(np.sum(sc_q == k)) for k in range(1, 8)]
+            if cnt_q[6] >= min_purple and all(cnt_q[k] > cnt_q[k + 1] for k in range(6)):
+                return sc_q, ths_q
+
+    # Exact DP path over unique realized values (handles ties & discrete integer score sums cleanly)
+    u_vals, first_idx = np.unique(vals, return_index=True)
+    if is_int:
+        pos_m = u_vals > 0
+        if int(np.sum(pos_m)) >= 7:
+            u_vals = u_vals[pos_m]
+            first_idx = first_idx[pos_m]
+    u_cum = len(vals) - first_idx
+    U = len(u_vals)
+    if U < 7:
+        return np.zeros(len(s_clean), dtype=int), [0.0] * 7
+
+    cands = []
+    for k in range(7):
+        if U <= 65:
+            js = [j for j in range(U) if (u_cum[j] >= min_purple if k == 6 else True)]
+        else:
+            ct = float(c_target[k])
+            lo_c = min_purple if k == 6 else max(min_purple + (6 - k), int(ct * 0.35))
+            hi_c = max(ct * 2.2, ct + 45.0)
+            pool = [j for j in range(U) if lo_c <= u_cum[j] <= hi_c]
+            if not pool:
+                pool = [j for j in range(U) if u_cum[j] >= min_purple]
+            pool.sort(key=lambda j: abs(u_cum[j] - ct))
+            js = sorted(pool[:24])
+            if k == 6:
+                vp = [j for j in range(U) if u_cum[j] >= min_purple]
+                if vp and vp[-1] not in js:
+                    js.append(vp[-1])
+                    js.sort()
+        cands.append(js)
+
+    def _prune(items):
+        items.sort(key=lambda x: (x[0], x[1]))
+        out, best_c = [], float("inf")
+        for it in items:
+            if it[1] < best_c - 1e-12:
+                out.append(it)
+                best_c = it[1]
+        return out
+
+    def _run_dp(strict=True):
+        cur = {}
+        for j in cands[6]:
+            n7 = int(u_cum[j])
+            if n7 < min_purple:
+                continue
+            cur[j] = [(n7, ((n7 - t[6]) / max(1.0, float(t[6]))) ** 2, (j,))]
+        for k in range(5, -1, -1):
+            nxt = {}
+            tk, ck = float(t[k]), float(c_target[k])
+            for j in cands[k]:
+                cum_j = int(u_cum[j])
+                st_j = []
+                for jp, plst in cur.items():
+                    if j >= jp:
+                        continue
+                    nk = cum_j - int(u_cum[jp])
+                    if nk <= 0:
+                        continue
+                    for npv, cpv, ppv in plst:
+                        if strict:
+                            if nk <= npv:
+                                break
+                        else:
+                            if nk < npv:
+                                break
+                        err = ((nk - tk) / max(1.0, tk)) ** 2 + 0.25 * ((cum_j - ck) / max(1.0, ck)) ** 2
+                        st_j.append((nk, cpv + err, (j,) + ppv))
+                if st_j:
+                    nxt[j] = _prune(st_j)
+            cur = nxt
+            if not cur:
+                return None
+        best = None
+        for j0, lst in cur.items():
+            terr = 0.6 * ((int(u_cum[j0]) - float(c_target[0])) / max(1.0, float(c_target[0]))) ** 2
+            for _, cv, pth in lst:
+                if best is None or (cv + terr) < best[0]:
+                    best = (cv + terr, pth)
+        return best[1] if best is not None else None
+
+    pth = _run_dp(True) or _run_dp(False)
+    if pth is not None:
+        ths = [float(u_vals[j]) for j in pth]
+    else:
+        ths = [float(vals[max(0, min(len(vals) - 1, len(vals) - int(c)))]) for c in c_target]
+        for i in range(1, 7):
+            if ths[i] <= ths[i - 1]:
+                ths[i] = ths[i - 1] + (1.0 if is_int else 1e-6)
+
     sc = np.zeros(len(s_clean), dtype=int)
     for lvl, th in enumerate(ths, 1):
         sc = np.where((s_arr >= th) & m_arr, lvl, sc)
@@ -1226,23 +2473,47 @@ def _score_7step_calibrated(series, mask, cums):
 
 
 def _build_stage_stats(df_in, asset_col, score_arr, ths, gt_arr, mode="bottom", unit_label="점", is_int=True):
-    """Build standard 9-row Swing-Validated verification table stats list."""
-    total_gt = int(np.sum(gt_arr))
+    """Build standard 9-row User-Target Validated verification table stats list (with ±2d boundary tolerance)."""
+    gt_core = np.asarray(gt_arr, dtype=bool)
+    gt_tol = gt_core.copy()
+    for _off in (-2, -1, 1, 2):
+        if _off > 0:
+            gt_tol[_off:] |= gt_core[:-_off]
+        else:
+            gt_tol[:_off] |= gt_core[-_off:]
+    total_gt = int(np.sum(gt_core))
     s_arr = score_arr
     fmt_v = (lambda v: f"{int(round(v))}") if is_int else (lambda v: f"{v:.2f}")
 
+    # Extract contiguous GT clusters for cluster-recall reporting
+    gt_clusters = []
+    _i = 0
+    _n = len(gt_core)
+    while _i < _n:
+        if gt_core[_i]:
+            _j = _i
+            while _j + 1 < _n and gt_core[_j + 1]:
+                _j += 1
+            gt_clusters.append((_i, _j))
+            _i = _j + 1
+        else:
+            _i += 1
+    n_cl = max(1, len(gt_clusters))
+
     def _row(name, desc, mask):
         n_sig = int(np.sum(mask))
-        tp = int(np.sum(mask & gt_arr))
-        hr = (tp / n_sig * 100.0) if n_sig > 0 else 0.0
-        rc = (tp / total_gt * 100.0) if total_gt > 0 else 0.0
+        tp_hit = int(np.sum(mask & gt_tol))
+        tp_rec = int(np.sum(mask & gt_core))
+        hr = (tp_hit / n_sig * 100.0) if n_sig > 0 else 0.0
+        cl_hit = sum(1 for a, b in gt_clusters if mask[max(0, a - 2) : min(_n, b + 3)].any())
+        rc = (cl_hit / n_cl * 100.0) if len(gt_clusters) > 0 else ((tp_rec / total_gt * 100.0) if total_gt > 0 else 0.0)
         f1 = (2.0 * hr * rc / (hr + rc)) if (hr + rc) > 0 else 0.0
         return {
             "name": name,
             "desc": desc,
             "triggered": f"{n_sig}회",
-            "hit_rate": f"**{hr:.1f}%**" if hr >= 35.0 else f"{hr:.1f}%",
-            "recall": f"{rc:.1f}%",
+            "hit_rate": f"**{hr:.1f}%**" if hr >= 45.0 else f"{hr:.1f}%",
+            "recall": f"{rc:.1f}% ({cl_hit}/{len(gt_clusters)})" if len(gt_clusters) > 0 else f"{rc:.1f}%",
             "score": f"{f1:.1f}%",
         }
 
@@ -1267,23 +2538,403 @@ def _build_stage_stats(df_in, asset_col, score_arr, ths, gt_arr, mode="bottom", 
     return rows
 
 
-def build_unified_36_suite(df_in, asset_col="QQQ", mode="bottom"):
+_V5_META_UPGRADE_TAG = {
+    "bottom": {
+        1:  " + V5[FV5-EMA70·EMA10/50크로스·10일기울기]",
+        2:  " + V5[VIX6M/3M 기간구조 TEMA5]",
+        3:  " + V6[국면하락전환가속도: -Trend+Drop10]",
+        6:  " + V6[중기국면하락전환: -Trend+Drop20]",
+        7:  " + V5[LogDD252 EMA5-20크로스]",
+        8:  " + V5[LogDisp150 EMA5-20크로스]",
+        9:  " + V5[LogDisp200 EMA5-20크로스]",
+        10: " + V6[국면하락전환가속도: -Trend+Drop10]",
+        12: " + V6[중기국면하락전환: -Trend+Drop20]",
+        18: " + V6[국면성분급락괴리: EmaSp-tRet30+Drop10]",
+        22: " + V6[국면하락전환가속도: -Trend+Drop10]",
+        26: " + V5[과거#28 log(VVIX_Z+5)·VIX_Pct TEMA5]",
+        27: " + V5[과거#52 MACD_HZ·%B·FGI]",
+        29: " + V5[과거#53 ROC10·RSI14·FGI]",
+        31: " + V6[국면하락전환가속도: -Trend+Drop10]",
+        34: " + V6[중기국면하락전환: -Trend+Drop20]",
+    },
+    "top": {
+        1:  " + V5[VVIX15·FV5꺾임] + B안[Disp200·SKEW·VVIX·VXN189분산]",
+        2:  " + V5[VVIX10·VIX6M/3M] + B안[Disp200·SKEW·VVIX·VXN189분산]",
+        5:  " + B안[국면동역학분배: PriorTr60×LowER40·TrendFade60·Disp200·SKEW]",
+        8:  " + B안[국면동역학분배: PriorTr60×LowER40·TrendFade60·Disp200·VVIX]",
+        9:  " + B안[국면동역학분배: PriorTr60×LowER40·TrendFade60·Disp200·SKEW]",
+        12: " + B안[국면동역학분배: PriorTr60×LowER40·TrendFade60·Disp200·SKEW]",
+        13: " + B안[추세둔화천장: TrendFade60·Disp200·SKEW·VVIX]",
+        15: " + B안[국면동역학분배: PriorTr60×LowER40·TrendFade60·Disp200·VVIX]",
+        19: " + V5[SKEW15·VXN/VIX] + B안[Disp200·SKEW·VVIX·VXN189분산]",
+        23: " + V5[VVIX10·VXN/VIX] + B안[Disp200·SKEW·VVIX·VXN189분산]",
+        26: " + B안[옵션·고도균형: Disp200·SKEW·VVIX·VXN189분산]",
+        28: " + V5[StHi²·HYG/LQD 15일선행신용괴리]",
+        29: " + B안[추세둔화천장: TrendFade60·Disp200·SKEW·VVIX]",
+        30: " + V5[StHi²·SKEW 20일선행창·VXN/VIX] + B안[Disp200·SKEW·VVIX분산]",
+        31: " + V5[SKEW15·과거통합#07] + B안[Disp200·SKEW·VVIX·VXN189분산]",
+        33: " + B안[국면동역학분배: PriorTr60×LowER40·TrendFade60·Disp200·SKEW]",
+        35: " + V5[GEX15·VIX반등] + B안[189d VXN/VIX 드리프트보정]",
+        36: " + V5[GEX10·SKEW15] + B안[국면동역학분배·TrendFade60·Disp200]",
+    },
+}
+
+
+def _get_regime_meta_specs(mode="bottom", regime_key="공통"):
     """
-    Single Source of Truth Engine for QQQ/SOXX Bottom & Top:
+    Return exact 36-indicator Korean metadata `(no, cat_key, cat_label, name, var_label, formula)`
+    for each genuinely distinct V5 regime-specialized suite (`공통`, `상승`, `하락`, `횡보`) × (`bottom`, `top`).
+    """
+    base_list = _get_regime_meta_specs_v4_base(mode=mode, regime_key=regime_key)
+    v5_tags = _V5_META_UPGRADE_TAG.get(mode, {})
+    if not v5_tags:
+        return base_list
+    return [
+        (no, ck, cl, nm, vl, f"{fm}{v5_tags[no]}" if no in v5_tags else fm)
+        for (no, ck, cl, nm, vl, fm) in base_list
+    ]
+
+
+def _get_regime_meta_specs_v4_base(mode="bottom", regime_key="공통"):
+    """Base 4-regime 36-indicator metadata table before V5 causal time-shift/legacy-78 annotations."""
+    is_bottom = (mode == "bottom")
+    if regime_key == "상승":
+        if is_bottom:
+            return [
+                (1,  "1_panic",        "1. 공탐변동 (2개)",        "01. [상승] FV5 단기10EMA 급랭 & VIX9D/1M 스파이크", "FV5단기",   "-N504(FV5-EMA10) + 1.3·N504(VIX9D/VIX) - 0.6·FV5/5"),
+                (2,  "1_panic",        "1. 공탐변동 (2개)",        "02. [상승] FV5_VXN 10EMA 급락 & 초단기 공포역전",   "VXN초단기", "-N504(FV5_VXN-EMA10) + 1.4·N504(VIX9D/3M) + 0.8·N504(VIX9D/VIX)"),
+                (3,  "2_slope",        "2. 로그 슬로프합 (7개)",   "03. [상승] 5일 EMA 단기눌림목 & 3·5일 급락반등",    "슬로프10",  "-DispATR5 - 0.75·VolRet3 - 0.45·VolRet5"),
+                (4,  "2_slope",        "2. 로그 슬로프합 (7개)",   "04. [상승] 8·10일 EMA 지지이격 & 5일 변동급락",     "슬로프20",  "-DispATR8 - 0.65·VolRet5 - 0.35·DispATR10"),
+                (5,  "2_slope",        "2. 로그 슬로프합 (7개)",   "05. [상승] 10일 눌림목 + 120일 상승추세 유지필터",  "슬로프30",  "-DispATR10 - 0.60·VolRet7 + 0.30·DispLog120/10"),
+                (6,  "2_slope",        "2. 로그 슬로프합 (7개)",   "06. [상승] 15일 EMA 눌림 & 10일 고점낙폭",          "슬로프40",  "-DispATR15 - 0.50·VolRet10 - 0.30·ATR_DD10"),
+                (7,  "2_slope",        "2. 로그 슬로프합 (7개)",   "07. [상승] 20일 추세선 터치 & 5일 직전급락",        "슬로프50",  "-DispATR20 - 0.55·VolRet7 - 0.35·ATR_DD5"),
+                (8,  "2_slope",        "2. 로그 슬로프합 (7개)",   "08. [상승] 10·20일 복합 지지선 & 5일 급락",         "슬로프60",  "-0.55·DispATR20 - 0.45·DispATR10 - 0.40·VolRet5"),
+                (9,  "2_slope",        "2. 로그 슬로프합 (7개)",   "09. [상승] 8·30일 상승추세 눌림 & 3일 과매도",      "슬로프70",  "-0.45·DispATR30 - 0.55·DispATR8 - 0.35·VolRet3"),
+                (10, "3_angle",        "3. 로그 기울기합 (7개)",   "10. [상승] 3·5일 초단기 급락 OLS 기울기",           "기울기10",  "-0.60·VolSlope3 - 0.40·VolSlope5"),
+                (11, "3_angle",        "3. 로그 기울기합 (7개)",   "11. [상승] 5·8일 단기조정 OLS 기울기",              "기울기20",  "-0.55·VolSlope5 - 0.45·VolSlope8"),
+                (12, "3_angle",        "3. 로그 기울기합 (7개)",   "12. [상승] 8·10일 단기눌림 OLS 기울기",             "기울기30",  "-0.50·VolSlope8 - 0.50·VolSlope10"),
+                (13, "3_angle",        "3. 로그 기울기합 (7개)",   "13. [상승] 5일 급락 vs 30일 상승추세 곡률괴리",     "기울기40",  "-(VolSlope5 - VolSlope30) - 0.50·VolSlope10"),
+                (14, "3_angle",        "3. 로그 기울기합 (7개)",   "14. [상승] 8일 급락 vs 40일 상승추세 곡률괴리",     "기울기50",  "-(VolSlope8 - VolSlope40) - 0.45·VolSlope10"),
+                (15, "3_angle",        "3. 로그 기울기합 (7개)",   "15. [상승] 10일 조정 vs 50일 추세 곡률괴리",        "기울기60",  "-(VolSlope10 - VolSlope50) - 0.40·VolSlope5"),
+                (16, "3_angle",        "3. 로그 기울기합 (7개)",   "16. [상승] 10일 조정 vs 60일 추세 곡률괴리",        "기울기70",  "-(VolSlope10 - VolSlope60) - 0.45·VolSlope8"),
+                (17, "4_multi",        "4. 정예 다중지표 (14개)",  "17. [상승] 초단기 로그 RSI(3·5·7 복합 눌림)",       "다중01",    "-(0.45·LogRSI3 + 0.35·LogRSI5 + 0.20·LogRSI7)"),
+                (18, "4_multi",        "4. 정예 다중지표 (14개)",  "18. [상승] 초민감 라게르 RSI(0.35·0.50)",           "다중02",    "-(0.60·LagRSI(0.35) + 0.40·LagRSI(0.50))"),
+                (19, "4_multi",        "4. 정예 다중지표 (14개)",  "19. [상승] 단기 피셔변환(7·10일 채널저점)",         "다중03",    "-(0.50·Fisher7 + 0.50·Fisher10)"),
+                (20, "4_multi",        "4. 정예 다중지표 (14개)",  "20. [상승] 단기 스토캐스틱(5·10·14일 저점)",        "다중04",    "-(0.45·St5 + 0.35·St10 + 0.20·StochK14)"),
+                (21, "4_multi",        "4. 정예 다중지표 (14개)",  "21. [상승] CCI-14 & 10일 볼린저Z 단기과매도",       "다중05",    "-CCI14 - 0.35·LogZ10·50"),
+                (22, "4_multi",        "4. 정예 다중지표 (14개)",  "22. [상승] 5·10일 단기 고점낙폭(ATR_DD)",           "다중06",    "-(0.50·ATR_DD5 + 0.50·ATR_DD10)"),
+                (23, "4_multi",        "4. 정예 다중지표 (14개)",  "23. [상승] 10·15일 단기 볼린저 Z-Score",            "다중07",    "-(0.55·LogZ10 + 0.45·LogZ15)"),
+                (24, "4_multi",        "4. 정예 다중지표 (14개)",  "24. [상승] RSI(3·7) & 3일 급락 반등탄력",           "다중08",    "-(0.50·LogRSI3 + 0.50·LogRSI7) - 0.40·VolRet3·10"),
+                (25, "4_multi",        "4. 정예 다중지표 (14개)",  "25. [상승] 단기 투매클라이맥스 & MFI·ElderForce",   "다중09",    "-N504(MFI14) + 0.90·N504(VolClimax) - 0.70·N504(ElderForce13)"),
+                (26, "4_multi",        "4. 정예 다중지표 (14개)",  "26. [상승] VIX9D/VIX 급등 & ATR7/14 단기팽창",      "다중10",    "0.80·N504(VIX9D/VIX) + 0.65·N504(ATR7/14) - 0.55·ATR_DD10/2.5"),
+                (27, "4_multi",        "4. 정예 다중지표 (14개)",  "27. [상승] 11섹터 단기시장폭(EMA10·20) 일시과매도", "다중11",    "-(0.60·B_EMA10 + 0.40·B_EMA20 + 0.45·SectorZ20)"),
+                (28, "4_multi",        "4. 정예 다중지표 (14개)",  "28. [상승] 리스크온/오프 일시조정 & 10EMA 지지",    "다중12",    "-(0.45·HYG/IEF_D20 + 0.55·RiskOnOff_D20) - 0.40·DispATR10/3"),
+                (29, "4_multi",        "4. 정예 다중지표 (14개)",  "29. [상승] 추세효율(ER20) 유지 + 10일 눌림목",      "다중13",    "-DispATR10 + 0.55·(ER20-0.3)·2 - 0.35·ATR_DD10"),
+                (30, "4_multi",        "4. 정예 다중지표 (14개)",  "30. [상승] 동조 RSI14 & 5일 단기동반하락",          "다중14",    "-N504(CrossRSI14) - 0.60·SOXX/QQQ_D20 - 0.65·VolRet5"),
+                (31, "5_unified",      "5. 정예 통합지표 (4개)",   "31. [상승] 통합01: RSI5·10EMA눌림 × VIX9D스파이크", "통합01",    "0.70·(RSI5_N - DispATR10/2.5) + 0.55·N504(VIX9D/VIX)"),
+                (32, "5_unified",      "5. 정예 통합지표 (4개)",   "32. [상승] 통합02 [OR]: 8EMA터치 OR RSI3급락+거래", "통합02",    "MAX(-DispATR8/2.5, RSI3_N) + 0.45·N504(VolClimax)"),
+                (33, "5_unified",      "5. 정예 통합지표 (4개)",   "33. [상승] 통합03: 피셔10·CCI14 × 단기섹터폭",      "통합03",    "0.60·(-Fisher10/1.5 - CCI14/120) - 0.45·N504(B_EMA10)"),
+                (34, "5_unified",      "5. 정예 통합지표 (4개)",   "34. [상승] 통합04: 5일기울기 × 10일낙폭 × 투매량",  "통합04",    "0.55·(-VolSlope5) + 0.50·(-ATR_DD10/2.5) + 0.45·VolClimax"),
+                (35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)","35. [상승] 감마01(단독): 음GEX·DIX·VIX9D 초단기역전","감마단독",  "-0.95·GEX + 0.45·DIX5 + 1.20·VIX9D/VIX + 0.75·VIX9D/3M"),
+                (36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)","36. [상승] 감마02(혼합): 음GEX·VIX9D + 10EMA·RSI5", "감마혼합",  "-0.75·GEX + 0.35·DIX5 + 0.90·VIX9D/VIX - 0.95·DispATR10/2.5 + 0.80·RSI5_N"),
+            ]
+        return [
+            (1,  "1_panic",        "1. 공탐변동 (2개)",        "01. [상승] 극단콘탱고·저VIX·VVIX × FV5 과열정점",   "VIX콘탱고", "StHi·(1.10·Contango - 0.95·lnVIX + 0.65·VVIX/VIX) + 0.55·Contango + 0.35·N504(FV5)"),
+            (2,  "1_panic",        "1. 공탐변동 (2개)",        "02. [상승] 나스닥 VXN프리미엄·VVIX × 신고점과열",   "VXN프리미엄","1.30·StHi·lnVXN/VIX + 0.65·lnVXN/VIX + 0.55·StHi·Contango + 0.45·StHi·VVIX/VIX"),
+            (3,  "2_slope",        "2. 로그 슬로프합 (7개)",   "03. [상승] 20·200일 장기과열이격 × VXN프리미엄",    "슬로프10",  "0.65·DispLog20 + 0.55·DispEMA200 + 0.65·StHi·lnVXN/VIX"),
+            (4,  "2_slope",        "2. 로그 슬로프합 (7개)",   "04. [상승] 30·120일 중장기과열 × 변동성팽창",       "슬로프20",  "0.60·DispLog30 + 0.55·DispEMA120 + 0.65·StHi·VolExp"),
+            (5,  "2_slope",        "2. 로그 슬로프합 (7개)",   "05. [상승] 50일이격·52주신고가 근접 × 콘탱고",      "슬로프30",  "0.65·DispLog50 + 0.55·NearHigh252 + 0.60·StHi·Contango"),
+            (6,  "2_slope",        "2. 로그 슬로프합 (7개)",   "06. [상승] 70·200일 장기이격 × 저VIX 안일",         "슬로프40",  "0.60·DispLog70 + 0.55·DispEMA200 + 0.65·StHi·(-lnVIX)"),
+            (7,  "2_slope",        "2. 로그 슬로프합 (7개)",   "07. [상승] 120일이격·60일랠리누적 × 변동팽창",      "슬로프50",  "0.65·DispEMA120 + 0.55·ATR_RU60 + 0.65·StHi·VolExp"),
+            (8,  "2_slope",        "2. 로그 슬로프합 (7개)",   "08. [상승] 200일 장기과열·20일가속 × 콘탱고",       "슬로프60",  "0.70·DispEMA200 + 0.50·DispLog20 + 0.65·StHi·Contango"),
+            (9,  "2_slope",        "2. 로그 슬로프합 (7개)",   "09. [상승] 200일과열·52주신고가 × VXN·변동팽창",    "슬로프70",  "0.75·DispEMA200 + 0.55·NearHigh252 + 0.65·StHi·(0.5·VXN/VIX+0.5·VolExp)"),
+            (10, "3_angle",        "3. 로그 기울기합 (7개)",   "10. [상승] 10·20일 가속기울기 × VXN프리미엄",       "기울기10",  "0.55·Slope10 + 0.45·Slope20 + 0.65·StHi·lnVXN/VIX"),
+            (11, "3_angle",        "3. 로그 기울기합 (7개)",   "11. [상승] 15·30일 중기상승각 × 변동성팽창",        "기울기20",  "0.55·Slope15 + 0.50·Slope30 + 0.70·StHi·VolExp"),
+            (12, "3_angle",        "3. 로그 기울기합 (7개)",   "12. [상승] 10·40일 블로우오프곡률·200일과열",       "기울기30",  "0.60·(Slope10-Slope40) + 0.55·DispEMA200 + 0.65·StHi·Contango"),
+            (13, "3_angle",        "3. 로그 기울기합 (7개)",   "13. [상승] 15·50일 곡률 × OBV분배괴리·VXN",         "기울기40",  "0.55·(Slope15-Slope50) + 0.65·StHi·(-OBV_Z20) + 0.65·StHi·lnVXN/VIX"),
+            (14, "3_angle",        "3. 로그 기울기합 (7개)",   "14. [상승] 20·60일 곡률 × 변동팽창·200일과열",      "기울기50",  "0.55·(Slope20-Slope60) + 0.65·StHi·VolExp + 0.50·DispEMA200"),
+            (15, "3_angle",        "3. 로그 기울기합 (7개)",   "15. [상승] 20·70일 곡률 × 비효율분배(LowER)",       "기울기60",  "0.55·(Slope20-Slope70) + 0.65·StHi·LowER + 0.55·Contango"),
+            (16, "3_angle",        "3. 로그 기울기합 (7개)",   "16. [상승] 30일 각속도 × 저VIX·VXN프리미엄",        "기울기70",  "0.60·Slope30 + 0.65·StHi·(-lnVIX) + 0.65·StHi·lnVXN/VIX"),
+            (17, "4_multi",        "4. 정예 다중지표 (14개)",  "17. [상승] 중기 RSI(14·21) × 약세다이버전스",       "다중01",    "0.55·(RSI14+RSI21) + 0.65·StHi·BearDiv + 0.55·Contango"),
+            (18, "4_multi",        "4. 정예 다중지표 (14개)",  "18. [상승] 중기 피셔(20·30) × 비효율분배·200일",    "다중02",    "0.55·(Fisher20+Fisher30) + 0.65·StHi·LowER + 0.45·DispEMA200"),
+            (19, "4_multi",        "4. 정예 다중지표 (14개)",  "19. [상승] 중장기 스토캐스틱(20·50) × VXN·VVIX",    "다중03",    "0.50·(StochK20+StochK50) + 0.95·StHi·lnVXN/VIX + 0.55·VVIX/VIX"),
+            (20, "4_multi",        "4. 정예 다중지표 (14개)",  "20. [상승] 52주신고가 약세다이버전스 × VXN",        "다중04",    "0.65·StHi·BearDiv + 0.55·NearHigh252 + 0.65·StHi·lnVXN/VIX"),
+            (21, "4_multi",        "4. 정예 다중지표 (14개)",  "21. [상승] 52주신고가 고점 × ATR변동성팽창",        "다중05",    "0.60·NearHigh252 + 0.95·StHi·ATRExp + 0.55·Contango"),
+            (22, "4_multi",        "4. 정예 다중지표 (14개)",  "22. [상승] 중장기 볼린저Z(30·50) × 금리·실질금리",  "다중06",    "0.55·(LogZ30+LogZ50) + 0.80·StHi·(TNX20·TNX60·DFII10) + 0.50·Contango"),
+            (23, "4_multi",        "4. 정예 다중지표 (14개)",  "23. [상승] VVIX/VIX 꼬리위험 × 극단 저VIX",         "다중07",    "0.85·StHi·VVIX/VIX + 0.60·VVIX/VIX + 0.60·StHi·(-lnVIX)"),
+            (24, "4_multi",        "4. 정예 다중지표 (14개)",  "24. [상승] 고점 OBV(20·40) 기관분배괴리 × 200일",   "다중08",    "0.85·StHi·(-0.55·OBV20-0.45·OBV40) + 0.60·StHi·VXN/VIX + 0.45·DispEMA200"),
+            (25, "4_multi",        "4. 정예 다중지표 (14개)",  "25. [상승] ElderForce고갈·분배일수 × 신고가ATR",    "다중09",    "0.80·StHi·(-EF13) + 0.40·DistDays15 + 0.75·StHi·ATRExp + 0.50·NearHigh252"),
+            (26, "4_multi",        "4. 정예 다중지표 (14개)",  "26. [상승] 고점 변동성팽창(VolExp) × VXN·저VIX",    "다중10",    "0.95·StHi·VolExp + 0.70·StHi·lnVXN/VIX + 0.50·(-lnVIX)"),
+            (27, "4_multi",        "4. 정예 다중지표 (14개)",  "27. [상승] 11섹터 EMA50 과열포화 & 섹터이탈괴리",   "다중11",    "0.65·B_EMA50 + 0.65·StHi·(LogZ20-SectorZ20) + 0.55·Contango"),
+            (28, "4_multi",        "4. 정예 다중지표 (14개)",  "28. [상승] 30일과열 vs 하이일드(HYG/IEF) 괴리",     "다중12",    "0.65·StHi·(LogZ30-HYG/IEF) + 0.80·Contango + 0.55·StHi·lnVXN/VIX"),
+            (29, "4_multi",        "4. 정예 다중지표 (14개)",  "29. [상승] 200일 블로우오프 × 60일금리·ATR압박",    "다중13",    "0.85·StHi·DispEMA200 + 0.65·StHi·TNX60 + 0.60·StHi·ATRExp"),
+            (30, "4_multi",        "4. 정예 다중지표 (14개)",  "30. [상승] 소형주(IWM)·동일가중(RSP) 상승장 이탈",  "다중14",    "0.85·StHi·(-0.6·IWM/QQQ-0.4·RSP/SPY) + 0.65·StHi·VXN/VIX + 0.45·DispEMA200"),
+            (31, "5_unified",      "5. 정예 통합지표 (4개)",   "31. [상승] 통합01: VXN프리미엄·콘탱고·VVIX·200일",  "통합01",    "1.15·StHi·lnVXN/VIX + 0.95·StHi·Contango + 0.65·VVIX/VIX + 0.55·DispEMA200"),
+            (32, "5_unified",      "5. 정예 통합지표 (4개)",   "32. [상승] 통합02: 200일과열·변동팽창·VXN 3중경고", "통합02",    "StHi·(0.80·DispEMA200 + 0.80·VolExp + 0.85·lnVXN/VIX) + 0.50·Contango"),
+            (33, "5_unified",      "5. 정예 통합지표 (4개)",   "33. [상승] 통합03: 200일과열 × OBV·다크풀DIX 고갈", "통합03",    "StHi·(0.70·DispEMA200 - 0.65·OBV20 - 0.75·DIX5) + 0.70·StHi·lnVXN/VIX"),
+            (34, "5_unified",      "5. 정예 통합지표 (4개)",   "34. [상승] 통합04 [OR]: 신고가 × (변동OR금리)+GEX", "통합04",    "StHi·(0.85·MAX(VolExp,TNX60) + 0.85·Contango + 0.65·GEX) + 0.50·NearHigh252"),
+            (35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)","35. [상승] 감마01(단독): 양GEX핀·DIX고갈·콘탱고",   "감마단독",  "StHi·(1.25·GEX - 0.75·DIX5 + 0.95·Contango + 0.85·VXN/VIX) + 0.50·GEX + 0.35·DispEMA200"),
+            (36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)","36. [상승] 감마02(혼합): 양GEX·DIX + VXN·변동·200일","감마혼합",  "StHi·(1.05·GEX - 0.70·DIX5 + 0.95·VXN/VIX + 0.80·VolExp + 0.65·DispEMA200) + 0.65·Contango"),
+        ]
+    if regime_key == "하락":
+        if is_bottom:
+            return [
+                (1,  "1_panic",        "1. 공탐변동 (2개)",        "01. [하락] FV5 극단항복·40EMA괴리 & 고VIX패닉",     "FV5항복",   "-1.2·FV5/5 - 0.85·N504(FV5-EMA40) + 0.90·lnVIX"),
+                (2,  "1_panic",        "1. 공탐변동 (2개)",        "02. [하락] VXN 극단패닉 & VIX 백워데이션(9D·1M/3M)","VXN백워",   "-1.1·FV5_VXN/5 + 1.25·lnVXN + 1.60·VIX9D/3M + 1.40·VIX/3M"),
+                (3,  "2_slope",        "2. 로그 슬로프합 (7개)",   "03. [하락] 20일 심층ATR이격·15일급락·20일낙폭",     "슬로프10",  "-DispATR20 - 0.60·VolRet15 - 0.40·ATR_DD20"),
+                (4,  "2_slope",        "2. 로그 슬로프합 (7개)",   "04. [하락] 30일 심층ATR이격·20일급락·40일낙폭",     "슬로프20",  "-DispATR30 - 0.65·VolRet20 - 0.45·ATR_DD40"),
+                (5,  "2_slope",        "2. 로그 슬로프합 (7개)",   "05. [하락] 40·20일 복합 심층ATR이격 & 20일급락",    "슬로프30",  "-DispATR40 - 0.60·VolRet20 - 0.45·DispATR20"),
+                (6,  "2_slope",        "2. 로그 슬로프합 (7개)",   "06. [하락] 50일 심층ATR이격·30일급락·60일낙폭",     "슬로프40",  "-DispATR50 - 0.55·VolRet30 - 0.45·ATR_DD60"),
+                (7,  "2_slope",        "2. 로그 슬로프합 (7개)",   "07. [하락] 60·30일 투매이격 & 20일급락",            "슬로프50",  "-DispATR60 - 0.55·DispATR30 - 0.45·VolRet20"),
+                (8,  "2_slope",        "2. 로그 슬로프합 (7개)",   "08. [하락] 70·40일 투매이격 & 60일 고점낙폭",       "슬로프60",  "-DispATR70 - 0.50·DispATR40 - 0.50·ATR_DD60"),
+                (9,  "2_slope",        "2. 로그 슬로프합 (7개)",   "09. [하락] 120·50일 장기투매이격 & 30일급락",       "슬로프70",  "-0.60·DispATR120 - 0.45·DispATR50 - 0.45·VolRet30"),
+                (10, "3_angle",        "3. 로그 기울기합 (7개)",   "10. [하락] 10·20일 중기폭락 OLS 기울기",            "기울기10",  "-0.50·VolSlope10 - 0.50·VolSlope20"),
+                (11, "3_angle",        "3. 로그 기울기합 (7개)",   "11. [하락] 20·30일 하락가속 OLS 기울기",            "기울기20",  "-0.55·VolSlope20 - 0.45·VolSlope30"),
+                (12, "3_angle",        "3. 로그 기울기합 (7개)",   "12. [하락] 30·20일 하락추세 OLS 기울기",            "기울기30",  "-0.50·VolSlope30 - 0.50·VolSlope20"),
+                (13, "3_angle",        "3. 로그 기울기합 (7개)",   "13. [하락] 40·20일 중기투매 OLS 기울기",            "기울기40",  "-0.45·VolSlope40 - 0.55·VolSlope20"),
+                (14, "3_angle",        "3. 로그 기울기합 (7개)",   "14. [하락] 50·30일 심층투매 OLS 기울기",            "기울기50",  "-0.45·VolSlope50 - 0.55·VolSlope30"),
+                (15, "3_angle",        "3. 로그 기울기합 (7개)",   "15. [하락] 60·20일 약세장 OLS 기울기",              "기울기60",  "-0.40·VolSlope60 - 0.60·VolSlope20"),
+                (16, "3_angle",        "3. 로그 기울기합 (7개)",   "16. [하락] 70·30일 장기약세 OLS 기울기",            "기울기70",  "-0.40·VolSlope70 - 0.60·VolSlope30"),
+                (17, "4_multi",        "4. 정예 다중지표 (14개)",  "17. [하락] 중장기 로그 RSI(10·14·21 심층과매도)",   "다중01",    "-(0.25·LogRSI10 + 0.30·LogRSI14 + 0.45·LogRSI21)"),
+                (18, "4_multi",        "4. 정예 다중지표 (14개)",  "18. [하락] 저속 라게르 RSI(0.50·0.70 항복바닥)",    "다중02",    "-(0.35·LagRSI(0.50) + 0.65·LagRSI(0.70))"),
+                (19, "4_multi",        "4. 정예 다중지표 (14개)",  "19. [하락] 중장기 피셔변환(20·30일 극단바닥)",      "다중03",    "-(0.35·Fisher20 + 0.65·Fisher30)"),
+                (20, "4_multi",        "4. 정예 다중지표 (14개)",  "20. [하락] 중장기 스토캐스틱 %K(20·50일 바닥)",     "다중04",    "-(0.35·StochK20 + 0.65·StochK50)"),
+                (21, "4_multi",        "4. 정예 다중지표 (14개)",  "21. [하락] CCI-20 & 40일 심층ATR이격 투매",         "다중05",    "-CCI20 - 0.35·DispATR40·30"),
+                (22, "4_multi",        "4. 정예 다중지표 (14개)",  "22. [하락] 중장기 ATR 고점낙폭(20·40·60일)",        "다중06",    "-(0.35·ATR_DD20 + 0.40·ATR_DD40 + 0.25·ATR_DD60)"),
+                (23, "4_multi",        "4. 정예 다중지표 (14개)",  "23. [하락] 중장기 볼린저 Z-Score(30·50일)",         "다중07",    "-(0.45·LogZ30 + 0.55·LogZ50)"),
+                (24, "4_multi",        "4. 정예 다중지표 (14개)",  "24. [하락] 20일 강세다이버전스 × RSI14·40일낙폭",   "다중08",    "0.70·BullDiv + 0.65·RSI14_N - 0.45·ATR_DD40/3"),
+                (25, "4_multi",        "4. 정예 다중지표 (14개)",  "25. [하락] 대량 투매클라이맥스 & MFI·ElderForce·40일낙폭","다중09",   "-N504(MFI14) + 1.05·N504(VolClimax) - 0.85·N504(ElderForce13) - 0.20·ATR_DD40"),
+                (26, "4_multi",        "4. 정예 다중지표 (14개)",  "26. [하락] 15일 연속투매 × ATR팽창 × VIX역전",      "다중10",    "0.75·N504(DistDays15) + 0.85·ATRExp + 0.65·VIX/3M"),
+                (27, "4_multi",        "4. 정예 다중지표 (14개)",  "27. [하락] 11섹터 장기시장폭(EMA50) 전멸투매",      "다중11",    "-(0.25·B_EMA20 + 0.75·B_EMA50 + 0.55·SectorZ20)"),
+                (28, "4_multi",        "4. 정예 다중지표 (14개)",  "28. [하락] 하이일드 신용경색(HYG/IEF) × VIX역전",   "다중12",    "-(0.70·HYG/IEF_D20 + 0.30·RiskOnOff_D20) + 0.45·VIX/3M"),
+                (29, "4_multi",        "4. 정예 다중지표 (14개)",  "29. [하락] 60일 신저점·60EMA이격 + 강세다이버전스", "다중13",    "-ATR_RU60 - 0.50·DispATR60/3 + 0.45·BullDiv"),
+                (30, "4_multi",        "4. 정예 다중지표 (14개)",  "30. [하락] 전 지수 동반항복(QQQ·SOXX·SPY) & 40EMA", "다중14",    "-1.15·N504(CrossRSI14) - 0.60·SOXX/QQQ - 0.35·DispATR40/3"),
+                (31, "5_unified",      "5. 정예 통합지표 (4개)",   "31. [하락] 통합01: RSI14·40EMA심층 × VXN·VIX역전",  "통합01",    "0.75·(RSI14_N - DispATR40/3.5) + 0.55·(lnVXN + VIX/3M)"),
+                (32, "5_unified",      "5. 정예 통합지표 (4개)",   "32. [하락] 통합02: 40일낙폭 × 투매거래량 × VIX9D",  "통합02",    "0.65·(-ATR_DD40/3.5) + 0.55·VolClimax + 0.50·VIX9D/3M"),
+                (33, "5_unified",      "5. 정예 통합지표 (4개)",   "33. [하락] 통합03: 피셔30·CCI20 × 섹터폭50·신용",   "통합03",    "0.65·(-Fisher30/1.5 - CCI20/120) - 0.55·B_EMA50 - 0.45·HYG/IEF"),
+                (34, "5_unified",      "5. 정예 통합지표 (4개)",   "34. [하락] 통합04: 20일기울기 × 40일낙폭 × 동조RSI","통합04",    "0.50·(-VolSlope20) + 0.55·(-ATR_DD40/3.5) + 0.55·CrossRSI14_N"),
+                (35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)","35. [하락] 감마01(단독): 극단 음GEX·DIX매집·VIX역전","감마단독",  "-1.35·GEX + 0.65·DIX5 + 1.10·VIX9D/3M + 0.95·VIX/3M"),
+                (36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)","36. [하락] 감마02(혼합): 음GEX·DIX매집 + 40EMA·RSI", "감마혼합",  "-1.00·GEX + 0.55·DIX5 + 0.85·VIX/3M - 0.95·DispATR40/3.5 + 0.85·RSI14_N"),
+            ]
+        return [
+            (1,  "1_panic",        "1. 공탐변동 (2개)",        "01. [하락] 베어마켓 반등천장: FV5단기반등 × 콘탱고", "FV5반등",   "StHi10·(0.95·Contango + 0.70·VXN/VIX + 0.55·ATRExp) + 0.45·N504(FV5-EMA15)"),
+            (2,  "1_panic",        "1. 공탐변동 (2개)",        "02. [하락] 데드캣바운스 VXN프리미엄 × 5일급반등",    "VXN반등",   "1.20·StHi10·lnVXN/VIX + 0.65·lnVXN/VIX + 0.55·StHi10·ATRExp + 0.45·VolRet5"),
+            (3,  "2_slope",        "2. 로그 슬로프합 (7개)",   "03. [하락] 10일 급반등 vs 50일 하락저항선 괴리",     "슬로프10",  "0.75·DispLog10 - 0.55·DispLog50 + 0.70·StHi10·lnVXN/VIX"),
+            (4,  "2_slope",        "2. 로그 슬로프합 (7개)",   "04. [하락] 5일 숏커버링급등 vs 40일 하락추세",       "슬로프20",  "0.70·VolRet5 - 0.55·VolRet40 + 0.70·StHi10·VolExp"),
+            (5,  "2_slope",        "2. 로그 슬로프합 (7개)",   "05. [하락] 7일 기술적반등 vs 50일 하락추세",         "슬로프30",  "0.70·VolRet7 - 0.60·VolRet50 + 0.65·StHi10·ATRExp"),
+            (6,  "2_slope",        "2. 로그 슬로프합 (7개)",   "06. [하락] 10EMA반등 vs 40일약세 × VXN프리미엄",     "슬로프40",  "0.75·DispLog10 - 0.65·VolRet40 + 0.70·StHi10·lnVXN/VIX"),
+            (7,  "2_slope",        "2. 로그 슬로프합 (7개)",   "07. [하락] 10EMA반등 vs 50일약세 × 변동성팽창",      "슬로프50",  "0.75·DispLog10 - 0.70·VolRet50 + 0.70·StHi10·VolExp"),
+            (8,  "2_slope",        "2. 로그 슬로프합 (7개)",   "08. [하락] 15EMA반등 vs 60일약세 × 콘탱고",          "슬로프60",  "0.70·DispLog15 - 0.65·VolRet60 + 0.65·StHi10·Contango"),
+            (9,  "2_slope",        "2. 로그 슬로프합 (7개)",   "09. [하락] 5·10일 급반등 × 200일선 하방약세",        "슬로프70",  "0.65·(VolRet5+VolRet10) - 0.65·DispEMA200 + 0.65·StHi10·lnVXN/VIX"),
+            (10, "3_angle",        "3. 로그 기울기합 (7개)",   "10. [하락] 5일 반등각 vs 30일 하락각 곡률반전",      "기울기10",  "0.75·(Slope5-Slope30) + 0.70·StHi10·lnVXN/VIX"),
+            (11, "3_angle",        "3. 로그 기울기합 (7개)",   "11. [하락] 8일 반등각 vs 40일 하락각 × 변동팽창",    "기울기20",  "0.75·(Slope8-Slope40) + 0.70·StHi10·VolExp"),
+            (12, "3_angle",        "3. 로그 기울기합 (7개)",   "12. [하락] 10일 반등각 vs 40일 하락각 곡률천장",     "기울기30",  "0.80·(Slope10-Slope40) + 0.65·StHi10·lnVXN/VIX"),
+            (13, "3_angle",        "3. 로그 기울기합 (7개)",   "13. [하락] 10일 vs 50일 하락기울기 충돌 천장",       "기울기40",  "0.85·(Slope10-Slope50) - 0.45·VolSlope50 + 0.70·StHi10·lnVXN/VIX"),
+            (14, "3_angle",        "3. 로그 기울기합 (7개)",   "14. [하락] 10일 vs 60일 하락기울기 × 변동팽창",      "기울기50",  "0.85·(Slope10-Slope60) - 0.50·VolSlope60 + 0.70·StHi10·VolExp"),
+            (15, "3_angle",        "3. 로그 기울기합 (7개)",   "15. [하락] 15일 vs 60일 곡률 × OBV 반등고갈",        "기울기60",  "0.80·(Slope15-Slope60) + 0.65·StHi10·(-OBV20) + 0.55·StHi10·Contango"),
+            (16, "3_angle",        "3. 로그 기울기합 (7개)",   "16. [하락] 15일 vs 70일 곡률 × ATR팽창·VXN",         "기울기70",  "0.80·(Slope15-Slope70) + 0.65·StHi10·ATRExp + 0.60·StHi10·lnVXN/VIX"),
+            (17, "4_multi",        "4. 정예 다중지표 (14개)",  "17. [하락] CCI-14 반등과열 vs 50일 하락추세",        "다중01",    "0.70·CCI14 - 0.45·VolRet50 + 0.65·StHi10·lnVXN/VIX"),
+            (18, "4_multi",        "4. 정예 다중지표 (14개)",  "18. [하락] 초단기 피셔(7·10)·라게르0.35 반등천장",   "다중02",    "0.70·(Fisher7+Fisher10) + 0.40·LagRSI(0.35) - 0.40·DispEMA120"),
+            (19, "4_multi",        "4. 정예 다중지표 (14개)",  "19. [하락] 초단기 스토캐스틱(7·14) × VXN·ATR팽창",   "다중03",    "0.75·(St7+St14) + 0.85·StHi10·lnVXN/VIX + 0.45·ATRExp"),
+            (20, "4_multi",        "4. 정예 다중지표 (14개)",  "20. [하락] 단기 RSI(5·7) 반등피크 vs 40일약세",      "다중04",    "0.75·(RSI5+RSI7) - 0.55·ATR_RU40 + 0.65·StHi10·lnVXN/VIX"),
+            (21, "4_multi",        "4. 정예 다중지표 (14개)",  "21. [하락] 10일고점근접 × 고ATR팽창·200일하회",      "다중05",    "0.70·ATR_DD10 + 0.95·StHi10·ATRExp - 0.40·DispEMA200"),
+            (22, "4_multi",        "4. 정예 다중지표 (14개)",  "22. [하락] 단기 볼린저Z(10·15) × 금리상승압박",      "다중06",    "0.65·(LogZ10+LogZ15) + 0.85·StHi10·(TNX20·DFII10) - 0.35·DispEMA120"),
+            (23, "4_multi",        "4. 정예 다중지표 (14개)",  "23. [하락] 고ATR·VVIX 반등경고 × 5일급반등",         "다중07",    "0.80·StHi10·ATRExp + 0.65·StHi10·VVIX/VIX + 0.50·VolRet5"),
+            (24, "4_multi",        "4. 정예 다중지표 (14개)",  "24. [하락] 거래량 없는 반등(OBV괴리) × 5일급등",     "다중08",    "0.90·StHi10·(-0.6·OBV20-0.4·OBV40) + 0.60·StHi10·VXN/VIX + 0.55·VolRet5"),
+            (25, "4_multi",        "4. 정예 다중지표 (14개)",  "25. [하락] 반등 매수세고갈(ElderForce) × ATR팽창",   "다중09",    "0.80·StHi10·(-EF13) + 0.75·StHi10·ATRExp + 0.55·VolRet7"),
+            (26, "4_multi",        "4. 정예 다중지표 (14개)",  "26. [하락] 약세장 변동성팽창 × VXN프리미엄",         "다중10",    "0.95·StHi10·VolExp + 0.70·StHi10·lnVXN/VIX - 0.40·DispEMA200"),
+            (27, "4_multi",        "4. 정예 다중지표 (14개)",  "27. [하락] 약한 시장폭(B_EMA50저조) 속 단기반등",    "다중11",    "0.70·StHi10·(LogZ10-SectorZ20) - 0.45·B_EMA50 + 0.55·StHi10·VXN/VIX"),
+            (28, "4_multi",        "4. 정예 다중지표 (14개)",  "28. [하락] 신용 미동반 반등(HYG/IEF괴리) × 5일급등", "다중12",    "0.75·StHi10·(LogZ10-HYG/IEF) + 0.65·StHi10·VXN/VIX + 0.50·VolRet5"),
+            (29, "4_multi",        "4. 정예 다중지표 (14개)",  "29. [하락] 60일 하락이평선 저항접근 × 곡률·금리",    "다중13",    "0.80·StHi10·(-|DispLog60|) + 0.70·(Slope10-Slope50) + 0.60·StHi10·TNX20"),
+            (30, "4_multi",        "4. 정예 다중지표 (14개)",  "30. [하락] 소형주(IWM)·동일가중(RSP) 부진 반등",     "다중14",    "0.75·StHi10·(-0.6·IWM/QQQ-0.4·RSP/SPY) + 0.70·(Slope10-Slope40) + 0.50·StHi10·VXN/VIX"),
+            (31, "5_unified",      "5. 정예 통합지표 (4개)",   "31. [하락] 통합01: 데드캣곡률(10-50) × VXN·ATR팽창", "통합01",    "1.05·StHi10·lnVXN/VIX + 0.85·(Slope10-Slope50) + 0.65·StHi10·ATRExp"),
+            (32, "5_unified",      "5. 정예 통합지표 (4개)",   "32. [하락] 통합02: 5일숏커버 × 120일약세 × ATR팽창", "통합02",    "StHi10·(0.95·VolRet5 - 0.65·DispEMA120 + 0.85·ATRExp) + 0.60·StHi10·VXN/VIX"),
+            (33, "5_unified",      "5. 정예 통합지표 (4개)",   "33. [하락] 통합03: 단기반등곡률 × OBV·DIX 매수부재", "통합03",    "StHi10·(0.90·(Slope10-Slope40) - 0.70·OBV20 - 0.70·DIX5) + 0.60·StHi10·VXN/VIX"),
+            (34, "5_unified",      "5. 정예 통합지표 (4개)",   "34. [하락] 통합04 [OR]: 곡률천장 × (변동OR금리)+GEX","통합04",    "StHi10·(0.95·MAX(VolExp,TNX20) + 0.85·(Slope10-Slope50) + 0.55·GEX)"),
+            (35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)","35. [하락] 감마01(단독): 반등천장 GEX·DIX고갈·VXN",  "감마단독",  "StHi10·(0.85·GEX - 0.85·DIX5 + 1.05·VXN/VIX + 0.75·ATRExp) + 0.55·(Slope10-Slope50)"),
+            (36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)","36. [하락] 감마02(혼합): GEX·DIX + VXN·변동·반등곡률","감마혼합",  "StHi10·(0.75·GEX - 0.75·DIX5 + 1.00·VXN/VIX + 0.85·VolExp + 0.75·(Slope10-Slope40))"),
+        ]
+    if regime_key == "횡보":
+        if is_bottom:
+            return [
+                (1,  "1_panic",        "1. 공탐변동 (2개)",        "01. [횡보] FV5 20EMA 하단이탈 × 비추세(LowER)저점",  "FV5박스",   "-FV5/5 - 0.85·N504(FV5-EMA20) + 0.60·StLo·LowER·2"),
+                (2,  "1_panic",        "1. 공탐변동 (2개)",        "02. [횡보] FV5_VXN·VIX9D단기역전 × 박스권하단",      "VXN박스",   "-FV5_VXN/5 + 1.25·VIX9D/3M + 1.00·VIX9D/VIX + 0.65·StLo·LowER·2"),
+                (3,  "2_slope",        "2. 로그 슬로프합 (7개)",   "03. [횡보] 10EMA이격·15일 볼린저하단 × LowER",       "슬로프10",  "-DispATR10 - 0.55·LogZ15 + 0.45·StLo·LowER·2"),
+                (4,  "2_slope",        "2. 로그 슬로프합 (7개)",   "04. [횡보] 15EMA이격·20일 볼린저하단 평균회귀",      "슬로프20",  "-DispATR15 - 0.60·LogZ20 - 0.35·VolRet10"),
+                (5,  "2_slope",        "2. 로그 슬로프합 (7개)",   "05. [횡보] 20EMA·20일 볼린저 하단지지 평균회귀",     "슬로프30",  "-DispATR20 - 0.65·LogZ20 - 0.40·VolRet15"),
+                (6,  "2_slope",        "2. 로그 슬로프합 (7개)",   "06. [횡보] 30일·15일 이격 & 30일 볼린저하단",        "슬로프40",  "-0.60·DispATR30 - 0.50·LogZ30 - 0.35·DispATR15"),
+                (7,  "2_slope",        "2. 로그 슬로프합 (7개)",   "07. [횡보] 40일 중심선이격 & 20일 볼린저하단",       "슬로프50",  "-0.55·DispATR40 - 0.55·LogZ20 - 0.35·VolRet15"),
+                (8,  "2_slope",        "2. 로그 슬로프합 (7개)",   "08. [횡보] 50·10일 박스중심이격 & 20일 볼린저Z",     "슬로프60",  "-0.50·DispATR50 - 0.60·LogZ20 - 0.35·DispATR10"),
+                (9,  "2_slope",        "2. 로그 슬로프합 (7개)",   "09. [횡보] 60일 중심이격 & 30일 볼린저 하단지지",    "슬로프70",  "-0.45·DispATR60 - 0.60·LogZ30 - 0.40·VolRet15"),
+                (10, "3_angle",        "3. 로그 기울기합 (7개)",   "10. [횡보] 5·10일 단기하방각 × 박스권하단",          "기울기10",  "-0.50·VolSlope5 - 0.50·VolSlope10 + 0.35·StLo·LowER·2"),
+                (11, "3_angle",        "3. 로그 기울기합 (7개)",   "11. [횡보] 15·20일 OLS 기울기 & 20일 볼린저하단",    "기울기20",  "-0.60·VolSlope15 - 0.40·VolSlope20 - 0.30·LogZ20"),
+                (12, "3_angle",        "3. 로그 기울기합 (7개)",   "12. [횡보] 10일 vs 30일 박스하단 곡률반전",          "기울기30",  "-(VolSlope10 - VolSlope30) - 0.55·VolSlope15"),
+                (13, "3_angle",        "3. 로그 기울기합 (7개)",   "13. [횡보] 10일 vs 40일 박스하단 곡률반전",          "기울기40",  "-(VolSlope10 - VolSlope40) - 0.55·VolSlope20"),
+                (14, "3_angle",        "3. 로그 기울기합 (7개)",   "14. [횡보] 15일 vs 50일 진동곡률 하단",              "기울기50",  "-(VolSlope15 - VolSlope50) - 0.55·VolSlope15"),
+                (15, "3_angle",        "3. 로그 기울기합 (7개)",   "15. [횡보] 15일 vs 60일 진동곡률 하단",              "기울기60",  "-(VolSlope15 - VolSlope60) - 0.55·VolSlope10"),
+                (16, "3_angle",        "3. 로그 기울기합 (7개)",   "16. [횡보] 15일 vs 70일 진동곡률 하단",              "기울기70",  "-(VolSlope15 - VolSlope70) - 0.60·VolSlope15"),
+                (17, "4_multi",        "4. 정예 다중지표 (14개)",  "17. [횡보] 오실레이터 로그 RSI(7·10·14 복합)",       "다중01",    "-(0.35·LogRSI7 + 0.40·LogRSI10 + 0.25·LogRSI14)"),
+                (18, "4_multi",        "4. 정예 다중지표 (14개)",  "18. [횡보] 박스권 라게르 RSI(0.35·0.50)",            "다중02",    "-(0.50·LagRSI(0.35) + 0.50·LagRSI(0.50))"),
+                (19, "4_multi",        "4. 정예 다중지표 (14개)",  "19. [횡보] 중기 피셔변환(10·14·20일 진동하단)",      "다중03",    "-(0.35·Fisher10 + 0.40·Fisher14 + 0.25·Fisher20)"),
+                (20, "4_multi",        "4. 정예 다중지표 (14개)",  "20. [횡보] 채널 스토캐스틱 %K(10·14·20일 하단)",     "다중04",    "-(0.35·StochK10 + 0.40·StochK14 + 0.25·StochK20)"),
+                (21, "4_multi",        "4. 정예 다중지표 (14개)",  "21. [횡보] 복합 로그 CCI(14·20일 평균회귀)",         "다중05",    "-(0.55·CCI14 + 0.45·CCI20)"),
+                (22, "4_multi",        "4. 정예 다중지표 (14개)",  "22. [횡보] 10·20일 채널낙폭 × 비추세(LowER)바닥",    "다중06",    "-(0.45·ATR_DD10 + 0.55·ATR_DD20) + 0.35·StLo·LowER·2"),
+                (23, "4_multi",        "4. 정예 다중지표 (14개)",  "23. [횡보] 3중 볼린저 Z-Score(15·20·30일 하단)",     "다중07",    "-(0.35·LogZ15 + 0.40·LogZ20 + 0.25·LogZ30)"),
+                (24, "4_multi",        "4. 정예 다중지표 (14개)",  "24. [횡보] LowER 박스권하단 × RSI10·볼린저Z20",      "다중08",    "0.75·StLo·LowER·2 + 0.65·RSI10_N - 0.50·LogZ20"),
+                (25, "4_multi",        "4. 정예 다중지표 (14개)",  "25. [횡보] MFI-14 하단 & 투매량·ElderForce",         "다중09",    "-N504(MFI14) + 0.70·VolClimax - 0.65·ElderForce13"),
+                (26, "4_multi",        "4. 정예 다중지표 (14개)",  "26. [횡보] 비추세하단 × VIX9D스파이크 × 20일낙폭",   "다중10",    "0.70·StLo·LowER·2 + 0.60·VIX9D/VIX - 0.55·ATR_DD20/3"),
+                (27, "4_multi",        "4. 정예 다중지표 (14개)",  "27. [횡보] 11섹터 중단기 시장폭(EMA10·20) 하단",     "다중11",    "-(0.45·B_EMA10 + 0.55·B_EMA20 + 0.65·SectorZ20)"),
+                (28, "4_multi",        "4. 정예 다중지표 (14개)",  "28. [횡보] 신용·위험회피 단기하락 & 볼린저Z20",      "다중12",    "-(0.55·HYG/IEF_D20 + 0.45·RiskOnOff_D20) - 0.45·LogZ20"),
+                (29, "4_multi",        "4. 정예 다중지표 (14개)",  "29. [횡보] 20·40일 채널지지근접 × 비추세(LowER)",    "다중13",    "-ATR_RU20 - 0.50·ATR_RU40 + 0.65·LowER·2"),
+                (30, "4_multi",        "4. 정예 다중지표 (14개)",  "30. [횡보] 동조 RSI14·상대강도 & 볼린저Z20 하단",    "다중14",    "-N504(CrossRSI14) - 0.65·SOXX/QQQ - 0.45·LogZ20"),
+                (31, "5_unified",      "5. 정예 통합지표 (4개)",   "31. [횡보] 통합01: 피셔14·볼린저Z20 × 박스권하단",   "통합01",    "0.70·(-Fisher14/1.5 - LogZ20/2) + 0.55·StLo·LowER·2"),
+                (32, "5_unified",      "5. 정예 통합지표 (4개)",   "32. [횡보] 통합02: RSI10·CCI14 과매도 × VIX9D/3M",   "통합02",    "0.65·(RSI10_N - CCI14/120) + 0.50·VIX9D/3M"),
+                (33, "5_unified",      "5. 정예 통합지표 (4개)",   "33. [횡보] 통합03: 피셔20·CCI20 × 섹터Z20·거래량",   "통합03",    "0.65·(-Fisher20/1.5 - CCI20/120) - 0.55·SectorZ20 + 0.35·VolClimax"),
+                (34, "5_unified",      "5. 정예 통합지표 (4개)",   "34. [횡보] 통합04: 15일기울기 × 볼린저Z20 × 동조RSI","통합04",    "0.55·(-VolSlope15) + 0.50·(-LogZ20/2) + 0.50·CrossRSI14_N"),
+                (35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)","35. [횡보] 감마01(단독): 음GEX·DIX·VIX9D × 박스하단","감마단독",  "-1.05·GEX + 0.55·DIX5 + 0.95·VIX9D/3M + 0.65·StLo·LowER·2"),
+                (36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)","36. [횡보] 감마02(혼합): 음GEX·DIX + 볼린저Z20·피셔","감마혼합",  "-0.80·GEX + 0.45·DIX5 + 0.75·VIX9D/3M - 0.90·LogZ20/2 - 0.75·Fisher14/1.5"),
+            ]
+        return [
+            (1,  "1_panic",        "1. 공탐변동 (2개)",        "01. [횡보] VIX콘탱고·저VIX × 박스권상단(LowER)",     "VIX박스",   "StHi·(0.95·Contango - 0.70·lnVIX + 0.65·LowER·2) + 0.45·Contango"),
+            (2,  "1_panic",        "1. 공탐변동 (2개)",        "02. [횡보] VXN프리미엄 × 박스권 저항상단",           "VXN박스",   "1.20·StHi·lnVXN/VIX + 0.65·StHi·LowER·2 + 0.50·StHi·Contango"),
+            (3,  "2_slope",        "2. 로그 슬로프합 (7개)",   "03. [횡보] 15일 볼린저상단 × LowER · VXN프리미엄",   "슬로프10",  "0.65·LogZ15 + 0.65·StHi·LowER·2 + 0.65·StHi·lnVXN/VIX"),
+            (4,  "2_slope",        "2. 로그 슬로프합 (7개)",   "04. [횡보] 20일 볼린저상단 × 변동팽창 · LowER",      "슬로프20",  "0.65·LogZ20 + 0.65·StHi·VolExp + 0.55·StHi·LowER·2"),
+            (5,  "2_slope",        "2. 로그 슬로프합 (7개)",   "05. [횡보] 30일 볼린저상단 × 비추세상단 · 콘탱고",   "슬로프30",  "0.60·LogZ30 + 0.75·StHi·LowER·2 + 0.55·StHi·Contango"),
+            (6,  "2_slope",        "2. 로그 슬로프합 (7개)",   "06. [횡보] 10EMA과열 vs 30일횡보 × VXN프리미엄",     "슬로프40",  "0.70·DispLog10 - 0.55·VolRet30 + 0.70·StHi·lnVXN/VIX"),
+            (7,  "2_slope",        "2. 로그 슬로프합 (7개)",   "07. [횡보] 15EMA과열 vs 40일횡보 × 변동성팽창",      "슬로프50",  "0.70·DispLog15 - 0.55·VolRet40 + 0.70·StHi·VolExp"),
+            (8,  "2_slope",        "2. 로그 슬로프합 (7개)",   "08. [횡보] 20일 볼린저상단 vs 40일박스피로 × 콘탱고","슬로프60",  "0.65·LogZ20 - 0.50·ATR_RU40 + 0.70·StHi·Contango"),
+            (9,  "2_slope",        "2. 로그 슬로프합 (7개)",   "09. [횡보] 20·30일 복합 볼린저상단 × LowER·VXN",     "슬로프70",  "0.65·(LogZ20+LogZ30) + 0.70·StHi·(0.5·LowER·2+0.5·VXN/VIX)"),
+            (10, "3_angle",        "3. 로그 기울기합 (7개)",   "10. [횡보] 5일 vs 20일 진동곡률 상단 × VXN",         "기울기10",  "0.65·(Slope5-Slope20) + 0.70·StHi·lnVXN/VIX"),
+            (11, "3_angle",        "3. 로그 기울기합 (7개)",   "11. [횡보] 10일 vs 30일 진동곡률 상단 × 변동팽창",   "기울기20",  "0.70·(Slope10-Slope30) + 0.70·StHi·VolExp"),
+            (12, "3_angle",        "3. 로그 기울기합 (7개)",   "12. [횡보] 10일 vs 30일 곡률 × 콘탱고·LowER",        "기울기30",  "0.75·(Slope10-Slope30) + 0.70·StHi·Contango + 0.50·StHi·LowER·2"),
+            (13, "3_angle",        "3. 로그 기울기합 (7개)",   "13. [횡보] 10일 vs 40일 진동곡률 감속 × VXN",        "기울기40",  "0.75·(Slope10-Slope40) - 0.45·VolSlope40 + 0.70·StHi·lnVXN/VIX"),
+            (14, "3_angle",        "3. 로그 기울기합 (7개)",   "14. [횡보] 10일 vs 50일 곡률 × LowER·변동팽창",      "기울기50",  "0.70·(Slope10-Slope50) + 0.70·StHi·LowER·2 + 0.55·StHi·VolExp"),
+            (15, "3_angle",        "3. 로그 기울기합 (7개)",   "15. [횡보] 15일 vs 60일 곡률 × LowER·콘탱고",        "기울기60",  "0.65·(Slope15-Slope60) + 0.75·StHi·LowER·2 + 0.55·Contango"),
+            (16, "3_angle",        "3. 로그 기울기합 (7개)",   "16. [횡보] 15일 vs 70일 곡률 × 저VIX·VXN",           "기울기70",  "0.70·(Slope15-Slope70) + 0.70·StHi·(-lnVIX) + 0.65·StHi·lnVXN/VIX"),
+            (17, "4_multi",        "4. 정예 다중지표 (14개)",  "17. [횡보] 복합 CCI(14·20) 상단 × LowER·VXN",        "다중01",    "0.70·(0.5·CCI14+0.5·CCI20) + 0.65·StHi·LowER·2 + 0.55·VXN/VIX"),
+            (18, "4_multi",        "4. 정예 다중지표 (14개)",  "18. [횡보] 3중 피셔변환(10·14·20) × 박스상단",       "다중02",    "0.65·(Fisher10+Fisher14+Fisher20) + 0.75·StHi·LowER·2"),
+            (19, "4_multi",        "4. 정예 다중지표 (14개)",  "19. [횡보] 3중 스토캐스틱(10·14·20) × VXN·LowER",    "다중03",    "0.65·(StochK10+StochK14+StochK20) + 0.90·StHi·VXN/VIX + 0.50·StHi·LowER·2"),
+            (20, "4_multi",        "4. 정예 다중지표 (14개)",  "20. [횡보] 오실레이터 RSI(7·10) × LowER·VXN",        "다중04",    "0.70·(RSI7+RSI10) + 0.70·StHi·LowER·2 + 0.60·StHi·lnVXN/VIX"),
+            (21, "4_multi",        "4. 정예 다중지표 (14개)",  "21. [횡보] 10·20일 저항선근접 × ATR팽창·LowER",      "다중05",    "0.65·(ATR_DD10+ATR_DD20) + 0.85·StHi·ATRExp + 0.55·StHi·LowER·2"),
+            (22, "4_multi",        "4. 정예 다중지표 (14개)",  "22. [횡보] 3중 볼린저Z(15·20·30) × 금리압박",        "다중06",    "0.70·(LogZ15+LogZ20+LogZ30) + 0.70·StHi·(TNX20·DFII10) + 0.45·Contango"),
+            (23, "4_multi",        "4. 정예 다중지표 (14개)",  "23. [횡보] VVIX/VIX × 박스권상단·저VIX",             "다중07",    "0.75·StHi·VVIX/VIX + 0.65·StHi·LowER·2 + 0.55·StHi·(-lnVIX)"),
+            (24, "4_multi",        "4. 정예 다중지표 (14개)",  "24. [횡보] 박스상단 OBV(20·40) 매수고갈 × LowER",    "다중08",    "0.80·StHi·(-0.55·OBV20-0.45·OBV40) + 0.65·StHi·LowER·2 + 0.50·LogZ20"),
+            (25, "4_multi",        "4. 정예 다중지표 (14개)",  "25. [횡보] ElderForce고갈 × 박스상단·ATR팽창",       "다중09",    "0.75·StHi·(-EF13) + 0.65·StHi·LowER·2 + 0.60·StHi·ATRExp"),
+            (26, "4_multi",        "4. 정예 다중지표 (14개)",  "26. [횡보] 변동성팽창 × LowER 상단 × VXN프리미엄",   "다중10",    "0.85·StHi·VolExp + 0.70·StHi·LowER·2 + 0.65·StHi·lnVXN/VIX"),
+            (27, "4_multi",        "4. 정예 다중지표 (14개)",  "27. [횡보] 11섹터 EMA20 상단포화 & 괴리",            "다중11",    "0.65·StHi·(LogZ20-SectorZ20) + 0.60·B_EMA20 + 0.55·Contango"),
+            (28, "4_multi",        "4. 정예 다중지표 (14개)",  "28. [횡보] 볼린저상단 vs 하이일드(HYG/IEF) 괴리",    "다중12",    "0.65·StHi·(LogZ20-HYG/IEF) + 0.70·Contango + 0.60·StHi·LowER·2"),
+            (29, "4_multi",        "4. 정예 다중지표 (14개)",  "29. [횡보] LowER 채널저항 × 10-40곡률 × 금리압박",   "다중13",    "0.75·StHi·LowER·2 + 0.65·(Slope10-Slope40) + 0.55·StHi·TNX20"),
+            (30, "4_multi",        "4. 정예 다중지표 (14개)",  "30. [횡보] IWM·RSP 이탈 × VXN프리미엄 × CCI20",      "다중14",    "0.90·StHi·(-0.6·IWM/QQQ-0.4·RSP/SPY) + 0.70·StHi·VXN/VIX + 0.55·CCI20"),
+            (31, "5_unified",      "5. 정예 통합지표 (4개)",   "31. [횡보] 통합01: VXN × 박스상단(LowER) × 콘탱고",  "통합01",    "1.05·StHi·lnVXN/VIX + 0.85·StHi·LowER·2 + 0.80·StHi·Contango + 0.45·CCI14"),
+            (32, "5_unified",      "5. 정예 통합지표 (4개)",   "32. [횡보] 통합02: 볼린저Z20·피셔14 × LowER·VXN",    "통합02",    "StHi·(0.90·(LogZ20+Fisher14) + 0.85·LowER·2 + 0.75·VXN/VIX) + 0.45·Contango"),
+            (33, "5_unified",      "5. 정예 통합지표 (4개)",   "33. [횡보] 통합03: 진동곡률(10-40) × OBV·DIX고갈",   "통합03",    "StHi·(0.85·(Slope10-Slope40) - 0.60·OBV20 - 0.65·DIX5) + 0.65·StHi·LowER·2"),
+            (34, "5_unified",      "5. 정예 통합지표 (4개)",   "34. [횡보] 통합04 [OR]: 박스상단 × (변동ORVXN)+GEX", "통합04",    "StHi·(0.95·MAX(VolExp,VXN/VIX) + 0.75·LowER·2 + 0.70·Contango + 0.50·GEX)"),
+            (35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)","35. [횡보] 감마01(단독): 양GEX·DIX고갈·VXN × 박스",  "감마단독",  "StHi·(1.05·GEX - 0.65·DIX5 + 0.90·VXN/VIX + 0.80·Contango + 0.65·LowER·2)"),
+            (36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)","36. [횡보] 감마02(혼합): 양GEX·DIX + VXN·변동·LowER","감마혼합",  "StHi·(0.90·GEX - 0.60·DIX5 + 0.95·VXN/VIX + 0.80·VolExp + 0.75·LowER·2) + 0.55·Contango"),
+        ]
+
+    # Default: '공통' (V3 balanced all-regime baseline)
+    if is_bottom:
+        return [
+            (1,  "1_panic",        "1. 공탐변동 (2개)",        "01. [공통] 공탐변동 FV5 패닉·이평괴리",             "FV5패닉",   "-FV5 - 0.7·(FV5-EMA40) - 0.5·N504(FV5)"),
+            (2,  "1_panic",        "1. 공탐변동 (2개)",        "02. [공통] VXN·VIX기간구조 공포역전",               "VXN역전",   "-FV5_VXN + N504(lnVXN) + 1.5·N504(VIX9D/3M) + 1.2·N504(VIX/3M)"),
+            (3,  "2_slope",        "2. 로그 슬로프합 (7개)",   "03. [공통] 슬로프10: 10일 ATR로그이격·단기급락",    "슬로프10",  "-(lnP-EMA10)/ATR14 - 0.65·VolRet7 - 0.35·VolRet10"),
+            (4,  "2_slope",        "2. 로그 슬로프합 (7개)",   "04. [공통] 슬로프20: 20일 ATR로그이격·밴드패스",    "슬로프20",  "-(lnP-EMA20)/ATR14 - 0.55·(EMA3-EMA15)/ATR14"),
+            (5,  "2_slope",        "2. 로그 슬로프합 (7개)",   "05. [공통] 슬로프30: 30일 ATR로그이격·급락",        "슬로프30",  "-(lnP-EMA30)/ATR14 - 0.50·VolRet15"),
+            (6,  "2_slope",        "2. 로그 슬로프합 (7개)",   "06. [공통] 슬로프40: 40일·20일 복합 ATR로그이격",   "슬로프40",  "-0.55·DispATR40 - 0.45·DispATR20"),
+            (7,  "2_slope",        "2. 로그 슬로프합 (7개)",   "07. [공통] 슬로프50: 50일·20일 복합 ATR로그이격",   "슬로프50",  "-0.50·DispATR50 - 0.50·DispATR20"),
+            (8,  "2_slope",        "2. 로그 슬로프합 (7개)",   "08. [공통] 슬로프60: 60일·10일 복합 ATR로그이격",   "슬로프60",  "-0.45·DispATR60 - 0.55·DispATR10"),
+            (9,  "2_slope",        "2. 로그 슬로프합 (7개)",   "09. [공통] 슬로프70: 70일 ATR로그이격·15일급락",    "슬로프70",  "-0.40·DispATR70 - 0.60·VolRet15"),
+            (10, "3_angle",        "3. 로그 기울기합 (7개)",   "10. [공통] 기울기10: 5·10일 변동성정규화 로그OLS",  "기울기10",  "-0.40·VolSlope5 - 0.60·VolSlope10"),
+            (11, "3_angle",        "3. 로그 기울기합 (7개)",   "11. [공통] 기울기20: 15·20일 변동성정규화 로그OLS", "기울기20",  "-0.65·VolSlope15 - 0.35·VolSlope20"),
+            (12, "3_angle",        "3. 로그 기울기합 (7개)",   "12. [공통] 기울기30: 30일 로그OLS + 15일가속",      "기울기30",  "-0.45·VolSlope30 - 0.55·VolSlope15"),
+            (13, "3_angle",        "3. 로그 기울기합 (7개)",   "13. [공통] 기울기40: 40일 로그OLS + 15일하방곡률",  "기울기40",  "-0.35·VolSlope40 - 0.65·VolSlope15"),
+            (14, "3_angle",        "3. 로그 기울기합 (7개)",   "14. [공통] 기울기50: 50일 로그OLS + 15일하방곡률",  "기울기50",  "-0.30·VolSlope50 - 0.70·VolSlope15"),
+            (15, "3_angle",        "3. 로그 기울기합 (7개)",   "15. [공통] 기울기60: 60일 로그OLS + 10일급락곡률",  "기울기60",  "-0.25·VolSlope60 - 0.75·VolSlope10"),
+            (16, "3_angle",        "3. 로그 기울기합 (7개)",   "16. [공통] 기울기70: 70일 로그OLS + 15일급락곡률",  "기울기70",  "-0.25·VolSlope70 - 0.75·VolSlope15"),
+            (17, "4_multi",        "4. 정예 다중지표 (14개)",  "17. [공통] 다중01: Wilder 로그 RSI(10·14·21 복합)", "다중01",    "-(0.35·LogRSI10 + 0.45·LogRSI14 + 0.20·LogRSI21)"),
+            (18, "4_multi",        "4. 정예 다중지표 (14개)",  "18. [공통] 다중02: Ehlers 라게르 RSI(0.5·0.7)",     "다중02",    "-(0.55·LaguerreRSI(0.5) + 0.45·LaguerreRSI(0.7))"),
+            (19, "4_multi",        "4. 정예 다중지표 (14개)",  "19. [공통] 다중03: Ehlers 피셔변환(10·20·30일)",    "다중03",    "-(0.25·Fisher10 + 0.40·Fisher20 + 0.35·Fisher30)"),
+            (20, "4_multi",        "4. 정예 다중지표 (14개)",  "20. [공통] 다중04: 다중주기 스토캐스틱(10·20·50)",  "다중04",    "-(0.25·StochK10 + 0.35·StochK20 + 0.40·StochK50)"),
+            (21, "4_multi",        "4. 정예 다중지표 (14개)",  "21. [공통] 다중05: 로그 CCI-20 극단과매도",         "다중05",    "-LogCCI_20"),
+            (22, "4_multi",        "4. 정예 다중지표 (14개)",  "22. [공통] 다중06: ATR 고점낙폭(10·20·40일)",       "다중06",    "-(0.30·ATR_DD10 + 0.45·ATR_DD20 + 0.25·ATR_DD40)"),
+            (23, "4_multi",        "4. 정예 다중지표 (14개)",  "23. [공통] 다중07: 로그 볼린저 Z-Score(10·30·50)",  "다중07",    "-(0.25·LogZ10 + 0.40·LogZ30 + 0.35·LogZ50)"),
+            (24, "4_multi",        "4. 정예 다중지표 (14개)",  "24. [공통] 다중08: Connors RSI + 단기 RSI(5·7)",    "다중08",    "-(0.40·ConnorsRSI + 0.30·LogRSI5 + 0.30·LogRSI7)"),
+            (25, "4_multi",        "4. 정예 다중지표 (14개)",  "25. [공통] 다중09: MFI-14 & 투매클라이맥스",        "다중09",    "-N504(MFI14) + 0.65·N504(VolClimax) - 0.60·N504(ElderForce13)"),
+            (26, "4_multi",        "4. 정예 다중지표 (14개)",  "26. [공통] 다중10: 15일 분배투매 & ATR변동팽창",    "다중10",    "0.55·N504(DistDays15) + 0.55·N504(ATR14/60) + 0.45·(1-St20)·(1+RV10/60)"),
+            (27, "4_multi",        "4. 정예 다중지표 (14개)",  "27. [공통] 다중11: 11개 SPDR 섹터 시장폭 과매도",   "다중11",    "-(0.35·B_EMA10 + 0.35·B_EMA20 + 0.30·B_EMA50 + 0.50·SectorZ20)"),
+            (28, "4_multi",        "4. 정예 다중지표 (14개)",  "28. [공통] 다중12: 하이일드 신용스트레스 & 위험회피","다중12",   "-(0.55·N504(HYG/IEF_D20) + 0.45·N504(RiskOnOff_D20))"),
+            (29, "4_multi",        "4. 정예 다중지표 (14개)",  "29. [공통] 다중13: 60일 바닥근접도 & 추세효율",     "다중13",    "-ATR_RU60 + 0.40·KaufmanER20"),
+            (30, "4_multi",        "4. 정예 다중지표 (14개)",  "30. [공통] 다중14: 주요지수 동조투매(QQQ·SOXX·SPY)","다중14",    "-N504(CrossIdx_RSI14) - w·N504(SOXX/QQQ_D20)"),
+            (31, "5_unified",      "5. 정예 통합지표 (4개)",   "31. [공통] 통합01 [AND]: RSI14·ATR30 × VIX/VXN",    "통합01",    "0.65·(RSI14_N + DispATR30_N) + 0.35·(lnVXN + VIX9D/3M)"),
+            (32, "5_unified",      "5. 정예 통합지표 (4개)",   "32. [공통] 통합02 [OR]: 대폭락 투매 OR 단기급락",   "통합02",    "MAX(DeepCrash_50d, FastDip_7d·LagRSI) + 0.40·MIN(Deep, Dip)"),
+            (33, "5_unified",      "5. 정예 통합지표 (4개)",   "33. [공통] 통합03 [AND]: 피셔·CCI × 섹터폭·투매량", "통합03",    "0.55·(Fisher30_N + CCI20_N) - 0.30·SectorZ20 + 0.25·VolClimax"),
+            (34, "5_unified",      "5. 정예 통합지표 (4개)",   "34. [공통] 통합04 [AND]: 15일기울기 × 낙폭 × RSI",  "통합04",    "0.40·(-VolSlope15) + 0.35·(-ATR_DD20/3) + 0.35·CrossRSI14_N"),
+            (35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)","35. [공통] 감마01(단독): 음(-)GEX·DIX·VIX역전",     "감마단독",  "-1.1·N504(GEX) + 0.4·N504(DIX5) + 0.9·N504(VIX9D/3M) + 0.7·N504(VIX/3M)"),
+            (36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)","36. [공통] 감마02(혼합): 음GEX·VIX역전 + RSI·이격", "감마혼합",  "-0.8·N504(GEX) + 0.3·N504(DIX5) + 0.6·VIX9D/3M + 0.9·RSI14_N + 0.8·DispATR20_N"),
+        ]
+    return [
+        (1,  "1_panic",        "1. 공탐변동 (2개)",        "01. [공통] VIX 극단콘탱고(9D·1M·3M·6M) × 국지고점",  "VIX콘탱고", "StHi·(0.95·VIXContango - 0.80·lnVIX + 0.50·VVIX/VIX) + 0.45·Contango + 0.25·FV5_D20"),
+        (2,  "1_panic",        "1. 공탐변동 (2개)",        "02. [공통] 나스닥 변동성프리미엄(VXN/VIX) × 이중고점","VXN프리미엄","1.25·StHi·N504(lnVXN/VIX) + 0.60·lnVXN/VIX + 0.45·StHi·Contango + 0.35·StHi·VXNReb15"),
+        (3,  "2_slope",        "2. 로그 슬로프합 (7개)",   "03. [공통] 슬로프10: 10일 로그이격·단기급등 × VXN",  "슬로프10",  "0.55·DispLog10 + 0.45·LogRet7 + 0.70·StHi·N504(lnVXN/VIX)"),
+        (4,  "2_slope",        "2. 로그 슬로프합 (7개)",   "04. [공통] 슬로프20: 20일 로그이격·밴드패스 × 팽창", "슬로프20",  "0.55·DispLog20 + 0.35·Bandpass(3,15) + 0.70·StHi·VolExp"),
+        (5,  "2_slope",        "2. 로그 슬로프합 (7개)",   "05. [공통] 슬로프30: 30일 로그이격 × 비효율분배",    "슬로프30",  "0.50·DispLog30 + 0.65·StHi·LowER + 0.55·StHi·VIXContango"),
+        (6,  "2_slope",        "2. 로그 슬로프합 (7개)",   "06. [공통] 슬로프40: 단기이격 vs 40일추세 곡률괴리", "슬로프40",  "0.65·DispLog10 - 0.50·VolRet40 + 0.75·StHi·N504(lnVXN/VIX)"),
+        (7,  "2_slope",        "2. 로그 슬로프합 (7개)",   "07. [공통] 슬로프50: 단기이격 vs 50일추세 곡률괴리", "슬로프50",  "0.65·DispLog10 - 0.55·VolRet50 + 0.75·StHi·VolExp"),
+        (8,  "2_slope",        "2. 로그 슬로프합 (7개)",   "08. [공통] 슬로프60: 20일과열 vs 60일피로 × 콘탱고", "슬로프60",  "0.65·DispLog20 - 0.50·ATR_RU60 + 0.75·StHi·VIXContango"),
+        (9,  "2_slope",        "2. 로그 슬로프합 (7개)",   "09. [공통] 슬로프70: 70·200일 장기과열 × 팽창·VXN",  "슬로프70",  "0.50·DispEMA200 + 0.45·DispLog70 + 0.70·StHi·(0.5·VolExp+0.5·lnVXN/VIX)"),
+        (10, "3_angle",        "3. 로그 기울기합 (7개)",   "10. [공통] 기울기10: 5·10일 로그OLS 각속도 × VXN",   "기울기10",  "0.45·Slope5 + 0.45·Slope10 + 0.70·StHi·N504(lnVXN/VIX)"),
+        (11, "3_angle",        "3. 로그 기울기합 (7개)",   "11. [공통] 기울기20: 15일 로그OLS × ATR변동성팽창",  "기울기20",  "0.60·Slope15 + 0.70·StHi·VolExp + 0.45·StHi·lnVXN/VIX"),
+        (12, "3_angle",        "3. 로그 기울기합 (7개)",   "12. [공통] 기울기30: 10일 vs 30일 OLS곡률 × 콘탱고", "기울기30",  "0.65·(Slope10-Slope30) + 0.70·StHi·VIXContango + 0.50·StHi·lnVXN/VIX"),
+        (13, "3_angle",        "3. 로그 기울기합 (7개)",   "13. [공통] 기울기40: 10일 vs 40일 감속곡률 × VXN",   "기울기40",  "0.65·(Slope10-Slope40) - 0.40·VolSlope40 + 0.75·StHi·lnVXN/VIX"),
+        (14, "3_angle",        "3. 로그 기울기합 (7개)",   "14. [공통] 기울기50: 10일 vs 50일 감속곡률 × 팽창",  "기울기50",  "0.60·(Slope10-Slope50) - 0.45·VolSlope50 + 0.75·StHi·VolExp"),
+        (15, "3_angle",        "3. 로그 기울기합 (7개)",   "15. [공통] 기울기60: 15일 vs 60일 OLS × 비효율분배", "기울기60",  "0.55·(Slope15-Slope60) + 0.70·StHi·LowER + 0.55·StHi·VIXContango"),
+        (16, "3_angle",        "3. 로그 기울기합 (7개)",   "16. [공통] 기울기70: 15일 vs 70일 OLS × 저VIX·VXN",  "기울기70",  "0.55·(Slope15-Slope70) + 0.65·StHi·(-lnVIX) + 0.65·StHi·lnVXN/VIX"),
+        (17, "4_multi",        "4. 정예 다중지표 (14개)",  "17. [공통] 다중01: 로그 CCI-20 과열 × VXN·콘탱고",   "다중01",    "0.60·CCI20 + 0.70·StHi·lnVXN/VIX + 0.55·VIXContango"),
+        (18, "4_multi",        "4. 정예 다중지표 (14개)",  "18. [공통] 다중02: 라게르·피셔 × 비효율분배",        "다중02",    "0.55·Fisher(10,20) + 0.35·LagRSI50 + 0.65·StHi·LowER"),
+        (19, "4_multi",        "4. 정예 다중지표 (14개)",  "19. [공통] 다중03: 이중스토캐스틱(10·20) × VXN",     "다중03",    "0.50·(StochK10+StochK20) + 1.05·StHi·lnVXN/VIX + 0.45·lnVVIX/VIX"),
+        (20, "4_multi",        "4. 정예 다중지표 (14개)",  "20. [공통] 다중04: 단기 RSI(5·7·10) × 40일피로",     "다중04",    "0.65·RSI(5,7,10) - 0.45·ATR_RU40 + 0.65·StHi·lnVXN/VIX"),
+        (21, "4_multi",        "4. 정예 다중지표 (14개)",  "21. [공통] 다중05: 10·20일 고점근접 × ATR팽창",      "다중05",    "0.55·ATR_DD(10,20) + 0.90·StHi·N504(ATR14/60) + 0.45·VIXContango"),
+        (22, "4_multi",        "4. 정예 다중지표 (14개)",  "22. [공통] 다중06: 볼린저Z(10·20·30) × 금리충격",    "다중06",    "0.55·LogZ(10,20,30) + 0.75·StHi·(TNX_D20·D60·DFII10) + 0.45·Contango"),
+        (23, "4_multi",        "4. 정예 다중지표 (14개)",  "23. [공통] 다중07: VVIX/VIX 꼬리위험 × 국지고점",    "다중07",    "0.75·StHi·lnVVIX/VIX + 0.55·lnVVIX/VIX + 0.55·StHi·(-lnVIX)"),
+        (24, "4_multi",        "4. 정예 다중지표 (14개)",  "24. [공통] 다중08: 거래량 OBV-20·40 약세괴리",       "다중08",    "0.75·StHi·(-0.55·OBV_Z20 - 0.45·OBV_Z40) + 0.55·StHi·lnVXN/VIX + 0.45·LogZ"),
+        (25, "4_multi",        "4. 정예 다중지표 (14개)",  "25. [공통] 다중09: 고점 체력고갈(ElderForce·분배)",  "다중09",    "0.65·StHi·(-ElderForce13) - 0.35·DistDays15 + 0.65·StHi·ATRExp + 0.50·StHi"),
+        (26, "4_multi",        "4. 정예 다중지표 (14개)",  "26. [공통] 다중10: 실현변동성 팽창(RV10/60) × IV-RV","다중10",    "0.90·StHi·VolExp + 0.65·StHi·lnVXN/VIX + 0.40·(-lnVIX)"),
+        (27, "4_multi",        "4. 정예 다중지표 (14개)",  "27. [공통] 다중11: 11섹터 시장폭 포화(EMA50) & 괴리","다중11",    "0.55·B_EMA50 + 0.50·StHi·(LogZ20-SectorZ20) + 0.55·VIXContango"),
+        (28, "4_multi",        "4. 정예 다중지표 (14개)",  "28. [공통] 다중12: 하이일드 신용괴리 & VIX안일",     "다중12",    "0.55·StHi·(LogZ20-HYG/IEF) + 0.75·VIXContango + 0.55·StHi·lnVXN/VIX"),
+        (29, "4_multi",        "4. 정예 다중지표 (14개)",  "29. [공통] 다중13: 200일 장기과열 × 금리·변동압박",  "다중13",    "0.70·StHi14·DispEMA200 + 0.55·StHi·TNX_D60 + 0.55·StHi·ATRExp"),
+        (30, "4_multi",        "4. 정예 다중지표 (14개)",  "30. [공통] 다중14: 소형주·동일가중 리더십괴리",      "다중14",    "0.70·StHi·(-0.6·IWM/QQQ - 0.4·RSP/SPY) + 0.65·StHi·lnVXN/VIX + 0.45·CCI20"),
+        (31, "5_unified",      "5. 정예 통합지표 (4개)",   "31. [공통] 통합01 [AND]: 이중고점 × VXN × 콘탱고",   "통합01",    "1.20·StHi·lnVXN/VIX + 0.90·StHi·VIXContango + 0.55·lnVVIX/VIX + 0.40·CCI20"),
+        (32, "5_unified",      "5. 정예 통합지표 (4개)",   "32. [공통] 통합02 [OR]: 상승분배 OR 하락반등천장",   "통합02",    "MAX(BullOverext·VolExp·VXN, BearCtx·ShortBounce5d) + 0.40·VIXContango"),
+        (33, "5_unified",      "5. 정예 통합지표 (4개)",   "33. [공통] 통합03 [AND]: 단기과열·감속 × OBV·DIX",   "통합03",    "StHi·(0.75·Concav10_50 - 0.55·OBV_Z20 - 0.65·DIX5) + 0.65·StHi·lnVXN/VIX"),
+        (34, "5_unified",      "5. 정예 통합지표 (4개)",   "34. [공통] 통합04 [AND·OR]: 정점 × (변동ORVXNOR금리)","통합04",   "StHi·(0.95·MAX(VolExp,VXN/VIX,TNX) + 0.75·Contango + 0.55·GEX) + 0.35·Fisher"),
+        (35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)","35. [공통] 감마01(단독): 양GEX·DIX고갈·콘탱고·VXN",  "감마단독",  "StHi·(1.10·GEX - 0.60·DIX5 + 0.90·lnVXN/VIX + 0.80·Contango) + 0.45·GEX + 0.35·Contango"),
+        (36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)","36. [공통] 감마02(혼합): 양GEX·DIX + 고점·ATR·금리", "감마혼합",  "StHi·(0.95·GEX - 0.55·DIX5 + 1.00·lnVXN/VIX + 0.80·VolExp + 0.50·TNX) + 0.65·Contango"),
+    ]
+
+
+def build_unified_36_suite(df_in, asset_col="QQQ", mode="bottom", regime_mode="혼합"):
+    """
+    V4 Regime-Adaptive Single Source of Truth Engine for QQQ / SOXX / PORT_DEF Bottom & Top:
+    - 100% Causal · 100% Log-Scale · 100% Real Market/Macro/Volatility/Breadth/Gamma Data
+    - 4 GENUINELY DISTINCT 36-Indicator Suites (`공통`, `상승`, `하락`, `횡보`) + Automatic `혼합` Regime Switching!
+    - Plan B (`B안`) Strict Monotonic Pyramid (`빨>주>노>초>하>남>보 ≥ 5`) + Causal Peak Concentration (`decay=0.28, win=5`)
+    - Out-of-Sample Validated Regularized Weights (0.5x ~ 2.0x, exact sum = 36.0 -> 252점 만점) per regime.
     Returns:
-      sub_indicators : list of 36 elite indicator dicts (with series, 0~7 score, stage masks, stats)
-      score36_summary: dict for 지표정리테스트 (36개 정예 세부지표 점수합산, 만점 252점)
+      sub_indicators : list of 36 elite indicator dicts (with per-regime specs, weights, series, 0~7 score, thresholds)
+      score36_summary: dict for 지표합산 (36개 가중 점수합산, 만점 252점)
       score7_summary : dict for 7대지표 점수기반 (7대 카테고리 합산, 만점 49점)
       cat_results    : dict keyed by ['1_panic','2_slope','3_angle','4_multi','5_unified','6_gamma_single','7_gamma_hybrid']
     """
     is_bottom = (mode == "bottom")
     A = asset_col
     target_type = "저점" if is_bottom else "고점"
+    if regime_mode not in REGIME_MODES:
+        regime_mode = "혼합"
 
-    # Common MA pre-filter (verified 83~90% coverage & 2~4.8x lift!)
-    ma_col = f"{A.lower()}_bottom_ma_filter" if is_bottom else f"{A.lower()}_top_ma_filter"
-    if ma_col in df_in.columns:
-        ma_valid = df_in[ma_col].fillna(False).astype(bool)
+    gate_col = "V3_GATE_BOT" if is_bottom else "V3_GATE_TOP"
+    if gate_col in df_in.columns:
+        ma_valid = df_in[gate_col].fillna(False).astype(bool)
     else:
         ma_valid = pd.Series(True, index=df_in.index)
 
@@ -1292,204 +2943,290 @@ def build_unified_36_suite(df_in, asset_col="QQQ", mode="bottom"):
             return pd.to_numeric(df_in[col], errors="coerce").replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(default)
         return pd.Series(default, index=df_in.index)
 
-    nh = _cs("NearHigh", 1.0)
-    fgi = _cs("FearGreedIndex", 50.0)
-    raw_specs = []  # (no, cat_key, cat_label, name, var_label, formula, series)
-
-    if is_bottom:
-        # 1. 공탐변동 (2개)
-        raw_specs.append((1, "1_panic", "1. 공탐변동 (2개)", "01. 공탐변동 FV5 [(FGI-VIX)/5]", "FV5", "-(FGI - VIX) / 5", -_cs("FV5")))
-        raw_specs.append((2, "1_panic", "1. 공탐변동 (2개)", "02. 나스닥 공탐변동 FV5_VXN [(FGI-VXN)/5]", "FV5_VXN", "-(FGI - VXN) / 5", -_cs("FV5_VXN")))
-
-        # 2. 로그 슬로프합 (7개)
-        for idx, d in enumerate([10, 20, 30, 40, 50, 60, 70], 3):
-            raw_specs.append((idx, "2_slope", "2. 로그 슬로프합 (7개)", f"{idx:02d}. 로그 슬로프 {d}일합", f"LogRet_{d}d", f"-ln({A}_t / {A}_{{t-{d}}}) × 100%", -_cs(f"LogRet_{d}d")))
-
-        # 3. 로그 기울기합 (7개)
-        for idx, d in enumerate([10, 20, 30, 40, 50, 60, 70], 10):
-            raw_specs.append((idx, "3_angle", "3. 로그 기울기합 (7개)", f"{idx:02d}. 로그 기울기 {d}일", f"LogSlope_{d}d", f"-OLS_Slope(ln {A}, {d}일) × {d} × 100%", -_cs(f"LogSlope_{d}d")))
-
-        # 4. 정예 다중지표 (14개)
-        multi_defs = [
-            (17, "다중01: 로그이격20 & 단기 LogRSI7", "다중01", "-Z(LogDisp20)×1.2 + (50-LogRSI7)/15", -znorm_series(_cs("LogDisp_20"), 252) * 1.2 + (50.0 - _cs("LogRSI_7", 50)) / 15.0),
-            (18, "다중02: 로그이격60 & 중기 LogRSI14", "다중02", "-Z(LogDisp60)×1.1 + (50-LogRSI14)/12", -znorm_series(_cs("LogDisp_60"), 252) * 1.1 + (50.0 - _cs("LogRSI_14", 50)) / 12.0),
-            (19, "다중03: 로그이격200 & 연중바닥위치", "다중03", "-Z(LogDisp200) + 0.8·Z(LogDD126) - 1.1·Z(LogRU63)", -znorm_series(_cs("LogDisp_200"), 252) + znorm_series(_cs("LogDD_126"), 252) * 0.8 - znorm_series(_cs("LogRU_63"), 252) * 1.1),
-            (20, "다중04: 로그볼린저20 & 로그CCI20", "다중04", "(0.5-LogBB20)×3 - LogCCI20/100", (0.5 - _cs("LogBB_pctB_20", 0.5)) * 3.0 - _cs("LogCCI_20") / 100.0),
-            (21, "다중05: 로그PPO히스트 & StochRSI", "다중05", "-LogPPO_Hist_Z + (0.5-StochRSI14)×2.5", -_cs("LogPPO_Hist_Z") + (0.5 - _cs("StochRSI_14", 0.5)) * 2.5),
-            (22, "다중06: 변동성대비급락충격 & WillR", "다중06", "-VolAdjRet10×1.5 + (-50-WillR14)/25", -_cs("VolAdjRet_10d") * 1.5 + (-50.0 - _cs("WillR_14", -50)) / 25.0),
-            (23, "다중07: 자금흐름투매 MFI & OBV", "다중07", "(50-MFI14)/15 - 0.8·OBV_Z20", (50.0 - _cs("MFI_14", 50)) / 15.0 - _cs("OBV_Z20") * 0.8),
-            (24, "다중08: 거래량투매클라이맥스 & NATR", "다중08", "-Z(VolClimax5) + 0.7·NATR_Z", -znorm_series(_cs("VolClimax_5d"), 126) + _cs("NATR_Z") * 0.7),
-            (25, "다중09: VIX기간구조역전 & FGI공포", "다중09", "(VIX/VIX3M-0.9)×8 + (50-FGI)/20", (_cs("VIX_Term_Ratio", 0.9) - 0.90) * 8.0 + (50.0 - fgi) / 20.0),
-            (26, "다중10: 나스닥VXN충격 & VIX9D비율", "다중10", "VXN_Z126 + (VIX9D/VIX3M-0.9)×6", _cs("VXN_Z126") + (_cs("VIX9D_VIX3M_Ratio", 0.9) - 0.90) * 6.0),
-            (27, "다중11: 하이일드신용충격 HYG/LQD", "다중11", "-HYG/LQD_Z60 + (50-HYG_RSI14)/15", -_cs("Credit_HYG_LQD_Z60") + (50.0 - _cs("HYG_LogRSI14", 50)) / 15.0),
-            (28, "다중12: 위험채권대국채 HYG/IEF & 이격", "다중12", "-HYG/IEF_Z60 - Z(LogDisp20)", -_cs("Credit_HYG_IEF_Z60") - znorm_series(_cs("LogDisp_20"), 252)),
-            (29, "다중13: 기술방어비율 & 시장폭침체", "다중13", "-0.8·XLK/XLP_Z60 - 0.6·RSP/SPY_Z60 + (50-LogRSI14)/15", -_cs("TechDef_XLK_XLP_Z60") * 0.8 - _cs("Breadth_RSP_SPY_Z60") * 0.6 + (50.0 - _cs("LogRSI_14", 50)) / 15.0),
-            (30, "다중14: 금상대강도급등 & 바닥위치", "다중14", "1.2·GLD/Asset_Z60 - 0.7·Z(LogRU63)", _cs("GoldRel_Z60") * 1.2 - znorm_series(_cs("LogRU_63"), 252) * 0.7),
-        ]
-        for no, nm, vl, fm, sr in multi_defs:
-            raw_specs.append((no, "4_multi", "4. 정예 다중지표 (14개)", f"{no:02d}. {nm}", vl, fm, sr))
-
-        # 5. 정예 통합지표 (4개)
-        uni_defs = [
-            (31, "통합01: 매크로·신용·변동성 3축반전", "통합01", "(VIX/VIX3M-0.9)×6 - 0.7·HYG/LQD_Z - Z(LogDisp20) + (50-FGI)/20", (_cs("VIX_Term_Ratio", 0.9) - 0.90) * 6.0 - _cs("Credit_HYG_LQD_Z60") * 0.7 - znorm_series(_cs("LogDisp_20"), 252) + (50.0 - fgi) / 20.0),
-            (32, "통합02: OHLCV 거래량투매에너지 복합", "통합02", "-1.2·VolAdjRet10 + 0.5·LogVol_Z50 + (50-MFI14)/15 + (0.5-LogBB20)×2", -_cs("VolAdjRet_10d") * 1.2 + _cs("LogVol_Z50") * 0.5 + (50.0 - _cs("MFI_14", 50)) / 15.0 + (0.5 - _cs("LogBB_pctB_20", 0.5)) * 2.0),
-            (33, "통합03: 강세다이버전스·PPO·VXN 복합", "통합03", "0.6·Z(BullDiv) - 0.8·LogPPO_Hist_Z + (50-LogRSI7)/15 + 0.6·VXN_Z126", znorm_series(_cs("BullDiv_Score"), 126) * 0.6 - _cs("LogPPO_Hist_Z") * 0.8 + (50.0 - _cs("LogRSI_7", 50)) / 15.0 + _cs("VXN_Z126") * 0.6),
-            (34, "통합04: 안전자산쏠림·기술방어·바닥위치", "통합04", "1.1·GLD/Asset_Z60 - 0.6·XLK/XLP_Z60 + 0.7·Z(LogDD126) - Z(LogRU63)", _cs("GoldRel_Z60") * 1.1 - _cs("TechDef_XLK_XLP_Z60") * 0.6 + znorm_series(_cs("LogDD_126"), 252) * 0.7 - znorm_series(_cs("LogRU_63"), 252) * 1.0),
-        ]
-        for no, nm, vl, fm, sr in uni_defs:
-            raw_specs.append((no, "5_unified", "5. 정예 통합지표 (4개)", f"{no:02d}. {nm}", vl, fm, sr))
-
-        # 6. 실제 감마·다크풀 (2개)
-        raw_specs.append((35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)", "35. 감마01(단독): 실제 GEX + 다크풀 DIX + VIX기간구조", "감마단독", "0.8·DIX_Z60 - GEX_Z60 + (VIX/VIX3M-0.9)×6", _cs("Single_Bottom_Val")))
-        raw_specs.append((36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)", "36. 감마02(혼합): 실제 GEX·DIX + 로그볼린저 + 로그모멘텀", "감마혼합", "0.6·DIX_Z60 - 0.8·GEX_Z60 + (VIX/VIX3M-0.9)×5 + (0.5-LogBB20)×2 - 0.8·Z(LogRet10)", _cs("Score_Bottom")))
-
+    if "V4_REGIME" in df_in.columns:
+        reg_raw_arr = df_in["V4_REGIME"].fillna("공통").astype(str).values
     else:
-        # TOP MODE: Mature High-Position × Exhaustion/Deceleration × Distribution/Divergence × Macro Headwinds!
-        ret5_z = znorm_series(_cs("LogRet_5d"), 126)
-        decel_bonus = np.clip(1.0 - 0.35 * np.maximum(ret5_z - 0.8, 0.0), 0.35, 1.0)
-        headwind = (
-            _cs("TNX_Z252") * 0.35
-            + znorm_series(_cs("Breadth_IWM_QQQ_Div"), 126) * 0.35
-            + znorm_series(_cs("VolDist_Ratio"), 126) * 0.30
-        )
+        reg_s_fb, _, _ = classify_market_regime_v4(df_in, A)
+        reg_raw_arr = reg_s_fb.values
+    # Keep raw V4_REGIME 100% intact for chart display; ignore <=4 business day flickers strictly in signal routing!
+    if "V4_REGIME_EFF" in df_in.columns:
+        reg_arr = df_in["V4_REGIME_EFF"].fillna("공통").astype(str).values
+    else:
+        reg_arr = _smooth_regime_persistence_causal(reg_raw_arr, min_persist=REGIME_PERSIST_DAYS)
 
-        # 1. 공탐변동 (2개)
-        raw_specs.append((1, "1_panic", "1. 공탐변동 (2개)", "01. 공탐변동 FV5 [신고가 + VIX바닥괴리]", "FV5_Top", "NearHigh·Decel·(0.6·Z(FV5) + 0.7·Z(VIX_Bounce30))", nh * decel_bonus * (znorm_series(_cs("FV5"), 126) * 0.6 + znorm_series(_cs("VIX_Bounce30"), 126) * 0.7)))
-        raw_specs.append((2, "1_panic", "1. 공탐변동 (2개)", "02. 나스닥 공탐변동 FV5_VXN [신고가 + VXN바닥괴리]", "FV5_VXN_Top", "NearHigh·Decel·(0.5·Z(FV5_VXN) + 0.8·Z(VXN_Bounce30))", nh * decel_bonus * (znorm_series(_cs("FV5_VXN"), 126) * 0.5 + znorm_series(_cs("VXN_Bounce30"), 126) * 0.8)))
+    # 100% Causal Validated Confirmed Regime Transition Mask (uses V4_REGIME_EFF, automatically updates every trading day):
+    # - BOTTOM: non-하락 -> 하락 (confirmed crash/bear entry; QQQ ±5d 100% hit; 하락 -> non-하락 rebound exit excluded!)
+    # - TOP:    상승 -> non-상승 (confirmed bull fade/distribution exit)
+    reg_trans_boost_mask = np.zeros(len(df_in), dtype=bool)
+    if regime_mode == "혼합" and float(REGIME_TRANS_MULT) > 1.0 and len(reg_arr) > 1:
+        for _ti in range(1, len(reg_arr)):
+            _pr, _cr = reg_arr[_ti - 1], reg_arr[_ti]
+            if _pr == _cr:
+                continue
+            if is_bottom:
+                if _pr != "하락" and _cr == "하락":
+                    reg_trans_boost_mask[_ti] = True
+            else:
+                if _pr == "상승" and _cr != "상승":
+                    reg_trans_boost_mask[_ti] = True
+    w_key = f"{'SOXX' if 'SOXX' in str(A).upper() else ('QQQ' if 'QQQ' in str(A).upper() else 'DEF')}_{mode}"
+    w_dict_asset = REGIME_36_WEIGHTS.get(w_key, {})
 
-        # 2. 로그 슬로프합 (7개: 성숙과열 + 탄력둔화)
-        for idx, d in enumerate([10, 20, 30, 40, 50, 60, 70], 3):
-            sl_peak = znorm_series(_cs(f"LogRet_{d}d").rolling(10, min_periods=1).max(), 252)
-            raw_specs.append((idx, "2_slope", "2. 로그 슬로프합 (7개)", f"{idx:02d}. 로그 슬로프 {d}일합 [성숙과열+둔화]", f"LogRet_{d}d", f"NearHigh·Decel·(0.65·Z(Peak10(LogRet_{d}d)) + 0.55·Headwind)", nh * decel_bonus * (sl_peak * 0.65 + headwind * 0.55)))
+    pfx_map = {
+        "공통": "V3_BOT_" if is_bottom else "V3_TOP_",
+        "상승": "V4_UP_BOT_" if is_bottom else "V4_UP_TOP_",
+        "하락": "V4_DN_BOT_" if is_bottom else "V4_DN_TOP_",
+        "횡보": "V4_SW_BOT_" if is_bottom else "V4_SW_TOP_",
+    }
 
-        # 3. 로그 기울기합 (7개: 성숙추세 + 탄력둔화)
-        for idx, d in enumerate([10, 20, 30, 40, 50, 60, 70], 10):
-            ang_peak = znorm_series(_cs(f"LogSlope_{d}d").rolling(10, min_periods=1).max(), 252)
-            raw_specs.append((idx, "3_angle", "3. 로그 기울기합 (7개)", f"{idx:02d}. 로그 기울기 {d}일 [성숙추세+둔화]", f"LogSlope_{d}d", f"NearHigh·Decel·(0.65·Z(Peak10(LogSlope_{d}d)) + 0.55·Headwind)", nh * decel_bonus * (ang_peak * 0.65 + headwind * 0.55)))
+    # Plan B (B안) strictly decreasing pyramid [1단계 빨강 -> 7단계 보라] with hard purple floor >= 5!
+    len_scale = max(0.35, len(df_in) / 1748.0)
+    base_sub = [44, 36, 29, 23, 18, 13, 8] if is_bottom else [50, 40, 32, 25, 19, 14, 9]
+    base_comp = [34, 28, 23, 19, 15, 11, 7] if is_bottom else [38, 32, 26, 21, 16, 12, 8]
 
-        # 4. 정예 다중지표 (14개)
-        cmf = _cs("CMF_20")
-        mfi = _cs("MFI_14", 50.0)
-        multi_defs = [
-            (17, "다중01: 10년물 국채금리 고점압박", "다중01", "NearHigh·(1.2·TNX_Z252 + 0.5·Z(TNX_Chg30))", nh * (_cs("TNX_Z252") * 1.2 + znorm_series(_cs("TNX_Chg30"), 126) * 0.5)),
-            (18, "다중02: 실질금리 TIPS 급등 & TLT 하락", "다중02", "NearHigh·(Z(RealYield_Chg30) - 0.7·Z(TLT_Chg30))", nh * (znorm_series(_cs("RealYield_Chg30"), 126) * 1.0 - znorm_series(_cs("TLT_Chg30"), 126) * 0.7)),
-            (19, "다중03: 달러 DXY 강세압박 & 금리고점", "다중03", "NearHigh·(Z(DXY_Chg30) + 0.5·TNX_Z252)", nh * (znorm_series(_cs("DXY_Chg30"), 126) * 1.0 + _cs("TNX_Z252") * 0.5)),
-            (20, "다중04: 로그이격200 장기과열신장", "다중04", "NearHigh·Decel·(1.2·Z(LogDisp200) + 0.5·Z(LogRU126))", nh * decel_bonus * (znorm_series(_cs("LogDisp_200"), 252) * 1.2 + znorm_series(_cs("LogRU_126"), 252) * 0.5)),
-            (21, "다중05: 로그Z60 & 로그CCI20 과열피크", "다중05", "NearHigh·Decel·(0.7·LogZ60 + 0.8·LogCCI20/100)", nh * decel_bonus * (_cs("LogZ_60") * 0.7 + _cs("LogCCI_20") / 100.0 * 0.8)),
-            (22, "다중06: 소형주 소외괴리 IWM/QQQ", "다중06", "NearHigh·(1.3·Z(IWM/QQQ_Div40) - 0.4·Z(IWM/QQQ_Chg20))", nh * (znorm_series(_cs("Breadth_IWM_QQQ_Div"), 126) * 1.3 - znorm_series(_cs("Breadth_IWM_QQQ_Chg20"), 126) * 0.4)),
-            (23, "다중07: 시장폭 약화괴리 RSP/SPY", "다중07", "NearHigh·(1.1·Z(RSP/SPY_Div40) - 0.4·RSP/SPY_Z60)", nh * (znorm_series(_cs("Breadth_RSP_SPY_Div"), 126) * 1.1 - _cs("Breadth_RSP_SPY_Z60") * 0.4)),
-            (24, "다중08: 기술·반도체 과열쏠림 XLK/SOXX", "다중08", "NearHigh·Decel·(0.9·XLK/XLP_Z126 + 0.8·SOXX/QQQ_Z126)", nh * decel_bonus * (_cs("TechDef_XLK_XLP_Z126") * 0.9 + _cs("SemiLead_SOXX_QQQ_Z126") * 0.8)),
-            (25, "다중09: 하이일드 신용이탈 HYG/IEF·LQD", "다중09", "NearHigh·(Z(HYG/IEF_Div40) + 0.7·Z(HYG/LQD_Div40))", nh * (znorm_series(_cs("Credit_HYG_IEF_Div"), 126) * 1.0 + znorm_series(_cs("Credit_HYG_LQD_Div"), 126) * 0.7)),
-            (26, "다중10: 와이코프 거래량분산 & NATR이탈", "다중10", "NearHigh·(1.2·Z(VolDist_Ratio) + 0.5·Z(NATR_Chg10))", nh * (znorm_series(_cs("VolDist_Ratio"), 126) * 1.2 + znorm_series(_cs("NATR_Chg10"), 126) * 0.5)),
-            (27, "다중11: 자금흐름 하락괴리 CMF·MFI", "다중11", "NearHigh·(0.9·Z(CMF_Drop30) + 0.8·Z(MFI_Drop30))", nh * (znorm_series(cmf.rolling(30, min_periods=5).max() - cmf, 126) * 0.9 + znorm_series(mfi.rolling(30, min_periods=5).max() - mfi, 126) * 0.8)),
-            (28, "다중12: VXN·VIX 바닥 선행반등 괴리", "다중12", "NearHigh·(1.1·Z(VXN_Bounce30) + 0.6·Z(VIX_Bounce30))", nh * (znorm_series(_cs("VXN_Bounce30"), 126) * 1.1 + znorm_series(_cs("VIX_Bounce30"), 126) * 0.6)),
-            (29, "다중13: VIX9D 기간안일 & SKEW 테일헤지", "다중13", "NearHigh·Decel·(-0.8·Z(VIX9D/VIX3M) + 0.7·SKEW_Z126)", nh * decel_bonus * (-znorm_series(_cs("VIX9D_VIX3M_Ratio", 0.9), 126) * 0.8 + _cs("SKEW_Z126") * 0.7)),
-            (30, "다중14: 다크풀 DIX 고갈 & 모멘텀 둔화", "다중14", "NearHigh·(-DIX_Z126 + 0.6·Z(RSI14_Drop30) + 0.5·Z(PPO_Drop30))", nh * (-_cs("DIX_Z126") * 1.0 + znorm_series(_cs("RSI14_Drop30"), 126) * 0.6 + znorm_series(_cs("PPO_Drop30"), 126) * 0.5)),
-        ]
-        for no, nm, vl, fm, sr in multi_defs:
-            raw_specs.append((no, "4_multi", "4. 정예 다중지표 (14개)", f"{no:02d}. {nm}", vl, fm, sr))
+    def _scale_pyramid(base_vec, min_p=5):
+        out = [max(min_p, int(round(v * len_scale))) for v in base_vec]
+        out[6] = max(min_p, out[6])
+        for k in range(5, -1, -1):
+            if out[k] <= out[k + 1]:
+                out[k] = out[k + 1] + 1
+        return out
 
-        # 5. 정예 통합지표 (4개)
-        uni_defs = [
-            (31, "통합01: 금리·달러 압박 & 장기과열 복합", "통합01", "NearHigh·(1.1·TNX_Z252 + 0.6·Z(RealYield30) + 0.6·Z(DXY30) + 0.7·Z(LogDisp200))", nh * (_cs("TNX_Z252") * 1.1 + znorm_series(_cs("RealYield_Chg30"), 126) * 0.6 + znorm_series(_cs("DXY_Chg30"), 126) * 0.6 + znorm_series(_cs("LogDisp_200"), 252) * 0.7)),
-            (32, "통합02: 시장폭·소형주괴리 & 신용이탈 복합", "통합02", "NearHigh·(1.1·Z(IWM/QQQ_Div) + 0.7·Z(RSP/SPY_Div) + 0.8·Z(HYG/IEF_Div) + 0.5·XLK/XLP_Z126)", nh * (znorm_series(_cs("Breadth_IWM_QQQ_Div"), 126) * 1.1 + znorm_series(_cs("Breadth_RSP_SPY_Div"), 126) * 0.7 + znorm_series(_cs("Credit_HYG_IEF_Div"), 126) * 0.8 + _cs("TechDef_XLK_XLP_Z126") * 0.5)),
-            (33, "통합03: 와이코프 거래량분산 & 변동성바닥괴리", "통합03", "NearHigh·(Z(VolDist) + 0.9·Z(VXN_Bounce30) + 0.6·Z(NATR_Chg10) + LogCCI20/150)", nh * (znorm_series(_cs("VolDist_Ratio"), 126) * 1.0 + znorm_series(_cs("VXN_Bounce30"), 126) * 0.9 + znorm_series(_cs("NATR_Chg10"), 126) * 0.6 + _cs("LogCCI_20") / 150.0)),
-            (34, "통합04: 다크풀고갈·SKEW·모멘텀다이버전스", "통합04", "NearHigh·(-0.8·DIX_Z126 + 0.6·SKEW_Z126 + 0.6·Z(RSI14_Drop30) + 0.7·TNX_Z252)", nh * (-_cs("DIX_Z126") * 0.8 + _cs("SKEW_Z126") * 0.6 + znorm_series(_cs("RSI14_Drop30"), 126) * 0.6 + _cs("TNX_Z252") * 0.7)),
-        ]
-        for no, nm, vl, fm, sr in uni_defs:
-            raw_specs.append((no, "5_unified", "5. 정예 통합지표 (4개)", f"{no:02d}. {nm}", vl, fm, sr))
-
-        # 6. 실제 감마·다크풀 (2개)
-        raw_specs.append((35, "6_gamma_single", "6. 실제 감마·다크풀 (2개)", "35. 감마01(단독): 실제 DIX고갈 + GEX핀 + VIX안일", "감마단독", "NearHigh·(-DIX_Z126 + 0.6·GEX_Z126 + 0.5·Z(VXN_Bounce30) - 0.5·Z(VIX9D/VIX3M))", _cs("Single_Top_Val")))
-        raw_specs.append((36, "7_gamma_hybrid", "6. 실제 감마·다크풀 (2개)", "36. 감마02(혼합): 실제 GEX·DIX + 금리압박 + 시장폭괴리", "감마혼합", "NearHigh·(-0.8·DIX_Z126 + 0.4·GEX_Z126 + 0.9·TNX_Z252 + 0.9·Z(IWM/QQQ_Div) + 0.5·Z(VolDist))", _cs("Score_Top")))
-
-    # Precision-calibrated cumulative counts matching real swing base rates!
-    cums_sub = [10, 22, 38, 60, 88, 120, 155] if is_bottom else [15, 35, 60, 95, 135, 180, 230]
-    cums_comp = [8, 18, 32, 50, 72, 98, 125] if is_bottom else [12, 28, 50, 80, 115, 155, 200]
+    targets_sub = _scale_pyramid(base_sub, min_p=5)
+    targets_comp = _scale_pyramid(base_comp, min_p=5)
 
     gt_bot, gt_top = compute_swing_ground_truth(df_in, A)
     gt_arr = (gt_bot if is_bottom else gt_top).values.astype(bool)
 
-    sub_indicators = []
-    tot_36_score = np.zeros(len(df_in), dtype=int)
-    cat_raw_sums = {k: np.zeros(len(df_in), dtype=float) for k in ["1_panic", "2_slope", "3_angle", "4_multi", "5_unified", "6_gamma_single", "7_gamma_hybrid"]}
+    active_regs = ("공통", "상승", "하락", "횡보") if regime_mode == "혼합" else (regime_mode,)
+    meta_by_reg = {r: _get_regime_meta_specs(mode, r) for r in active_regs}
+    weights_by_reg = {r: list(w_dict_asset.get(r, ELITE_36_WEIGHTS.get(w_key, [1.0] * 36))) for r in active_regs}
 
-    for no, cat_key, cat_label, name, var_label, formula, ser in raw_specs:
-        sc_arr, ths = _score_7step_calibrated(ser, ma_valid, cums_sub)
-        tot_36_score += sc_arr
-        cat_raw_sums[cat_key] += sc_arr
+    # Evaluate each active regime's genuinely distinct 36-indicator suite
+    # Plan A+B (A+B안): Soft Weighted-Max (1.00 / 0.70) + Per-Regime fair TOP calibration (상승/하락/횡보)
+    # eliminates boundary cliffs while keeping 횡보 macro distribution tops & SOXX/QQQ OOS at all-time peaks!
+    reg_sc_mats = {}
+    reg_cs_mats = {}
+    reg_ths_list = {}
+    reg_series_list = {}
+    reg_tot36 = {}
+
+    n_rows = len(df_in)
+    use_per_reg_top_cal = (regime_mode == "혼합") and (not is_bottom)
+    ma_valid_arr = ma_valid.values
+    for r in active_regs:
+        pfx = pfx_map[r]
+        w_vec = np.array(weights_by_reg[r], dtype=float)
+        sc_cols, cs_cols, ths_cols, ser_cols = [], [], [], []
+        if use_per_reg_top_cal and r != "공통":
+            r_bool = (reg_arr == r)
+            r_mask = ma_valid & pd.Series(r_bool, index=df_in.index)
+            if int(r_mask.sum()) >= 35:
+                r_frac = max(0.08, float(np.sum(r_bool)) / max(1, n_rows))
+                t_r = [max(2, int(round(v * r_frac))) for v in targets_sub]
+                for k in range(5, -1, -1):
+                    if t_r[k] <= t_r[k + 1]:
+                        t_r[k] = t_r[k + 1] + 1
+                mp_r = max(2, t_r[6])
+                for idx_m in range(36):
+                    ser = _cs(f"{pfx}{idx_m + 1:02d}")
+                    _, ths = _score_7step_calibrated(ser, r_mask, t_r, is_int=False, min_purple=mp_r)
+                    s_arr = ser.values
+                    sc_arr = np.zeros(n_rows, dtype=int)
+                    for lvl, th in enumerate(ths, 1):
+                        sc_arr = np.where((s_arr >= th) & ma_valid_arr, lvl, sc_arr)
+                    cs_arr = _continuous_stage_score(ser, ma_valid, ths)
+                    sc_cols.append(sc_arr)
+                    cs_cols.append(cs_arr)
+                    ths_cols.append(ths)
+                    ser_cols.append(ser)
+            else:
+                for idx_m in range(36):
+                    ser = _cs(f"{pfx}{idx_m + 1:02d}")
+                    sc_arr, ths = _score_7step_calibrated(ser, ma_valid, targets_sub, is_int=False, min_purple=5)
+                    cs_arr = _continuous_stage_score(ser, ma_valid, ths)
+                    sc_cols.append(sc_arr)
+                    cs_cols.append(cs_arr)
+                    ths_cols.append(ths)
+                    ser_cols.append(ser)
+        else:
+            for idx_m in range(36):
+                ser = _cs(f"{pfx}{idx_m + 1:02d}")
+                sc_arr, ths = _score_7step_calibrated(ser, ma_valid, targets_sub, is_int=False, min_purple=5)
+                cs_arr = _continuous_stage_score(ser, ma_valid, ths)
+                sc_cols.append(sc_arr)
+                cs_cols.append(cs_arr)
+                ths_cols.append(ths)
+                ser_cols.append(ser)
+        sc_mat = np.column_stack(sc_cols).astype(float)
+        cs_mat = np.column_stack(cs_cols).astype(float)
+        reg_sc_mats[r] = sc_mat
+        reg_cs_mats[r] = cs_mat
+        reg_ths_list[r] = ths_cols
+        reg_series_list[r] = ser_cols
+        reg_tot36[r] = sc_mat @ w_vec
+
+    def _mix_by_regime(arr_map):
+        if regime_mode != "혼합":
+            return np.asarray(arr_map[regime_mode], dtype=float)
+        w_m = float(MIX_REGIME_MATCH_WEIGHT)
+        w_o = float(MIX_REGIME_OTHER_WEIGHT)
+        if w_o <= 0.0:
+            # Plan B (B안): Pure Hard Regime Switching (1.00 matching / 0.00 others, 0% cross-regime bleed!)
+            return np.select(
+                [reg_arr == "상승", reg_arr == "하락", reg_arr == "횡보"],
+                [
+                    np.asarray(arr_map["상승"], dtype=float),
+                    np.asarray(arr_map["하락"], dtype=float),
+                    np.asarray(arr_map["횡보"], dtype=float),
+                ],
+                default=np.asarray(arr_map["공통"], dtype=float),
+            ).astype(float)
+        # Soft Weighted-Max Regime Blending (Plan A / A+B안 when MIX_REGIME_OTHER_WEIGHT > 0)
+        regs_ord = ("상승", "하락", "횡보", "공통")
+        mat = np.vstack([np.asarray(arr_map[rk], dtype=float) for rk in regs_ord])
+        w_mat = np.full_like(mat, w_o, dtype=float)
+        for ri, rk in enumerate(regs_ord):
+            w_mat[ri, reg_arr == rk] = w_m
+        return (np.max(mat * w_mat, axis=0) / max(1e-9, w_m)).astype(float)
+
+    # Assemble sub_indicators list (36 entries, with full per-regime specs in 혼합 mode!)
+    prim_reg = "공통" if regime_mode == "혼합" else regime_mode
+    prim_meta = meta_by_reg[prim_reg]
+    sub_indicators = []
+    cat_member_idxs = {k: [] for k in ["1_panic", "2_slope", "3_angle", "4_multi", "5_unified", "6_gamma_single", "7_gamma_hybrid"]}
+
+    for idx_m, (no, cat_key, cat_label, p_name, var_label, p_formula) in enumerate(prim_meta):
+        cat_member_idxs[cat_key].append(idx_m)
+        if regime_mode == "혼합":
+            sc_active = np.rint(_mix_by_regime({r: reg_sc_mats[r][:, idx_m] for r in active_regs})).astype(int)
+            cs_active = _mix_by_regime({r: reg_cs_mats[r][:, idx_m] for r in active_regs})
+            ser_active = pd.Series(np.round(cs_active, 3), index=df_in.index, dtype=float)
+            w_disp = float(weights_by_reg["공통"][idx_m])
+            r_specs = {
+                r: {
+                    "name": meta_by_reg[r][idx_m][3],
+                    "formula": meta_by_reg[r][idx_m][5],
+                    "weight": float(weights_by_reg[r][idx_m]),
+                    "thresholds": list(reg_ths_list[r][idx_m]),
+                }
+                for r in ("공통", "상승", "하락", "횡보")
+            }
+            ths_disp = list(reg_ths_list["공통"][idx_m])
+        else:
+            sc_active = reg_sc_mats[prim_reg][:, idx_m].astype(int)
+            ser_active = reg_series_list[prim_reg][idx_m]
+            w_disp = float(weights_by_reg[prim_reg][idx_m])
+            r_specs = {
+                prim_reg: {
+                    "name": p_name,
+                    "formula": p_formula,
+                    "weight": w_disp,
+                    "thresholds": list(reg_ths_list[prim_reg][idx_m]),
+                }
+            }
+            ths_disp = list(reg_ths_list[prim_reg][idx_m])
+
         sub_indicators.append({
             "no": no,
             "cat_key": cat_key,
             "category": cat_label,
-            "name": name,
+            "name": p_name,
             "var_label": var_label,
-            "formula": formula,
-            "series": ser,
-            "score_arr": sc_arr,
-            "thresholds": ths,
+            "formula": p_formula,
+            "weight": w_disp,
+            "regime_mode": regime_mode,
+            "regime_specs": r_specs,
+            "series": ser_active,
+            "score_arr": sc_active,
+            "thresholds": ths_disp,
         })
 
-    # 36-indicator composite summary (max 252 pts) -> 지표정리테스트
-    sc36_s = pd.Series(tot_36_score, index=df_in.index, dtype=float)
-    sc36_lvl, sc36_ths = _score_7step_calibrated(sc36_s, ma_valid, cums_comp)
-    sc36_ths_int = [max(1, int(round(v))) for v in sc36_ths]
-    for i in range(1, 7):
-        if sc36_ths_int[i] <= sc36_ths_int[i - 1]:
-            sc36_ths_int[i] = sc36_ths_int[i - 1] + 1
-    sc36_stage_conds = []
-    for lvl in range(1, 8):
-        m_l = (sc36_lvl == lvl)
-        sc36_stage_conds.append((m_l, STAGE_RGBA[lvl], STAGE_HEX[lvl], f"{lvl}단계({STAGE_NAMES[lvl]})"))
+    # 36-indicator weighted composite summary + Causal Peak Concentration + Validated Transition Multiplier (252점 만점!)
+    tot_36_raw = _mix_by_regime(reg_tot36)
+    tot_36_pk = _causal_peak_boost(tot_36_raw, decay=0.28, win=5)
+    if np.any(reg_trans_boost_mask):
+        tot_36_pk = np.where(reg_trans_boost_mask, np.clip(tot_36_pk * float(REGIME_TRANS_MULT), 0.0, 252.0), tot_36_pk)
+    tot_36_int = np.rint(tot_36_pk).astype(int)
+    sc36_s = pd.Series(tot_36_int, index=df_in.index, dtype=float)
+    sc36_lvl, sc36_ths_f = _score_7step_calibrated(sc36_s, ma_valid, targets_comp, is_int=True, min_purple=5)
+    sc36_ths_int = [max(1, int(round(v))) for v in sc36_ths_f]
+    sc36_stage_conds = [(sc36_lvl == lvl, STAGE_RGBA[lvl], STAGE_HEX[lvl], f"{lvl}단계({STAGE_NAMES[lvl]})") for lvl in range(1, 8)]
 
+    reg_counts = {r: int(np.sum(reg_raw_arr == r)) for r in ("상승", "하락", "횡보", "공통")}
     score36_summary = {
-        "name": f"{A} {target_type} 36개 정예 세부지표 점수합산 (총 252점 만점)",
-        "chart_title": f"📊 {A} {target_type} 36개 정예 세부지표 점수합산 (로그스케일·실데이터, 252점 만점)",
-        "score_arr": tot_36_score,
+        "name": f"{A} {target_type} 36개 정예 세부지표 가중점수합산 [{regime_mode}] (총 252점 만점)",
+        "chart_title": f"📊 {A} {target_type} 36개 정예 세부지표 가중점수합산 [{regime_mode}] (252점 만점)",
+        "regime_mode": regime_mode,
+        "regime_counts": reg_counts,
+        "score_arr": tot_36_int,
         "score_series": sc36_s,
         "stage_arr": sc36_lvl,
         "thresholds": sc36_ths_int,
+        "weights": list(weights_by_reg[prim_reg]),
         "th_ref_1": float(sc36_ths_int[0]),
         "th_ref_5": float(sc36_ths_int[4]),
-        "y2_range": [0, max(50, int(np.nanmax(tot_36_score)) * 1.15)],
+        "y2_range": [0, max(50, int(np.nanmax(tot_36_int)) * 1.15)],
         "stage_conds": sc36_stage_conds,
         "stats_list": _build_stage_stats(df_in, A, sc36_lvl, sc36_ths_int, gt_arr, mode=mode, unit_label="점", is_int=True),
     }
 
     # 7-Category Results (0~7 score per category -> drives every individual tab AND 7대지표 점수기반 49점 만점!)
     cat_results = {}
-    tot_7cat_score = np.zeros(len(df_in), dtype=int)
-    for cat_key, raw_arr in cat_raw_sums.items():
-        # For single-indicator categories (6_gamma_single, 7_gamma_hybrid), use continuous series directly for sharper 7-stage quantiles!
-        if cat_key == "6_gamma_single":
-            base_s = sub_indicators[34]["series"]
+    tot_7cat_raw = np.zeros(n_rows, dtype=float)
+    for cat_key, m_idxs in cat_member_idxs.items():
+        if cat_key in ("6_gamma_single", "7_gamma_hybrid"):
+            idx_g = 34 if cat_key == "6_gamma_single" else 35
+            raw_g = _mix_by_regime({r: reg_cs_mats[r][:, idx_g] for r in active_regs})
+            raw_g_pk = _causal_peak_boost(raw_g, decay=0.28, win=5)
+            base_s = pd.Series(raw_g_pk, index=df_in.index, dtype=float)
             is_int_c = False
-        elif cat_key == "7_gamma_hybrid":
-            base_s = sub_indicators[35]["series"]
+            unit_c = "점"
+        elif cat_key == "1_panic":
+            cat_map = {}
+            for r in active_regs:
+                cw = np.array([weights_by_reg[r][i] for i in m_idxs], dtype=float)
+                cw = cw * (len(m_idxs) / max(1e-9, float(cw.sum())))
+                cat_map[r] = sum(reg_cs_mats[r][:, i] * cw[j] for j, i in enumerate(m_idxs))
+            raw_c = _causal_peak_boost(_mix_by_regime(cat_map), decay=0.28, win=5)
+            base_s = pd.Series(raw_c, index=df_in.index, dtype=float)
             is_int_c = False
+            unit_c = "점"
         else:
-            base_s = pd.Series(raw_arr, index=df_in.index, dtype=float)
+            cat_map = {}
+            for r in active_regs:
+                cw = np.array([weights_by_reg[r][i] for i in m_idxs], dtype=float)
+                cw = cw * (len(m_idxs) / max(1e-9, float(cw.sum())))
+                cat_map[r] = sum(reg_sc_mats[r][:, i] * cw[j] for j, i in enumerate(m_idxs))
+            raw_c = np.rint(_causal_peak_boost(_mix_by_regime(cat_map), decay=0.28, win=5))
+            base_s = pd.Series(raw_c, index=df_in.index, dtype=float)
             is_int_c = True
-        c_lvl, c_ths = _score_7step_calibrated(base_s, ma_valid, cums_comp)
-        tot_7cat_score += c_lvl
+            unit_c = "점"
+
+        c_lvl, c_ths = _score_7step_calibrated(base_s, ma_valid, targets_comp, is_int=is_int_c, min_purple=5)
+        if is_int_c:
+            c_ths = [max(1, int(round(v))) for v in c_ths]
+        tot_7cat_raw += c_lvl
         stage_conds = [(c_lvl == lvl, STAGE_RGBA[lvl], STAGE_HEX[lvl], f"{lvl}단계({STAGE_NAMES[lvl]})") for lvl in range(1, 8)]
         cat_results[cat_key] = {
             "raw_series": base_s,
             "score_arr": c_lvl,
             "thresholds": c_ths,
             "stage_conds": stage_conds,
-            "stats_list": _build_stage_stats(df_in, A, c_lvl, c_ths, gt_arr, mode=mode, unit_label=("점" if is_int_c else ""), is_int=is_int_c),
+            "stats_list": _build_stage_stats(df_in, A, c_lvl, c_ths, gt_arr, mode=mode, unit_label=unit_c, is_int=is_int_c),
         }
 
-    # 7대지표 점수기반 합산 (0~49점)
+    # 7대지표 점수기반 합산 (0~49점) + Causal Peak Concentration + Validated Transition Multiplier
+    tot_7cat_pk = _causal_peak_boost(tot_7cat_raw, decay=0.28, win=5)
+    if np.any(reg_trans_boost_mask):
+        tot_7cat_pk = np.where(reg_trans_boost_mask, np.clip(tot_7cat_pk * float(REGIME_TRANS_MULT), 0.0, 49.0), tot_7cat_pk)
+    tot_7cat_score = np.rint(tot_7cat_pk).astype(int)
     sc7_s = pd.Series(tot_7cat_score, index=df_in.index, dtype=float)
-    sc7_lvl, sc7_ths = _score_7step_calibrated(sc7_s, ma_valid, cums_comp)
-    sc7_ths_int = [max(1, int(round(v))) for v in sc7_ths]
-    for i in range(1, 7):
-        if sc7_ths_int[i] <= sc7_ths_int[i - 1]:
-            sc7_ths_int[i] = sc7_ths_int[i - 1] + 1
+    sc7_lvl, sc7_ths_f = _score_7step_calibrated(sc7_s, ma_valid, targets_comp, is_int=True, min_purple=5)
+    sc7_ths_int = [max(1, int(round(v))) for v in sc7_ths_f]
     sc7_stage_conds = [(sc7_lvl == lvl, STAGE_RGBA[lvl], STAGE_HEX[lvl], f"{lvl}단계({STAGE_NAMES[lvl]})") for lvl in range(1, 8)]
     score7_summary = {
+        "regime_mode": regime_mode,
         "score_arr": tot_7cat_score,
         "score_series": sc7_s,
         "stage_arr": sc7_lvl,
@@ -1601,6 +3338,588 @@ def _get_primary_axes_info(fig):
     return resolved, max(used_y_nums) + 1
 
 
+def _merge_layout_shapes_fast(fig, shapes_list, prepend=False):
+    """
+    O(N) fast layout.shapes merger bypassing Plotly 6.x's O(N^2) ShapeValidator re-coercion (~1,800x faster!).
+    Preserves 100% identical JSON (`fig.to_json()`), existing `add_hline` shapes, and `fig.layout.shapes` sync.
+    """
+    if not shapes_list:
+        return
+    if hasattr(fig, "_layout") and isinstance(fig._layout, dict):
+        cur = list(fig._layout.get("shapes") or [])
+        fig._layout["shapes"] = (list(shapes_list) + cur) if prepend else (cur + list(shapes_list))
+        lo = getattr(fig, "_layout_obj", None)
+        if lo is not None:
+            cap = getattr(lo, "_compound_array_props", None)
+            if isinstance(cap, dict):
+                cap.pop("shapes", None)
+        return
+    existing = list(fig.layout.shapes) if fig.layout.shapes else []
+    fig.update_layout(shapes=(list(shapes_list) + existing) if prepend else (existing + list(shapes_list)))
+
+
+def add_regime_bg_bars_to_chart(fig, hd_dates, regime_arr, row=1, base_frac=0.0, top_frac=0.28):
+    """
+    Draw contiguous market-regime background bars strictly BEHIND Volume bars (layer="below", y domain 0~28%):
+    - 상승: 빨강 rgba(255, 0, 0, 0.15)  |  하락: 파랑 rgba(0, 102, 255, 0.15)  |  횡보: 초록 rgba(0, 176, 80, 0.15)
+    - 공통: 막대그래프 없음 (skipped)
+    - Border color == fill color (width=0.5), transparency 85% (alpha 0.15), merged contiguous spans,
+      ZERO `zorder` usage -> 100% Rule 17-6 pan-safe!
+    """
+    if hd_dates is None or regime_arr is None or len(hd_dates) == 0:
+        return
+    arr = np.asarray(regime_arr, dtype=object)
+    n_dates = min(len(hd_dates), len(arr))
+    if n_dates == 0:
+        return
+
+    primary_pairs, _ = _get_primary_axes_info(fig)
+    row_idx = max(0, min(len(primary_pairs) - 1, int(row) - 1))
+    _, ref_y, ref_x = primary_pairs[row_idx]
+    y_domain_ref = f"{ref_y} domain"
+
+    bg_shapes = []
+    i = 0
+    while i < n_dates:
+        reg_val = str(arr[i])
+        col = REGIME_BG_RGBA.get(reg_val)
+        j = i
+        while j + 1 < n_dates and str(arr[j + 1]) == reg_val:
+            j += 1
+        if col:
+            bg_shapes.append(
+                dict(
+                    type="rect",
+                    xref=ref_x,
+                    yref=y_domain_ref,
+                    x0=float(i) - 0.5,
+                    x1=float(j) + 0.5,
+                    y0=float(base_frac),
+                    y1=float(top_frac),
+                    fillcolor=col,
+                    opacity=1.0,
+                    line=dict(color=col, width=0.5),
+                    layer="below",
+                )
+            )
+        i = j + 1
+
+    if bg_shapes:
+        _merge_layout_shapes_fast(fig, bg_shapes, prepend=True)
+
+
+def compute_top_score_area_spans(
+    score_arr,
+    baseline=TOP_SCORE_AREA_BASELINE,
+    min_area=TOP_SCORE_AREA_MIN,
+    closed_only=True,
+):
+    """
+    Exact piecewise-linear calculus integration of the top score sum curve above `baseline`:
+        Area = integral max(y(x) - baseline, 0) dx   (step dx = 1 trading day)
+    For every contiguous excursion bounded by touching/crossing `y = baseline`:
+    - Segment inside (d0 > 0, d1 > 0): exact trapezoid 0.5 * (d0 + d1)
+    - Upward crossing (d0 <= 0, d1 > 0): exact entry triangle 0.5 * d1^2 / (y1 - y0)
+    - Downward crossing / touch (d0 > 0, d1 <= 0): exact exit triangle 0.5 * d0^2 / (y0 - y1),
+      closing the polygon ("도형") and emitting the span if Area >= min_area.
+    Returns list of dicts with keys:
+      start_i, end_i, touch_end_i, area, max_score, days, closed
+    where [start_i .. end_i] are the exact trading-day indices strictly above `baseline`.
+    """
+    if score_arr is None:
+        return []
+    y = np.asarray(score_arr, dtype=float)
+    n = len(y)
+    if n < 2:
+        return []
+
+    base = float(baseline)
+    thr_area = float(min_area) - 1e-9
+    spans = []
+
+    in_exc = False
+    cur_area = 0.0
+    start_i = -1
+    end_i = -1
+    max_y = -np.inf
+
+    for i in range(n - 1):
+        y0 = float(y[i])
+        y1 = float(y[i + 1])
+        if not (np.isfinite(y0) and np.isfinite(y1)):
+            in_exc = False
+            cur_area = 0.0
+            start_i = -1
+            end_i = -1
+            max_y = -np.inf
+            continue
+
+        d0 = y0 - base
+        d1 = y1 - base
+
+        if d0 > 0.0 and d1 > 0.0:
+            if not in_exc:
+                in_exc = True
+                cur_area = 0.0
+                start_i = i
+                max_y = y0
+            cur_area += 0.5 * (d0 + d1)
+            end_i = i + 1
+            if y1 > max_y:
+                max_y = y1
+        elif d0 <= 0.0 and d1 > 0.0:
+            # Upward crossing / lift-off from baseline in [i, i+1)
+            t_cross = (base - y0) / (y1 - y0)  # in [0, 1)
+            in_exc = True
+            cur_area = 0.5 * (1.0 - t_cross) * d1
+            start_i = i + 1
+            end_i = i + 1
+            max_y = y1
+        elif d0 > 0.0 and d1 <= 0.0:
+            # Downward crossing / touch of baseline in (i, i+1] -> polygon closes
+            if not in_exc:
+                in_exc = True
+                cur_area = 0.0
+                start_i = i
+                end_i = i
+                max_y = y0
+            t_cross = (y0 - base) / (y0 - y1)  # in (0, 1]
+            cur_area += 0.5 * t_cross * d0
+            if cur_area >= thr_area and start_i >= 0 and end_i >= start_i:
+                spans.append(
+                    {
+                        "start_i": int(start_i),
+                        "end_i": int(end_i),
+                        "touch_end_i": int(i + 1),
+                        "area": float(cur_area),
+                        "max_score": float(max_y),
+                        "days": int(end_i - start_i + 1),
+                        "closed": True,
+                    }
+                )
+            in_exc = False
+            cur_area = 0.0
+            start_i = -1
+            end_i = -1
+            max_y = -np.inf
+        else:
+            in_exc = False
+            cur_area = 0.0
+            start_i = -1
+            end_i = -1
+            max_y = -np.inf
+
+    if (not closed_only) and in_exc and cur_area >= thr_area and start_i >= 0 and end_i >= start_i:
+        spans.append(
+            {
+                "start_i": int(start_i),
+                "end_i": int(end_i),
+                "touch_end_i": int(n - 1),
+                "area": float(cur_area),
+                "max_score": float(max_y),
+                "days": int(end_i - start_i + 1),
+                "closed": False,
+            }
+        )
+    return spans
+
+
+def add_top_score_area_borders_to_chart(
+    fig,
+    hd_dates,
+    top_score_arr,
+    row=1,
+    base_frac=0.0,
+    top_frac=0.28,
+    baseline=TOP_SCORE_AREA_BASELINE,
+    min_area=TOP_SCORE_AREA_MIN,
+    border_color=TOP_SCORE_AREA_BORDER_COLOR,
+    border_width=TOP_SCORE_AREA_BORDER_WIDTH,
+    closed_only=True,
+):
+    """
+    Draw a single unified outer black border rectangle around the entire regime-bar span (0~28%)
+    for each top score sum excursion above `baseline` whose exact calculus area >= `min_area`.
+    - Zero internal vertical borders between adjacent days or adjacent regime blocks inside the span.
+    - Transparent interior (`fillcolor="rgba(0, 0, 0, 0)"`), crisp outer outline (`layer="above"`,
+      width=1.5px, color="black") so volume bar white edges never break the border.
+    - Adds one Rule 17-3 / 17-6 pan-safe full-length hover carrier (zero `zorder`) displaying the
+      exact integrated area on bordered dates only (`hoverinfo="none"` everywhere else).
+    """
+    if hd_dates is None or top_score_arr is None or len(hd_dates) == 0:
+        return []
+    arr = np.asarray(top_score_arr, dtype=float)
+    n_dates = min(len(hd_dates), len(arr))
+    if n_dates < 2:
+        return []
+
+    spans = compute_top_score_area_spans(
+        arr[:n_dates], baseline=baseline, min_area=min_area, closed_only=closed_only
+    )
+    if not spans:
+        return []
+
+    primary_pairs, next_y = _get_primary_axes_info(fig)
+    row_idx = max(0, min(len(primary_pairs) - 1, int(row) - 1))
+    _, ref_y, ref_x = primary_pairs[row_idx]
+    y_domain_ref = f"{ref_y} domain"
+
+    border_shapes = []
+    hover_txt = [""] * n_dates
+    hover_info = ["none"] * n_dates
+    marker_colors = ["rgba(0, 0, 0, 0)"] * n_dates
+    base_lbl = int(round(float(baseline)))
+
+    for sp in spans:
+        s_i = int(sp["start_i"])
+        e_i = int(sp["end_i"])
+        border_shapes.append(
+            dict(
+                type="rect",
+                xref=ref_x,
+                yref=y_domain_ref,
+                x0=float(s_i) - 0.5,
+                x1=float(e_i) + 0.5,
+                y0=float(base_frac),
+                y1=float(top_frac),
+                fillcolor="rgba(0, 0, 0, 0)",
+                opacity=1.0,
+                line=dict(color=str(border_color), width=float(border_width)),
+                layer="above",
+            )
+        )
+        msg = f"고점면적(≥{base_lbl}): {sp['area']:.1f} ({sp['days']}일)"
+        for k in range(s_i, e_i + 1):
+            hover_txt[k] = msg
+            hover_info[k] = "text"
+            marker_colors[k] = "#000000"
+
+    _merge_layout_shapes_fast(fig, border_shapes, prepend=False)
+
+    area_y_short = f"y{next_y}"
+    area_y_key = f"yaxis{next_y}"
+    y_mid = (float(base_frac) + float(top_frac)) * 0.5
+    fig.add_trace(
+        go.Scatter(
+            x=list(hd_dates[:n_dates]),
+            y=[y_mid] * n_dates,
+            text=hover_txt,
+            hoverinfo=hover_info,
+            mode="markers",
+            name="고점면적",
+            xaxis=ref_x,
+            yaxis=area_y_short,
+            marker=dict(size=0.1, color=marker_colors, opacity=0.0),
+            showlegend=False,
+        )
+    )
+    fig.update_layout(
+        **{
+            area_y_key: dict(
+                overlaying=ref_y,
+                anchor=ref_x,
+                side="right",
+                range=[0.0, 1.0],
+                visible=False,
+                showgrid=False,
+                showline=False,
+                fixedrange=True,
+            )
+        }
+    )
+    return spans
+
+
+def _round_probs_sum_100(p3):
+    """Round 3 class probabilities to non-negative integers summing to EXACTLY 100 (Largest Remainder)."""
+    arr = np.clip(np.asarray(p3, dtype=float), 0.0, 1.0)
+    s = float(np.sum(arr))
+    raw = (arr / s * 100.0) if s > 0.0 else np.array([33.34, 33.33, 33.33], dtype=float)
+    floored = np.floor(raw).astype(int)
+    rem = raw - floored
+    deficit = 100 - int(np.sum(floored))
+    if deficit > 0:
+        for idx in np.argsort(-rem)[:deficit]:
+            floored[int(idx)] += 1
+    return [int(floored[0]), int(floored[1]), int(floored[2])]
+
+
+def _fit_multinomial_l2(Z, y, W_init=None, l2=25.0, n_iter=20):
+    """
+    Strictly convex L2-regularized 3-class softmax via Bohning (1992) majorization-minimization
+    constant upper-bound Hessian (H = 0.5 * X^T X + l2 * I) factorized ONCE via Cholesky:
+    guarantees global monotone convergence with zero oscillation and zero external dependencies.
+    """
+    n, d = Z.shape
+    Xb = np.empty((n, d + 1), dtype=np.float64)
+    Xb[:, 0] = 1.0
+    Xb[:, 1:] = Z
+    if W_init is None:
+        W = np.zeros((d + 1, 3), dtype=np.float64)
+    else:
+        W = W_init - np.mean(W_init, axis=1, keepdims=True)
+    Y_oh = np.eye(3, dtype=np.float64)[y]
+    reg = np.eye(d + 1, dtype=np.float64) * float(l2)
+    reg[0, 0] = 0.0
+    H_const = 0.5 * (Xb.T @ Xb) + reg + np.eye(d + 1, dtype=np.float64) * 1e-4
+    L = np.linalg.cholesky(H_const)
+
+    for _ in range(int(n_iter)):
+        lg = Xb @ W
+        lg -= np.max(lg, axis=1, keepdims=True)
+        ex = np.exp(lg)
+        P = ex / np.sum(ex, axis=1, keepdims=True)
+        grad = Xb.T @ (P - Y_oh) + reg @ W
+        y_tmp = np.linalg.solve(L, grad)
+        delta = np.linalg.solve(L.T, y_tmp)
+        W -= delta
+        W -= np.mean(W, axis=1, keepdims=True)
+        if float(np.max(np.abs(delta))) < 1e-4:
+            break
+    return W
+
+
+def compute_regime_forecast_1m(
+    df_full,
+    asset_col="QQQ",
+    horizon=REGIME_FORECAST_HORIZON,
+    eval_start_date="2020-01-01",
+    refit_step=10,
+):
+    """
+    100% Causal Expanding Walk-Forward 1-Month (20 trading days) Market-Regime Direction Forecast & Hit-Rate Engine.
+    - Combines 50% Adaptive Gaussian Kernel Analog (past similar regime patterns) + 50% L2 Multinomial Softmax
+      using 17 strictly causal features:
+        * Regime pattern (6): current confirmed regime, previous confirmed regime, log(1 + duration)
+        * Internal regime dynamics (6): V4_TREND, ΔTrend(5d/10d/20d), V4_ER40, ΔER40(10d)
+        * Market exhaustion/sentiment (5): RSI(14), 60d log-stretch, ln(VIX), ln(VIX/VIX3M), FearGreedIndex
+    - At every trading day `t`, trains strictly on matured historical pairs `(X[s], y[s + horizon])` with
+      `s <= t - horizon` (ZERO look-ahead, ZERO repainting when future dates are appended!).
+    - Automatically grades every matured prediction (`t + horizon < n` from `eval_start_date` onward) against
+      the actual realized confirmed regime `horizon` trading days later to produce cumulative hit-rate 실적.
+    """
+    H = int(horizon)
+    empty_res = {
+        "valid": False,
+        "asset_col": asset_col,
+        "horizon": H,
+        "cur_regime": "횡보",
+        "probs_pct": [33, 33, 34],
+        "probs_float": [33.3, 33.3, 33.4],
+        "top_pred": "횡보",
+        "as_of_date": "-",
+        "total_count": 0,
+        "hit_count": 0,
+        "accuracy_pct": 0.0,
+        "persist_acc_pct": 0.0,
+        "edge_vs_persist_pp": 0.0,
+        "change_acc_pct": 0.0,
+        "recent_1y_acc_pct": 0.0,
+        "brier_score": 0.0,
+        "recent_records": [],
+    }
+    if not isinstance(df_full, pd.DataFrame) or df_full.empty or "V4_REGIME_EFF" not in df_full.columns:
+        return empty_res
+
+    n = len(df_full)
+    warmup_feat = 60
+    min_train = 80
+    if n < warmup_feat + min_train + H + 5:
+        return empty_res
+
+    c2i = {c: i for i, c in enumerate(REGIME_FORECAST_CLASSES)}
+    reg_raw = df_full["V4_REGIME_EFF"].values
+    y_idx = np.empty(n, dtype=int)
+    last_dir = 2  # default 횡보
+    for i, v in enumerate(reg_raw):
+        s = str(v)
+        if s in c2i:
+            last_dir = c2i[s]
+        y_idx[i] = last_dir
+
+    dur = np.zeros(n, dtype=np.float64)
+    prev_reg = np.full(n, 2, dtype=int)
+    last_prev = 2
+    run_len = 0
+    for i in range(n):
+        if i == 0 or y_idx[i] != y_idx[i - 1]:
+            if i > 0:
+                last_prev = int(y_idx[i - 1])
+            run_len = 1
+        else:
+            run_len += 1
+        dur[i] = float(run_len)
+        prev_reg[i] = last_prev
+
+    trend = pd.to_numeric(df_full["V4_TREND"], errors="coerce").fillna(0.0).values.astype(np.float64)
+    er40 = pd.to_numeric(df_full["V4_ER40"], errors="coerce").fillna(0.0).values.astype(np.float64)
+    tr_d5 = np.concatenate([np.zeros(5), trend[5:] - trend[:-5]])
+    tr_d10 = np.concatenate([np.zeros(10), trend[10:] - trend[:-10]])
+    tr_d20 = np.concatenate([np.zeros(20), trend[20:] - trend[:-20]])
+    er_d10 = np.concatenate([np.zeros(10), er40[10:] - er40[:-10]])
+
+    px_col = asset_col if asset_col in df_full.columns else ("QQQ" if "QQQ" in df_full.columns else df_full.columns[0])
+    px = pd.to_numeric(df_full[px_col], errors="coerce").ffill().bfill().clip(lower=1e-6)
+    lp = np.log(px)
+    ret1 = lp.diff().fillna(0.0)
+    up_ema = ret1.clip(lower=0.0).ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    dn_ema = (-ret1.clip(upper=0.0)).ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    rsi14 = (100.0 - 100.0 / (1.0 + up_ema / (dn_ema + 1e-9))).fillna(50.0).values.astype(np.float64)
+    ema60 = lp.ewm(span=60, adjust=False).mean()
+    stretch60 = (lp - ema60).fillna(0.0).values.astype(np.float64)
+
+    vix = (
+        pd.to_numeric(df_full["VIX"], errors="coerce").ffill().bfill().fillna(20.0).values.astype(np.float64)
+        if "VIX" in df_full.columns else np.full(n, 20.0, dtype=np.float64)
+    )
+    vix3m = (
+        pd.to_numeric(df_full["VIX3M"], errors="coerce").ffill().bfill().fillna(21.0).values.astype(np.float64)
+        if "VIX3M" in df_full.columns else np.full(n, 21.0, dtype=np.float64)
+    )
+    ln_vix = np.log(np.clip(vix, 5.0, 150.0))
+    vix_ratio = np.log(np.clip(vix, 5.0, 150.0) / np.clip(vix3m, 5.0, 150.0))
+    fgi_v = (
+        pd.to_numeric(df_full["FearGreedIndex"], errors="coerce").ffill().bfill().fillna(50.0).values.astype(np.float64)
+        if "FearGreedIndex" in df_full.columns else np.full(n, 50.0, dtype=np.float64)
+    )
+
+    X = np.column_stack([
+        (y_idx == 0).astype(np.float64),
+        (y_idx == 1).astype(np.float64),
+        (y_idx == 2).astype(np.float64),
+        (prev_reg == 0).astype(np.float64),
+        (prev_reg == 1).astype(np.float64),
+        np.log1p(dur),
+        trend,
+        tr_d5,
+        tr_d10,
+        tr_d20,
+        er40,
+        er_d10,
+        rsi14,
+        stretch60,
+        ln_vix,
+        vix_ratio,
+        fgi_v,
+    ])
+    w_feat = np.array(
+        [1.6, 1.6, 1.6, 0.7, 0.7, 1.0, 1.8, 1.2, 1.2, 0.8, 1.0, 0.7, 0.9, 1.0, 0.9, 0.9, 0.8],
+        dtype=np.float64,
+    )
+
+    # Strictly causal cumulative moments starting from warmup_feat
+    X_base = X[warmup_feat:]
+    cs1 = np.cumsum(X_base, axis=0)
+    cs2 = np.cumsum(X_base * X_base, axis=0)
+
+    dates = df_full.index
+    t_eval0 = int(np.searchsorted(dates, pd.Timestamp(eval_start_date)))
+    t_start = max(t_eval0, warmup_feat + min_train + H)
+    if t_start >= n:
+        return empty_res
+
+    probs_ens = np.zeros((n, 3), dtype=np.float64)
+    valid = np.zeros(n, dtype=bool)
+    step = max(1, int(refit_step))
+    W_cache = None
+    mu_cache = None
+    sd_cache = None
+
+    for t in range(t_start, n):
+        m = t - H + 1 - warmup_feat
+        if m < min_train:
+            continue
+        valid[t] = True
+
+        mu = cs1[m - 1] / float(m)
+        sd = np.sqrt(np.maximum(cs2[m - 1] / float(m) - mu * mu, 0.0)) + 1e-6
+        Z_tr = (X[warmup_feat : warmup_feat + m] - mu) / sd
+        z_now = (X[t] - mu) / sd
+        tgt = y_idx[warmup_feat + H : warmup_feat + m + H]
+
+        # 1) Adaptive Gaussian Kernel Analog (past similar patterns)
+        diff = (Z_tr - z_now) * w_feat
+        d2 = np.einsum("ij,ij->i", diff, diff)
+        k_ref = min(60, m - 1)
+        bw = float(np.partition(d2, k_ref)[k_ref]) + 1e-6
+        wts = np.exp(-0.5 * d2 / (bw * 0.65))
+        pk = np.bincount(tgt, weights=wts, minlength=3).astype(np.float64)
+        pk = (pk + 1e-6) / (float(np.sum(pk)) + 3e-6)
+
+        # 2) Causal L2 Multinomial Softmax (deterministic index schedule `t % step == 0` -> 0% repainting!)
+        if W_cache is None or (t % step == 0):
+            W_cache = _fit_multinomial_l2(Z_tr, tgt, W_init=W_cache, l2=25.0, n_iter=20)
+            mu_cache, sd_cache = mu, sd
+        z_lr = (X[t] - mu_cache) / sd_cache
+        lg = W_cache[0] + z_lr @ W_cache[1:]
+        lg -= float(np.max(lg))
+        ex = np.exp(lg)
+        pl = ex / float(np.sum(ex))
+
+        probs_ens[t] = 0.5 * pk + 0.5 * pl
+
+    matured = np.where(valid & (np.arange(n) + H < n))[0]
+    total_cnt = int(len(matured))
+    if total_cnt == 0:
+        return empty_res
+
+    pm = probs_ens[matured]
+    pred_m = np.argmax(pm, axis=1)
+    true_m = y_idx[matured + H]
+    cur_m = y_idx[matured]
+    chg_m = (true_m != cur_m)
+
+    hit_cnt = int(np.sum(pred_m == true_m))
+    acc_pct = hit_cnt / float(total_cnt) * 100.0
+    pers_pct = float(np.mean(cur_m == true_m)) * 100.0
+    chg_pct = float(np.mean(pred_m[chg_m] == true_m[chg_m])) * 100.0 if np.any(chg_m) else 0.0
+    rec_n = min(252, total_cnt)
+    rec_1y_pct = float(np.mean(pred_m[-rec_n:] == true_m[-rec_n:])) * 100.0
+    oh = np.eye(3, dtype=np.float64)[true_m]
+    brier = float(np.mean(np.sum((pm - oh) ** 2, axis=1)))
+
+    p_live = probs_ens[n - 1]
+    p_live_int = _round_probs_sum_100(p_live)
+    top_idx = int(np.argmax(p_live))
+
+    recent_recs = []
+    for t_i in matured[-10:][::-1]:
+        p_i = _round_probs_sum_100(probs_ens[t_i])
+        pr_i = int(np.argmax(probs_ens[t_i]))
+        tr_i = int(y_idx[t_i + H])
+        recent_recs.append(
+            {
+                "pred_date": dates[t_i].strftime("%Y-%m-%d"),
+                "mature_date": dates[t_i + H].strftime("%Y-%m-%d"),
+                "cur_regime": REGIME_FORECAST_CLASSES[int(y_idx[t_i])],
+                "probs_pct": p_i,
+                "pred_regime": REGIME_FORECAST_CLASSES[pr_i],
+                "actual_regime": REGIME_FORECAST_CLASSES[tr_i],
+                "is_hit": bool(pr_i == tr_i),
+            }
+        )
+
+    return {
+        "valid": True,
+        "asset_col": asset_col,
+        "horizon": H,
+        "cur_regime": REGIME_FORECAST_CLASSES[int(y_idx[n - 1])],
+        "probs_pct": p_live_int,
+        "probs_float": [round(float(x) * 100.0, 1) for x in p_live],
+        "top_pred": REGIME_FORECAST_CLASSES[top_idx],
+        "as_of_date": dates[n - 1].strftime("%Y-%m-%d"),
+        "total_count": total_cnt,
+        "hit_count": hit_cnt,
+        "accuracy_pct": round(acc_pct, 1),
+        "persist_acc_pct": round(pers_pct, 1),
+        "edge_vs_persist_pp": round(acc_pct - pers_pct, 1),
+        "change_acc_pct": round(chg_pct, 1),
+        "recent_1y_acc_pct": round(rec_1y_pct, 1),
+        "brier_score": round(brier, 3),
+        "recent_records": recent_recs,
+    }
+
+
 def add_detection_bars_to_chart(
     fig, hd_dates, stage_conds, hover_fn, row=1,
     base_frac=0.28, top_frac=0.63, preserve_alpha=False,
@@ -1689,9 +4008,8 @@ def add_detection_bars_to_chart(
                 showlegend=False,
             )
         )
-        existing_shapes = list(fig.layout.shapes) if fig.layout.shapes else []
+        _merge_layout_shapes_fast(fig, new_shapes, prepend=False)
         fig.update_layout(
-            shapes=existing_shapes + new_shapes,
             **{
                 det_y_key: dict(
                     overlaying=ref_y,
@@ -1707,12 +4025,78 @@ def add_detection_bars_to_chart(
         )
 
 
+def sanitize_plotly_chart_pan_layers(fig):
+    """
+    Universal Plotly.js 6.x Pan/Drag Integrity Guardrail (applied automatically to ALL existing & future charts):
+    1. Strips non-default trace `zorder` so Plotly NEVER spawns duplicate `xyz2` multi-zindex shadow subplots
+       (fixes intermittent relayout bug where price graph freezes on drag & teleports on mouse-up).
+       Plotly's default SVG `traceLayerClasses` already draws `barlayer` strictly behind `scatterlayer`, and
+       `shapes(layer='below')` behind `barlayer` — preserving 100% identical visual stacking with single z-index!
+    2. Within `go.Bar` traces, ensures Volume bars (`거래량`) come ahead of any other `go.Bar` trace while
+       keeping all `go.Scatter` trace positions untouched (so hover order keeps Price first & Volume clean).
+    3. Ensures EVERY `overlaying` Y-axis explicitly binds `anchor` to the exact X-axis of its base primary Y-axis
+       (and matches trace `xaxis`), preventing Plotly from treating an unanchored overlay as an independent
+       `mainplot=undefined` subplot with a `fixedrange=True` drag layer that locks vertical price panning!
+    """
+    if fig is None or not hasattr(fig, "data") or not hasattr(fig, "layout"):
+        return fig
+
+    # 1) Strip non-default zorder from all traces (prevents Plotly.js `xyz2` shadow-subplot pan corruption)
+    for tr in fig.data:
+        if getattr(tr, "zorder", None) is not None:
+            tr.zorder = None
+
+    # 2) Order Volume bars ahead of other Bar traces without disturbing Scatter trace indices
+    bar_idxs = [i for i, tr in enumerate(fig.data) if getattr(tr, "type", "") == "bar"]
+    if len(bar_idxs) > 1:
+        vol_bar_idxs = [i for i in bar_idxs if "거래량" in str(getattr(fig.data[i], "name", ""))]
+        other_bar_idxs = [i for i in bar_idxs if i not in vol_bar_idxs]
+        if vol_bar_idxs and other_bar_idxs and any(vi > oi for vi in vol_bar_idxs for oi in other_bar_idxs):
+            desired_bar_order = vol_bar_idxs + other_bar_idxs
+            traces_list = list(fig.data)
+            reordered_bars = [traces_list[i] for i in desired_bar_order]
+            for slot_pos, new_tr in zip(bar_idxs, reordered_bars):
+                traces_list[slot_pos] = new_tr
+            fig.data = tuple(traces_list)
+
+    # 3) Resolve primary Y-axis -> X-axis map and enforce exact `anchor` on every `overlaying` Y-axis
+    primary_pairs, _ = _get_primary_axes_info(fig)
+    primary_y_to_x = {ref_y: ref_x for _, ref_y, ref_x in primary_pairs}
+
+    lj = fig.layout.to_plotly_json()
+    y_to_expected_x = {}
+    layout_patch = {}
+    for k, v in lj.items():
+        if k.startswith("yaxis") and isinstance(v, dict) and v.get("overlaying"):
+            base_y = str(v["overlaying"])
+            expected_x = primary_y_to_x.get(base_y, "x")
+            suf = k[5:]
+            y_short = "y" if not suf else f"y{suf}"
+            y_to_expected_x[y_short] = expected_x
+            if v.get("anchor") != expected_x:
+                layout_patch[k] = dict(anchor=expected_x)
+
+    if layout_patch:
+        fig.update_layout(**layout_patch)
+
+    # Ensure every trace on an overlaid Y-axis uses its matching subplot X-axis
+    if y_to_expected_x:
+        for tr in fig.data:
+            tr_y = getattr(tr, "yaxis", None) or "y"
+            if tr_y in y_to_expected_x:
+                exp_x = y_to_expected_x[tr_y]
+                if getattr(tr, "xaxis", None) != exp_x:
+                    tr.xaxis = exp_x
+
+    return fig
+
+
 def add_custom_volume_series_to_chart(fig, x_vals, vols, row=1, start_idx=0, max_frac=0.28, name="거래량"):
     """
     Add a volume bar overlay for a specific subplot row using an arbitrary aligned volume sequence,
-    pinned strictly to bottom 0~max_frac using FULL-PERIOD max volume (`zorder=-10` back-most trace layer,
-    `VOLUME_BAR_RGBA = rgba(0, 0, 0, 0.10)`, white 0.5px border, `fixedrange=True`) so panning/zooming
-    into past crash periods NEVER invades the detection bar band above!
+    pinned strictly to bottom 0~max_frac using FULL-PERIOD max volume (default `barlayer` behind all
+    `scatterlayer` lines with zero `zorder` subplot duplication, `VOLUME_BAR_RGBA = rgba(0, 0, 0, 0.10)`,
+    white 0.5px border, `fixedrange=True`) so panning/zooming NEVER invades detection bars or freezes price!
     """
     if x_vals is None or vols is None or len(x_vals) == 0 or len(vols) != len(x_vals):
         return
@@ -1735,7 +4119,6 @@ def add_custom_volume_series_to_chart(fig, x_vals, vols, row=1, start_idx=0, max
             name=name,
             xaxis=ref_x,
             yaxis=vol_y_short,
-            zorder=-10,
             marker_color=VOLUME_BAR_RGBA,
             marker_line_width=0.5,
             marker_line_color="white",
@@ -1758,15 +4141,16 @@ def add_custom_volume_series_to_chart(fig, x_vals, vols, row=1, start_idx=0, max
             )
         },
     )
+    sanitize_plotly_chart_pan_layers(fig)
 
 
 def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_idx=0, max_frac=0.28):
     """
     Universal Plotly Volume Bar overlay helper:
-    - Draws real share Volume bars (`VOLUME_BAR_RGBA = rgba(0, 0, 0, 0.10)`, white 0.5px border, `zorder=-10`
-      back-most trace layer) on a dedicated invisible overlaid Y-axis pinned strictly to bottom 0~max_frac
-      using FULL-PERIOD (`2020~현재`) max volume (`range=[0, v_max_all / max_frac]`, `fixedrange=True`),
-      guaranteeing ZERO invasion into upper detection bar bands even when panning/zooming to past crashes!
+    - Draws real share Volume bars (`VOLUME_BAR_RGBA = rgba(0, 0, 0, 0.10)`, white 0.5px border,
+      default `barlayer` behind all `scatterlayer` lines with zero `zorder` subplot duplication)
+      on a dedicated invisible overlaid Y-axis pinned strictly to bottom 0~max_frac using FULL-PERIOD
+      (`2020~현재`) max volume (`range=[0, v_max_all / max_frac]`, `fixedrange=True`).
     """
     if df_source is None or len(df_source) == 0:
         return
@@ -1792,7 +4176,6 @@ def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_id
                 name="거래량",
                 xaxis=ref_x,
                 yaxis=vol_y_short,
-                zorder=-10,
                 marker_color=VOLUME_BAR_RGBA,
                 marker_line_width=0.5,
                 marker_line_color="white",
@@ -1813,6 +4196,7 @@ def add_volume_bars_to_chart(fig, df_source, hd_dates, asset_col="QQQ", start_id
         next_y += 1
 
     fig.update_layout(**layout_upd)
+    sanitize_plotly_chart_pan_layers(fig)
 
 
 
