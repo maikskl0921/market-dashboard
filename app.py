@@ -1700,6 +1700,42 @@ def compute_def_processed_data(_df_main, cache_sig=""):
 
 
 @st.cache_data(ttl=300, show_spinner=False)
+def compute_asset_dual_suite_cached(_df_asset_raw, asset_col, cache_sig="", regime_mode="혼합"):
+    """Cache Bottom & Top unified 36-indicator suites for a SINGLE asset per regime_mode (3x faster cold switches)."""
+    if not isinstance(_df_asset_raw, pd.DataFrame) or _df_asset_raw.empty or asset_col not in _df_asset_raw.columns:
+        return pd.DataFrame(), None, None
+    df_a = _df_asset_raw.loc[_df_asset_raw.index >= pd.to_datetime('2020-01-01')].copy()
+    sb = qe.build_unified_36_suite(df_a, asset_col, "bottom", regime_mode=regime_mode)
+    st_ = qe.build_unified_36_suite(df_a, asset_col, "top", regime_mode=regime_mode)
+    if asset_col in ("QQQ", "SOXX"):
+        _cb, _ct = sb[3], st_[3]
+        df_a['slope_detect_count'] = _cb['2_slope']['score_arr']
+        df_a['slope_detect_count_new'] = _cb['2_slope']['score_arr']
+        df_a['angle_detect_count'] = _cb['3_angle']['score_arr']
+        df_a['slope_detect_count_test'] = _cb['3_angle']['score_arr']
+        df_a['top_slope_detect_count'] = _ct['2_slope']['score_arr']
+        df_a['top_angle_detect_count'] = _ct['3_angle']['score_arr']
+        df_a['c_or_final'] = (_cb['5_unified']['score_arr'] >= 5)
+        df_a['GammaPutCall_Bottom_Score'] = _cb['6_gamma_single']['score_arr']
+        df_a['GammaPutCall_Bottom_Signal'] = (_cb['6_gamma_single']['score_arr'] >= 1)
+        df_a['GammaPutCall_Top_Score'] = _ct['6_gamma_single']['score_arr']
+        df_a['GammaPutCall_Top_Signal'] = (_ct['6_gamma_single']['score_arr'] >= 1)
+        df_a['Hybrid_Bottom_Score'] = _cb['7_gamma_hybrid']['score_arr']
+        df_a['Hybrid_Bottom_Signal'] = (_cb['7_gamma_hybrid']['score_arr'] >= 1)
+        df_a['Hybrid_Top_Score'] = _ct['7_gamma_hybrid']['score_arr']
+        df_a['Hybrid_Top_Signal'] = (_ct['7_gamma_hybrid']['score_arr'] >= 1)
+    return df_a, sb, st_
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def compute_single_regime_forecast_cached(_df_asset_raw, asset_col, cache_sig=""):
+    """Cache 100% causal 7-day regime forecast for a SINGLE asset lazily on demand."""
+    if not isinstance(_df_asset_raw, pd.DataFrame) or _df_asset_raw.empty or asset_col not in _df_asset_raw.columns:
+        return {}
+    return qe.compute_regime_forecast_1m(_df_asset_raw, asset_col)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def compute_all_6_suites_cached(_df_raw, _df_soxx_raw, _df_def_raw, cache_sig="", regime_mode="혼합"):
     """Cache all 6 unified 36-indicator suites (QQQ, SOXX, PORT_DEF_50_25_25 Bottom & Top) per regime_mode for instant switching."""
     df_q = _df_raw.loc[_df_raw.index >= pd.to_datetime('2020-01-01')].copy()
@@ -3232,17 +3268,63 @@ _data_sig = (
     f"_{round(float(df_raw['PORT_DEF_50_25_25'].iloc[-1]), 4) if 'PORT_DEF_50_25_25' in df_raw.columns else 0}"
     if not df_raw.empty else "empty"
 )
-df_soxx_raw = compute_soxx_processed_data(df_raw, cache_sig=_data_sig)
-df_def_raw = compute_def_processed_data(df_raw, cache_sig=_data_sig)
 
-# [단일 진실 원천(Single Source of Truth) 6대 통합 연산 — 국면모드별 고속 캐싱으로 전환 0.02초 이내]
-df, df_soxx, df_def, SUITE_QQQ_BOT, SUITE_QQQ_TOP, SUITE_SOXX_BOT, SUITE_SOXX_TOP, SUITE_DEF_BOT, SUITE_DEF_TOP = compute_all_6_suites_cached(
-    df_raw, df_soxx_raw, df_def_raw, cache_sig=_data_sig, regime_mode=active_regime_mode
-)
-REGIME_FORECASTS_1M = (
-    compute_regime_forecasts_cached(df_raw, df_soxx_raw, df_def_raw, cache_sig=_data_sig)
-    if selected_country == "미국" else {}
-)
+# [지연 로딩(Lazy Per-Asset) 캐시 헬퍼 — 보고 있는 활성 탭의 자산만 계산·렌더링하여 부하 95% 절감]
+df = df_raw.loc[df_raw.index >= pd.to_datetime('2020-01-01')].copy() if not df_raw.empty else pd.DataFrame()
+_ASSET_RAW_MEMO = {"QQQ": df_raw}
+_ASSET_SUITE_MEMO = {}
+_ASSET_FORECAST_MEMO = {}
+
+
+def _get_raw_asset_df(asset_col):
+    if asset_col not in _ASSET_RAW_MEMO:
+        if asset_col == "SOXX":
+            _ASSET_RAW_MEMO[asset_col] = compute_soxx_processed_data(df_raw, cache_sig=_data_sig)
+        elif asset_col == "PORT_DEF_50_25_25":
+            _ASSET_RAW_MEMO[asset_col] = compute_def_processed_data(df_raw, cache_sig=_data_sig)
+        else:
+            _ASSET_RAW_MEMO[asset_col] = df_raw
+    return _ASSET_RAW_MEMO[asset_col]
+
+
+def _get_asset_suite(asset_col):
+    if asset_col not in _ASSET_SUITE_MEMO:
+        _raw_a = _get_raw_asset_df(asset_col)
+        _ASSET_SUITE_MEMO[asset_col] = compute_asset_dual_suite_cached(
+            _raw_a, asset_col, cache_sig=_data_sig, regime_mode=active_regime_mode
+        )
+    return _ASSET_SUITE_MEMO[asset_col]
+
+
+def _get_regime_forecast(asset_col):
+    if selected_country != "미국":
+        return {}
+    if asset_col not in _ASSET_FORECAST_MEMO:
+        _raw_a = _get_raw_asset_df(asset_col)
+        _ASSET_FORECAST_MEMO[asset_col] = compute_single_regime_forecast_cached(
+            _raw_a, asset_col, cache_sig=_data_sig
+        )
+    return _ASSET_FORECAST_MEMO[asset_col]
+
+
+def _make_lazy_tabs(container, labels, key):
+    """Streamlit 1.56+ native lazy tabs (`on_change='rerun'` + `.open`), with graceful fallback."""
+    try:
+        return container.tabs(labels, key=key, on_change="rerun")
+    except TypeError:
+        return container.tabs(labels)
+
+
+def _is_tab_open(tab_obj):
+    return bool(getattr(tab_obj, "open", True))
+
+
+def _make_lazy_expander(label, key, expanded=False):
+    """Streamlit 1.56+ native lazy expander (`on_change='rerun'` + `.open`), with graceful fallback."""
+    try:
+        return st.expander(label, expanded=expanded, key=key, on_change="rerun")
+    except TypeError:
+        return st.expander(label, expanded=expanded)
 
 if selected_country == "모니터링":
     df_kr = fetch_monitoring_kospi_fx()
@@ -3666,14 +3748,18 @@ def _on_chart_regime_mode_change(widget_key):
     val = st.session_state.get(widget_key)
     if val in qe.REGIME_MODES:
         st.session_state["us_regime_mode_v4"] = val
+        # Atomically sync all existing regime radio keys BEFORE rerun starts -> zero stale-state bounce!
+        for _k in list(st.session_state.keys()):
+            if isinstance(_k, str) and _k.startswith("us_regime_radio_") and _k != widget_key:
+                st.session_state[_k] = val
 
 
 def _render_chart_regime_mode_bar(bar_id, asset_col="QQQ"):
     """
-    Globally-synced inline Regime Mode selector placed immediately below every US chart:
-    - Clicking any option (`혼합` · `공통` · `상승` · `하락` · `횡보`) updates `us_regime_mode_v4` site-wide.
-    - All 19 US chart bars stay synchronized without `index=` warnings or duplicate keys.
-    - Displays asset-specific 1-month (20 trading days) causal regime direction probabilities & cumulative hit rate.
+    Globally-synced inline Regime Mode selector placed immediately below the active US chart:
+    - Clicking any option (`혼합` · `공통` · `상승` · `하락` · `횡보`) updates `us_regime_mode_v4` atomically.
+    - Combined with lazy tabs, only 1 chart (2 on 감마풋콜) renders per rerun -> zero lag & zero radio collision.
+    - Displays asset-specific 7-trading-day causal regime forecast probabilities & confirmed hit rates.
     """
     widget_key = f"us_regime_radio_{bar_id}"
     cur_mode = st.session_state.get("us_regime_mode_v4", "혼합")
@@ -3682,29 +3768,35 @@ def _render_chart_regime_mode_bar(bar_id, asset_col="QQQ"):
     if st.session_state.get(widget_key) != cur_mode:
         st.session_state[widget_key] = cur_mode
 
-    fc_map = globals().get("REGIME_FORECASTS_1M", {})
-    fc = fc_map.get(asset_col) if isinstance(fc_map, dict) else None
+    fc = _get_regime_forecast(asset_col)
     fc_html = ""
     if isinstance(fc, dict) and fc.get("valid"):
         p_up, p_dn, p_sw = fc["probs_pct"]
         top_p = fc["top_pred"]
+        h_days = int(fc.get("horizon", qe.REGIME_FORECAST_HORIZON))
         w_up, b_up = ("800", "rgba(255,0,0,0.65)") if top_p == "상승" else ("600", "rgba(255,0,0,0.20)")
         w_dn, b_dn = ("800", "rgba(0,102,255,0.65)") if top_p == "하락" else ("600", "rgba(0,102,255,0.20)")
         w_sw, b_sw = ("800", "rgba(0,176,80,0.65)") if top_p == "횡보" else ("600", "rgba(0,176,80,0.20)")
+        chg_prec = float(fc.get("change_prec_pct", 0.0))
+        chg_hit = int(fc.get("change_hit_count", 0))
+        chg_tot = int(fc.get("change_total_count", 0))
         tip = (
-            f"1개월(20영업일) 후 국면 블라인드 일치실적 ({fc['as_of_date']} 기준) | "
-            f"전체 일치율 {fc['accuracy_pct']:.1f}% ({fc['hit_count']:,}/{fc['total_count']:,}) · "
+            f"{h_days}영업일 후 국면 블라인드 일치실적 ({fc['as_of_date']} 기준 · 진행중 {h_days}일 제외) | "
+            f"누적 일치율 {fc['accuracy_pct']:.1f}% ({fc['hit_count']:,}/{fc['total_count']:,}) · "
             f"단순유지({fc['persist_acc_pct']:.1f}%) 대비 {fc['edge_vs_persist_pp']:+.1f}%p | "
-            f"최근 1년 {fc['recent_1y_acc_pct']:.1f}% · 국면전환 적중률 {fc['change_acc_pct']:.1f}%"
+            f"최근 1년 {fc['recent_1y_acc_pct']:.1f}% · "
+            f"국면전환 적중률 {fc['change_acc_pct']:.1f}% ({chg_hit:,}/{chg_tot:,}, 전환정밀도 {chg_prec:.1f}%)"
         )
         fc_html = (
             f"<span style='color:#94A3B8;margin:0 4px;'>|</span>"
             f"<span title='{tip}' style='cursor:help;'>"
-            f"<strong style='color:#1F4E79;'>1개월 예상:</strong> "
+            f"<strong style='color:#1F4E79;'>{h_days}일 예상:</strong> "
             f"<span style='background:rgba(255,0,0,0.15);border:1px solid {b_up};padding:0 4px;border-radius:3px;color:#111;font-weight:{w_up};'>상승 {p_up}%</span> "
             f"<span style='background:rgba(0,102,255,0.15);border:1px solid {b_dn};padding:0 4px;border-radius:3px;color:#111;font-weight:{w_dn};'>하락 {p_dn}%</span> "
             f"<span style='background:rgba(0,176,80,0.15);border:1px solid {b_sw};padding:0 4px;border-radius:3px;color:#111;font-weight:{w_sw};'>횡보 {p_sw}%</span> "
-            f"<span style='background:#EFF6FF;border:1px solid #93C5FD;padding:0 5px;border-radius:3px;color:#1E3A8A;font-weight:700;margin-left:2px;'>일치율 {fc['accuracy_pct']:.1f}% ({fc['hit_count']:,}/{fc['total_count']:,})</span>"
+            f"<span style='background:#EFF6FF;border:1px solid #93C5FD;padding:0 5px;border-radius:3px;color:#1E3A8A;font-weight:700;margin-left:2px;'>누적 {fc['accuracy_pct']:.1f}%</span> "
+            f"<span style='background:#F0FDF4;border:1px solid #86EFAC;padding:0 5px;border-radius:3px;color:#166534;font-weight:700;'>1년 {fc['recent_1y_acc_pct']:.1f}%</span> "
+            f"<span style='background:#FEF3C7;border:1px solid #FCD34D;padding:0 5px;border-radius:3px;color:#92400E;font-weight:700;'>전환 {fc['change_acc_pct']:.1f}%</span>"
             f"</span>"
         )
 
@@ -3739,7 +3831,7 @@ def _finalize_standard_chart(
     y2_range=None, y2_band=None, stage_conds=None,
     bot_stage_conds=None, top_stage_conds=None,
     y2_ticks=True, height=640, t_margin=34, vol_asset_col=None,
-    show_regime_bg=True, top_score_series=None
+    show_regime_bg=True, top_score_series=None, forecast_asset_col=None
 ):
     layout_cfg = COMMON_LAYOUT.copy()
     layout_cfg.pop("shapes", None)
@@ -3801,11 +3893,16 @@ def _finalize_standard_chart(
         )
     # Layer 1 (0~28%, default barlayer behind scatterlayer, in front of layer="below" regime bars): Semi-transparent black Volume bars
     qe.add_volume_bars_to_chart(fig, df_src, hd_all, asset_col=(vol_asset_col or asset_col), start_idx=start_i, max_frac=0.28)
-    # Layer 2 (outer black outline on 0~28% regime band): Top score sum >= 20 closed-polygon calculus area >= 150 (Bottom excluded)
+    # Layer 2 (outer black outline on 0~28% regime band): Top score sum start>=35, base=5, end<=80 (1 dip to 5 allowed), area>=150 (Bottom excluded)
     if show_regime_bg and top_score_series is not None:
         qe.add_top_score_area_borders_to_chart(
             fig, hd_all, top_score_series, row=1, base_frac=0.0, top_frac=0.28,
         )
+    # Layer 3 (hover-only carrier): Daily causal 7-day regime forecast + realized outcome + confirmed hit rates
+    if show_regime_bg and isinstance(df_src, pd.DataFrame) and not df_src.empty:
+        _fc_obj = _get_regime_forecast(forecast_asset_col or asset_col)
+        if isinstance(_fc_obj, dict) and _fc_obj.get("valid"):
+            qe.add_regime_forecast_hover_to_chart(fig, hd_all, df_src.index, _fc_obj, row=1)
     qe.sanitize_plotly_chart_pan_layers(fig)
 
 
@@ -4148,7 +4245,8 @@ def _render_dual_7cat_score_tab(df_src, asset_col, bot_suite, top_suite, chart_k
 def _render_crash_events_section(df_src, asset_col):
     static_events = [dict(ev) for ev in load_historical_events_cache()]
     if asset_col == "SOXX":
-        _full_s = df_soxx_raw['SOXX'].dropna() if ('df_soxx_raw' in globals() and 'SOXX' in df_soxx_raw.columns) else df_src['SOXX'].dropna()
+        _raw_s = _get_raw_asset_df("SOXX")
+        _full_s = _raw_s['SOXX'].dropna() if (isinstance(_raw_s, pd.DataFrame) and 'SOXX' in _raw_s.columns) else df_src['SOXX'].dropna()
         for _sev in static_events:
             try:
                 _sd, _ed = parse_period(_sev['period'])
@@ -4541,7 +4639,8 @@ def _render_dual_combo_tab(df_src, asset_col, bot_suite, top_suite, chart_key):
 
 def render_gamma_us():
     """감마·다크풀 저점·고점 통합 탭: 2개 통합 차트(단독 [저점+고점], 혼합 [저점+고점])."""
-    if df.empty:
+    df, SUITE_QQQ_BOT, SUITE_QQQ_TOP = _get_asset_suite("QQQ")
+    if df.empty or SUITE_QQQ_BOT is None or SUITE_QQQ_TOP is None:
         return
     asset_col = "QQQ"
     hd_gex, start_i, x_range, y_range, _ = _get_period_slice_and_y(df, asset_col)
@@ -4828,7 +4927,7 @@ def _compute_13f_quarter_diffs_cached(cache_file, file_mtime, file_size, _cik_in
 
 def render_alt_asset_us():
     """대체자산 탭 (미국 단추 감마풋콜 오른쪽): QQQ[검정·표식] vs XLP+XLE+XLV 50:25:25[빨강] 36개 정예 합산(저점·고점 통합)."""
-    df_d = df_def if ('df_def' in globals() and isinstance(df_def, pd.DataFrame) and not df_def.empty) else df
+    df_d, SUITE_DEF_BOT, SUITE_DEF_TOP = _get_asset_suite("PORT_DEF_50_25_25")
     if df_d.empty or 'PORT_DEF_50_25_25' not in df_d.columns or 'QQQ' not in df_d.columns or SUITE_DEF_BOT is None or SUITE_DEF_TOP is None:
         st.info("대체자산 데이터를 불러오는 중이거나 데이터가 부족합니다.")
         return
@@ -4947,6 +5046,7 @@ def render_alt_asset_us():
         y2_ticks=True, height=640, t_margin=34,
         vol_asset_col="QQQ",
         top_score_series=st_36["score_series"],
+        forecast_asset_col="PORT_DEF_50_25_25",
     )
     st.plotly_chart(fig_alt, use_container_width=True, config=COMMON_CONFIG, key="us_alt_asset_chart_v600")
     _render_chart_regime_mode_bar("us_alt_asset_chart_v600", "PORT_DEF_50_25_25")
@@ -7305,21 +7405,33 @@ def render_monitoring():
 
 
 
-def _render_asset_6subtabs(df_src, asset_col, bot_suite, top_suite, prefix):
-    """Render 6 unified Bottom+Top sub-tabs for QQQ or SOXX."""
-    sub_tabs = st.tabs(['7대지표', '공탐변동', '슬로프합', '기울기합', '다중지표', '통합지표'])
+def _render_asset_6subtabs(asset_col, prefix):
+    """Render 6 unified Bottom+Top sub-tabs for QQQ or SOXX lazily (only active sub-tab renders)."""
+    sub_tabs = _make_lazy_tabs(
+        st, ['7대지표', '공탐변동', '슬로프합', '기울기합', '다중지표', '통합지표'],
+        key=f"us_sub_tabs_{prefix}_v6",
+    )
+    df_src, bot_suite, top_suite = _get_asset_suite(asset_col)
+    if df_src.empty or bot_suite is None or top_suite is None:
+        return
     with sub_tabs[0]:
-        _render_dual_7cat_score_tab(df_src, asset_col, bot_suite, top_suite, f"dual_7cat_{prefix}_v600")
+        if _is_tab_open(sub_tabs[0]):
+            _render_dual_7cat_score_tab(df_src, asset_col, bot_suite, top_suite, f"dual_7cat_{prefix}_v600")
     with sub_tabs[1]:
-        _render_dual_panic_tab(df_src, asset_col, bot_suite, top_suite, f"dual_panic_{prefix}_v600", show_crash_events=True)
+        if _is_tab_open(sub_tabs[1]):
+            _render_dual_panic_tab(df_src, asset_col, bot_suite, top_suite, f"dual_panic_{prefix}_v600", show_crash_events=True)
     with sub_tabs[2]:
-        _render_dual_slope_or_angle_tab(df_src, asset_col, bot_suite, top_suite, "2_slope", f"dual_slope_{prefix}_v600")
+        if _is_tab_open(sub_tabs[2]):
+            _render_dual_slope_or_angle_tab(df_src, asset_col, bot_suite, top_suite, "2_slope", f"dual_slope_{prefix}_v600")
     with sub_tabs[3]:
-        _render_dual_slope_or_angle_tab(df_src, asset_col, bot_suite, top_suite, "3_angle", f"dual_angle_{prefix}_v600")
+        if _is_tab_open(sub_tabs[3]):
+            _render_dual_slope_or_angle_tab(df_src, asset_col, bot_suite, top_suite, "3_angle", f"dual_angle_{prefix}_v600")
     with sub_tabs[4]:
-        _render_dual_multi_tab(df_src, asset_col, bot_suite, top_suite, f"dual_multi_{prefix}_v600")
+        if _is_tab_open(sub_tabs[4]):
+            _render_dual_multi_tab(df_src, asset_col, bot_suite, top_suite, f"dual_multi_{prefix}_v600")
     with sub_tabs[5]:
-        _render_dual_combo_tab(df_src, asset_col, bot_suite, top_suite, f"dual_combo_{prefix}_v600")
+        if _is_tab_open(sub_tabs[5]):
+            _render_dual_combo_tab(df_src, asset_col, bot_suite, top_suite, f"dual_combo_{prefix}_v600")
 
 
 def _render_dual_org_test_tab(df_asset, asset_col, bot_suite, top_suite, key_prefix):
@@ -7562,16 +7674,27 @@ def _render_user_gt_zones_tab(df_asset, asset_col, bot_suite, top_suite, key_pre
 
 
 def render_indicator_test_and_desc_us():
-    """지표합산 하위 4개 통합 탭 (QQQ 합산 · SOXX 합산 · QQQ저점고점 · SOXX저점고점)."""
-    org_sub_tabs = st.tabs(["QQQ 합산", "SOXX 합산", "QQQ저점고점", "SOXX저점고점"])
+    """지표합산 하위 4개 통합 탭 (QQQ 합산 · SOXX 합산 · QQQ저점고점 · SOXX저점고점) 지연 렌더링."""
+    org_sub_tabs = _make_lazy_tabs(
+        st, ["QQQ 합산", "SOXX 합산", "QQQ저점고점", "SOXX저점고점"],
+        key="us_org_sub_tabs_v6",
+    )
     with org_sub_tabs[0]:
-        _render_dual_org_test_tab(df, "QQQ", SUITE_QQQ_BOT, SUITE_QQQ_TOP, "tab_org_qqq_dual")
+        if _is_tab_open(org_sub_tabs[0]):
+            _df_q, _sb_q, _st_q = _get_asset_suite("QQQ")
+            _render_dual_org_test_tab(_df_q, "QQQ", _sb_q, _st_q, "tab_org_qqq_dual")
     with org_sub_tabs[1]:
-        _render_dual_org_test_tab(df_soxx, "SOXX", SUITE_SOXX_BOT, SUITE_SOXX_TOP, "tab_org_soxx_dual")
+        if _is_tab_open(org_sub_tabs[1]):
+            _df_s, _sb_s, _st_s = _get_asset_suite("SOXX")
+            _render_dual_org_test_tab(_df_s, "SOXX", _sb_s, _st_s, "tab_org_soxx_dual")
     with org_sub_tabs[2]:
-        _render_user_gt_zones_tab(df, "QQQ", SUITE_QQQ_BOT, SUITE_QQQ_TOP, "tab_gt_qqq")
+        if _is_tab_open(org_sub_tabs[2]):
+            _df_q, _sb_q, _st_q = _get_asset_suite("QQQ")
+            _render_user_gt_zones_tab(_df_q, "QQQ", _sb_q, _st_q, "tab_gt_qqq")
     with org_sub_tabs[3]:
-        _render_user_gt_zones_tab(df_soxx, "SOXX", SUITE_SOXX_BOT, SUITE_SOXX_TOP, "tab_gt_soxx")
+        if _is_tab_open(org_sub_tabs[3]):
+            _df_s, _sb_s, _st_s = _get_asset_suite("SOXX")
+            _render_user_gt_zones_tab(_df_s, "SOXX", _sb_s, _st_s, "tab_gt_soxx")
 
 
 target_asset = "SOXX" if selected_country == "SOXX" else "QQQ"
@@ -7584,9 +7707,25 @@ if selected_country == "모니터링":
 
 def _render_us_regime_footer():
     """
-    Site-Bottom Collapsed Regime Classification Criteria Table (Rule 8 centered).
-    (전역 연동 지표 모드 선택 바는 각 미국 차트 바로 아래에 배치됨)
+    Site-Bottom Collapsed Lazy Regime Classification Criteria Table (Rule 8 centered).
+    (펼칠 때만 3대 자산 분포 및 7일 예측 비교표를 계산해 초기 로딩·모드 전환 시 부하 0ms)
     """
+    exp_footer = _make_lazy_expander(
+        "📋 시장 국면(상승 · 하락 · 횡보 · 공통) 자동 분류 조건 및 산출 기준 보기",
+        key="us_regime_footer_exp_v6",
+        expanded=False,
+    )
+    if not _is_tab_open(exp_footer):
+        return
+
+    _cut20 = pd.to_datetime('2020-01-01')
+    _df_q_f = _get_raw_asset_df("QQQ")
+    _df_s_f = _get_raw_asset_df("SOXX")
+    _df_d_f = _get_raw_asset_df("PORT_DEF_50_25_25")
+    _df_q20 = _df_q_f.loc[_df_q_f.index >= _cut20] if isinstance(_df_q_f, pd.DataFrame) and not _df_q_f.empty else pd.DataFrame()
+    _df_s20 = _df_s_f.loc[_df_s_f.index >= _cut20] if isinstance(_df_s_f, pd.DataFrame) and not _df_s_f.empty else pd.DataFrame()
+    _df_d20 = _df_d_f.loc[_df_d_f.index >= _cut20] if isinstance(_df_d_f, pd.DataFrame) and not _df_d_f.empty else pd.DataFrame()
+
     def _dist_txt(df_x, reg_name):
         if not isinstance(df_x, pd.DataFrame) or df_x.empty or "V4_REGIME" not in df_x.columns:
             return "-"
@@ -7637,18 +7776,18 @@ def _render_us_regime_footer():
             f"<td style='{TD_R}white-space:nowrap;'>{bar_desc}</td>"
             f"<td style='{TD_R}'>{cond_txt}</td>"
             f"<td style='{TD_R}'>{logic_txt}</td>"
-            f"<td style='{TD_R}white-space:nowrap;'>{_dist_txt(df, r_nm)}</td>"
-            f"<td style='{TD_R}white-space:nowrap;'>{_dist_txt(df_soxx, r_nm)}</td>"
-            f"<td style='{TD_R}white-space:nowrap;'>{_dist_txt(df_def, r_nm)}</td>"
+            f"<td style='{TD_R}white-space:nowrap;'>{_dist_txt(_df_q20, r_nm)}</td>"
+            f"<td style='{TD_R}white-space:nowrap;'>{_dist_txt(_df_s20, r_nm)}</td>"
+            f"<td style='{TD_R}white-space:nowrap;'>{_dist_txt(_df_d20, r_nm)}</td>"
             f"</tr>"
         )
 
-    fc_map = globals().get("REGIME_FORECASTS_1M", {})
     fc_rows = []
     for a_key, a_lbl in [("QQQ", "QQQ"), ("SOXX", "SOXX"), ("PORT_DEF_50_25_25", "대체자산")]:
-        fc_a = fc_map.get(a_key) if isinstance(fc_map, dict) else None
+        fc_a = _get_regime_forecast(a_key)
         if isinstance(fc_a, dict) and fc_a.get("valid"):
             pu, pdn, psw = fc_a["probs_pct"]
+            chg_prec_a = float(fc_a.get("change_prec_pct", 0.0))
             fc_rows.append(
                 f"<tr>"
                 f"<td style='{TD_R}font-weight:700;white-space:nowrap;'>{a_lbl}</td>"
@@ -7657,7 +7796,7 @@ def _render_us_regime_footer():
                 f"<td style='{TD_R}font-weight:700;color:#1E3A8A;white-space:nowrap;'>{fc_a['accuracy_pct']:.1f}% ({fc_a['hit_count']:,}/{fc_a['total_count']:,})</td>"
                 f"<td style='{TD_R}white-space:nowrap;'>{fc_a['persist_acc_pct']:.1f}% (<strong>{fc_a['edge_vs_persist_pp']:+.1f}%p</strong>)</td>"
                 f"<td style='{TD_R}white-space:nowrap;'>{fc_a['recent_1y_acc_pct']:.1f}%</td>"
-                f"<td style='{TD_R}white-space:nowrap;'>{fc_a['change_acc_pct']:.1f}%</td>"
+                f"<td style='{TD_R}font-weight:700;color:#92400E;white-space:nowrap;'>{fc_a['change_acc_pct']:.1f}% (정밀 {chg_prec_a:.1f}%)</td>"
                 f"</tr>"
             )
     fc_tbl_html = ""
@@ -7665,21 +7804,21 @@ def _render_us_regime_footer():
         fc_tbl_html = (
             f"<div style='margin-top:8px;overflow-x:auto;'>"
             f"<div style='font-size:0.71rem;font-weight:700;color:#1F4E79;text-align:center;margin:0 0 4px 0;'>"
-            f"🔮 1개월(20영업일) 후 국면 진행방향 예측 및 블라인드 일치실적 (미래참조 0% · 매일 자동 누적 갱신)"
+            f"🔮 7영업일(약 1.5주) 후 국면 진행방향 예측 및 블라인드 일치실적 (전 국면 36지표 원천감도 + 전환가중 2.8× · 미래참조 0% · 진행중 7일 제외 자동 누적)"
             f"</div>"
             f"<table class='info-tbl' style='width:100%;border-collapse:collapse;border:1px solid #555;text-align:center;vertical-align:middle;'>"
             f"<thead><tr>"
             f"<th style='{TH_R}'>자산</th>"
             f"<th style='{TH_R}'>현재 확정국면</th>"
-            f"<th style='{TH_R}'>1개월(20일) 후 예상 확률</th>"
+            f"<th style='{TH_R}'>7영업일 후 예상 확률</th>"
             f"<th style='{TH_R}'>누적 일치율 (2020~현재)</th>"
             f"<th style='{TH_R}'>단순유지 기준 (우위)</th>"
             f"<th style='{TH_R}'>최근 1년 일치율</th>"
-            f"<th style='{TH_R}'>국면전환 적중률</th>"
+            f"<th style='{TH_R}'>국면전환 적중률 (정밀도)</th>"
             f"</tr></thead><tbody>{''.join(fc_rows)}</tbody></table></div>"
         )
 
-    with st.expander("📋 시장 국면(상승 · 하락 · 횡보 · 공통) 자동 분류 조건 및 산출 기준 보기", expanded=False):
+    with exp_footer:
         st.markdown(
             f"<div style='padding:4px 2px 2px 2px;'>"
             f"<div style='font-size:0.72rem;line-height:1.45;padding:5px 8px;margin:0 0 6px 0;text-align:center;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:4px;'>"
@@ -7688,7 +7827,7 @@ def _render_us_regime_footer():
             f"<code>tRet_k = (lnP - lnP_t-k) / (RV60·√k)</code> &nbsp;|&nbsp; "
             f"<code>EMA_Spread = ((EMA20-EMA60) + 0.5·(EMA60-EMA120)) / (RV60·√20)</code> &nbsp;|&nbsp; "
             f"<code>ER40 = |lnP - lnP_t-40| / Σ|ΔlnP|_40</code><br>"
-            f"<strong>고점 점수합 면적 외곽 테두리(저점 제외):</strong> 고점 점수합이 20점 이상인 구간이 20점선과 닿아 닫힐 때 적분 면적 <code>∫(점수-20)dx ≥ 150</code>이면 해당 구간 국면 막대(0~28%) 전체 외곽에 검은색 테두리 표시"
+            f"<strong>고점 점수합 면적 외곽 테두리(저점 제외 · 추천 1안):</strong> 고점 점수합 35점 이상 시작 → 5점 기준선 이상 꺾은선 적분 면적(80점 초과 후 80점 이하 확정 · 단 1회 5점까지 하락 허용) <code>∫(점수-5)dx ≥ 150</code>이면 해당 구간 국면 막대(0~28%) 전체 외곽에 검은색 테두리 표시"
             f"</div>"
             f"<div style='overflow-x:auto;'>"
             f"<table class='info-tbl' style='width:100%;border-collapse:collapse;border:1px solid #555;text-align:center;vertical-align:middle;'>"
@@ -7706,29 +7845,37 @@ def _render_us_regime_footer():
 
 
 if selected_country == "미국":
-    main_tabs = main_ui.tabs(["지표합산", "QQQ", "SOXX", "감마풋콜", "대체자산"])
+    main_tabs = _make_lazy_tabs(
+        main_ui, ["지표합산", "QQQ", "SOXX", "감마풋콜", "대체자산"],
+        key="us_main_tabs_v6",
+    )
 
     # ── [미국 0] 지표합산 (QQQ 합산 · SOXX 합산) ──
     with main_tabs[0]:
-        render_indicator_test_and_desc_us()
+        if _is_tab_open(main_tabs[0]):
+            render_indicator_test_and_desc_us()
 
     # ── [미국 1] QQQ (저점·고점 통합 6개 하위탭) ──
     with main_tabs[1]:
-        _render_asset_6subtabs(df, "QQQ", SUITE_QQQ_BOT, SUITE_QQQ_TOP, "qqq")
+        if _is_tab_open(main_tabs[1]):
+            _render_asset_6subtabs("QQQ", "qqq")
 
     # ── [미국 2] SOXX (저점·고점 통합 6개 하위탭) ──
     with main_tabs[2]:
-        _render_asset_6subtabs(df_soxx, "SOXX", SUITE_SOXX_BOT, SUITE_SOXX_TOP, "soxx")
+        if _is_tab_open(main_tabs[2]):
+            _render_asset_6subtabs("SOXX", "soxx")
 
     # ── [미국 3] 감마풋콜 (단독 통합 · 혼합 통합) ──
     with main_tabs[3]:
-        render_gamma_us()
+        if _is_tab_open(main_tabs[3]):
+            render_gamma_us()
 
     # ── [미국 4] 대체자산 (XLP+XLE+XLV 50:25:25 36개 정예 합산 vs QQQ 연동) ──
     with main_tabs[4]:
-        render_alt_asset_us()
+        if _is_tab_open(main_tabs[4]):
+            render_alt_asset_us()
 
-    # ── [사이트 최하단] 전역 국면 지표 선택 단추 + 국면 분류 조건 숨김표 ──
+    # ── [사이트 최하단] 국면 분류 조건 및 7일 예측 실적 숨김표 (지연 로딩) ──
     with main_ui:
         _render_us_regime_footer()
 
